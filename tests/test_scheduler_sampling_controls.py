@@ -49,8 +49,11 @@ def _sample(sampler):
     return set(sampler(logits).tolist())
 
 
-@pytest.mark.parametrize("top_k", [0, 1, 2])
-def test_generator_default_applies_top_k(monkeypatch, top_k):
+@pytest.mark.parametrize(
+    "top_k, expected",
+    [(0, {0, 1, 2, 3}), (1, {3}), (2, {2, 3}), (4, {0, 1, 2, 3}), (8, {0, 1, 2, 3})],
+)
+def test_generator_default_applies_top_k(monkeypatch, top_k, expected):
     scheduler = _scheduler(monkeypatch, recording=False)
     monkeypatch.setattr(
         "vllm_mlx.scheduler.BatchGenerator", lambda **kwargs: SimpleNamespace(**kwargs)
@@ -60,9 +63,7 @@ def test_generator_default_applies_top_k(monkeypatch, top_k):
         SamplingParams(temperature=2, top_k=top_k)
     )
 
-    assert _sample(batch.sampler) == (
-        set(range(4)) if top_k == 0 else set(range(4 - top_k, 4))
-    )
+    assert _sample(batch.sampler) == expected
 
 
 def test_idle_generator_rebuilds_when_only_top_k_changes(monkeypatch):
@@ -204,6 +205,87 @@ def test_real_batch_top_k_one_matches_greedy_at_high_temperature():
     try:
         outputs = _drain(scheduler, [request.request_id])
         assert outputs[request.request_id] == [2, 2]
+    finally:
+        if scheduler.batch_generator is not None:
+            scheduler.batch_generator.close()
+
+
+@pytest.mark.parametrize("top_k", [4, 8])
+def test_real_batch_preserves_top_p_when_top_k_covers_vocabulary(top_k):
+    mx.random.seed(123)
+    scheduler = _native_scheduler()
+    scheduler.add_request(_request("restricted", max_tokens=64, temperature=2, top_k=1))
+    scheduler.add_request(
+        _request("top-p", max_tokens=64, temperature=2, top_p=0.7, top_k=top_k)
+    )
+
+    try:
+        outputs = _drain(scheduler, ["restricted", "top-p"], token_count=64)
+        assert outputs["restricted"] == [2] * 64
+        assert set(outputs["top-p"]) == {1, 2}
+    finally:
+        if scheduler.batch_generator is not None:
+            scheduler.batch_generator.close()
+
+
+def test_real_homogeneous_batch_samples_all_rows_together(monkeypatch):
+    make_sampler = Scheduler._make_request_sampler
+    sampler_rows = []
+
+    def observe_sampler(params):
+        sampler = make_sampler(params)
+
+        def sample(logprobs):
+            sampler_rows.append(logprobs.shape[0])
+            return sampler(logprobs)
+
+        return sample
+
+    monkeypatch.setattr(
+        Scheduler, "_make_request_sampler", staticmethod(observe_sampler)
+    )
+    scheduler = _native_scheduler()
+    for request_id in ("first", "second"):
+        scheduler.add_request(_request(request_id, temperature=2, top_k=1))
+
+    try:
+        assert _drain(scheduler, ["first", "second"]) == {
+            "first": [2, 2],
+            "second": [2, 2],
+        }
+        assert set(sampler_rows) == {2}
+    finally:
+        if scheduler.batch_generator is not None:
+            scheduler.batch_generator.close()
+
+
+@pytest.mark.parametrize("abort_short", [False, True], ids=["length", "abort"])
+def test_real_late_request_keeps_its_sampler_when_default_row_leaves(abort_short):
+    mx.random.seed(123)
+    scheduler = _native_scheduler()
+    short = _request("short", max_tokens=1, temperature=0)
+    scheduler.add_request(short)
+    scheduler.add_request(_request("long", max_tokens=33, temperature=0))
+
+    try:
+        for _ in short.prompt:
+            scheduler.step(max_retries=0)
+        batch = scheduler.batch_generator
+
+        late = _request("late", max_tokens=32, temperature=2, top_p=0.7, top_k=8)
+        late.prompt = [2]
+        scheduler.add_request(late)
+        if abort_short:
+            scheduler.abort_request("short")
+        transition = scheduler.step(max_retries=0)
+        assert scheduler.batch_generator is batch
+        assert transition.scheduled_request_ids == ["late"]
+        assert set(scheduler.running) == {"long", "late"}
+
+        outputs = _drain(scheduler, ["long", "late"], token_count=32)
+        assert outputs["long"] == [2] * 32
+        assert outputs["late"][0] in {1, 2}
+        assert set(outputs["late"][1:]) == {1, 2}
     finally:
         if scheduler.batch_generator is not None:
             scheduler.batch_generator.close()

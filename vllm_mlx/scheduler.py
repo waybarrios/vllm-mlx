@@ -25,6 +25,7 @@ from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tokenizer_utils import NaiveStreamingDetokenizer
 
 from .batch_compat import (
+    _install_generation_batch_sampler_compat,
     _normalize_logits_processors,
     _sanitize_batch_generator_logits_processors,
 )
@@ -1503,12 +1504,24 @@ class Scheduler:
     @staticmethod
     def _make_request_sampler(sampling_params: SamplingParams):
         """Build the complete sampling policy for one request."""
-        return make_sampler(
-            temp=sampling_params.temperature,
-            top_p=sampling_params.top_p,
-            min_p=sampling_params.min_p,
-            top_k=sampling_params.top_k,
+        temperature = sampling_params.temperature
+        top_p = sampling_params.top_p
+        min_p = sampling_params.min_p
+        top_k = sampling_params.top_k
+        sampler = make_sampler(temp=temperature, top_p=top_p, min_p=min_p)
+        if temperature == 0 or top_k <= 0:
+            return sampler
+        top_k_sampler = make_sampler(
+            temp=temperature, top_p=top_p, min_p=min_p, top_k=top_k
         )
+
+        def sample(logprobs):
+            # mlx-lm requires top_k to be smaller than the vocabulary.
+            if top_k >= logprobs.shape[-1]:
+                return sampler(logprobs)
+            return top_k_sampler(logprobs)
+
+        return sample
 
     def _create_batch_generator(
         self, sampling_params: SamplingParams
@@ -1548,6 +1561,7 @@ class Scheduler:
             # ignores max_kv_size entirely for models that define make_cache.
             max_kv_size=self._bounded_kv_size(),
         )
+        _install_generation_batch_sampler_compat(bg)
         # Set callback as attribute — used by _install_chunked_prefill
         # monkey-patch. Not a BatchGenerator constructor parameter.
         setattr(bg, "prompt_progress_callback", _prefill_progress)
@@ -1747,8 +1761,8 @@ class Scheduler:
                 logger.debug(f"Error closing BatchGenerator: {e}")
             self.batch_generator = None
 
-    def _ensure_batch_generator(self, sampling_params: SamplingParams) -> None:
-        """Ensure BatchGenerator exists with compatible settings."""
+    def _ensure_batch_generator(self, sampling_params: SamplingParams) -> bool:
+        """Ensure a generator exists and return whether its sampler matches."""
         sampler_params = (
             sampling_params.temperature,
             sampling_params.top_p,
@@ -1761,10 +1775,10 @@ class Scheduler:
             self.batch_generator is None
             or self._current_sampler_params != sampler_params
         ):
-            # Keep an active generator until its requests finish. Each new
-            # request supplies its own sampler at insertion.
+            # Keep an active generator until its requests finish. Requests
+            # with different settings supply their own sampler at insertion.
             if self.batch_generator is not None and self.running:
-                return
+                return False
 
             # Keep prefix cache across BatchGenerator recreations.
             # KV cache entries depend only on the input tokens, not on
@@ -1788,6 +1802,7 @@ class Scheduler:
             self._close_batch_generator()
             self.batch_generator = self._create_batch_generator(sampling_params)
             self._current_sampler_params = sampler_params
+        return True
 
     def _bounded_kv_size(self) -> int | None:
         """Configured KV bound, or None when there is none to apply.
@@ -2378,7 +2393,7 @@ class Scheduler:
             assert request.prompt_token_ids is not None
 
             # Ensure we have a batch generator
-            self._ensure_batch_generator(request.sampling_params)
+            use_default_sampler = self._ensure_batch_generator(request.sampling_params)
 
             if self.batch_generator is None:
                 # Put back and try again later
@@ -2515,11 +2530,17 @@ class Scheduler:
                 if cache_to_use is not None
                 else []
             )
+            # An all-default batch can sample all rows in one call.
+            request_sampler = (
+                None
+                if use_default_sampler
+                else self._make_request_sampler(request.sampling_params)
+            )
             insert_kwargs: Dict[str, Any] = {
                 "max_tokens": [request.sampling_params.max_tokens],
                 "caches": [cache_to_use] if cache_to_use else None,
                 "all_tokens": [cached_history],
-                "samplers": [self._make_request_sampler(request.sampling_params)],
+                "samplers": [request_sampler],
                 # Keep queued per-sequence state explicit. mlx-lm 0.31.3 can
                 # still turn this empty list into None while extending a
                 # prompt batch; batch_compat normalizes that transition.

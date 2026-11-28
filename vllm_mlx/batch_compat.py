@@ -1,13 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compatibility helpers for mlx-lm 0.31.3 batch state.
 
-That release can retain stale empty processor slots after filtering and can
-turn a plain request's empty slot into ``None`` while extending a prompt batch.
-Both behaviors were fixed upstream after 0.31.3 and can wedge mixed constrained
-and unconstrained traffic (#784).
+That release can retain stale empty processor and sampler slots after filtering.
+It can also turn a plain request's empty processor slot into ``None`` while
+extending a prompt batch, which can wedge mixed constrained and unconstrained
+traffic (#784).
 """
 
 from functools import wraps
+from weakref import ref
+
+
+def _install_generation_batch_sampler_compat(batch_generator) -> None:
+    """Keep all-default sampler slots aligned when a native batch shrinks."""
+    batch = getattr(batch_generator, "_generation_batch", None)
+    native_filter = getattr(type(batch), "filter", None)
+    if batch is None or not callable(native_filter) or not hasattr(batch, "samplers"):
+        return
+    batch_ref = ref(batch)
+
+    @wraps(native_filter)
+    def filter_and_normalize(keep):
+        batch = batch_ref()
+        if batch is None:
+            return
+        result = native_filter(batch, keep)
+        # mlx-lm can extend this batch before returning from the same step.
+        if len(batch.samplers) != len(batch.uids) and not any(batch.samplers):
+            batch.samplers = [None] * len(batch.uids)
+        return result
+
+    batch.filter = filter_and_normalize
 
 
 def _normalize_logits_processors(logits_processors):
