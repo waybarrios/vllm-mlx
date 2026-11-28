@@ -6807,8 +6807,11 @@ async def _stream_anthropic_messages(
             if hasattr(output, "completion_tokens") and output.completion_tokens:
                 completion_tokens = output.completion_tokens
 
+            finalize_reasoning = output_finished and (
+                use_reasoning or disabled_reasoning_latched
+            )
             if not delta_text and not (
-                (use_reasoning and output_finished)
+                finalize_reasoning
                 or (tool_parser and tool_markup_possible and output_finished)
             ):
                 continue
@@ -6816,7 +6819,7 @@ async def _stream_anthropic_messages(
             # Filter special tokens
             filtered = SPECIAL_TOKENS_PATTERN.sub("", delta_text)
             if not filtered and not (
-                (use_reasoning and output_finished)
+                finalize_reasoning
                 or (tool_parser and tool_markup_possible and output_finished)
             ):
                 continue
