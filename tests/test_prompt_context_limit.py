@@ -549,3 +549,46 @@ def test_batched_completion_prompt_counts_the_scheduler_encoding():
 
     assert engine.count_prompt_tokens("<s> " + _words(CONTEXT - 1)) == CONTEXT + 1
 
+
+class _IdsTokenizer(_TemplateTokenizer):
+    """Returns token IDs from the template when asked to tokenize."""
+
+    def __init__(self, ids):
+        super().__init__()
+        self.ids = ids
+        self.encodes = 0
+
+    def apply_chat_template(self, messages, **kwargs):
+        if kwargs.get("tokenize"):
+            return list(self.ids)
+        return super().apply_chat_template(messages, **kwargs)
+
+    def encode(self, text, add_special_tokens=True):
+        self.encodes += 1
+        return super().encode(text, add_special_tokens=add_special_tokens)
+
+
+def test_batched_engine_counts_template_token_ids_directly():
+    tokenizer = _IdsTokenizer(list(range(CONTEXT + 5)))
+    engine = _batched_engine(_ModelWithArgs(CONTEXT), tokenizer)
+
+    count = engine.count_chat_prompt_tokens(
+        [{"role": "user", "content": "hi"}],
+        chat_template_kwargs={"tokenize": True, "return_dict": False},
+    )
+
+    assert count == CONTEXT + 5
+    assert tokenizer.encodes == 0
+
+
+def test_batched_template_token_ids_over_context_are_refused(make_client):
+    tokenizer = _IdsTokenizer(list(range(CONTEXT + 5)))
+    client = make_client(_batched_engine(_ModelWithArgs(CONTEXT), tokenizer))
+
+    response = client.post(
+        "/v1/chat/completions",
+        json=_chat(2, chat_template_kwargs={"tokenize": True, "return_dict": False}),
+    )
+
+    _assert_refusal(response, CONTEXT + 5, "messages")
+

@@ -295,6 +295,9 @@ class BatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             enable_thinking=enable_thinking,
         )
+        if not isinstance(prompt, str):
+            # A template run with tokenize=True returns the IDs the scheduler takes.
+            return len(prompt)
         return self.count_prompt_tokens(prompt)
 
     def count_prompt_tokens(self, prompt: str) -> int | None:
