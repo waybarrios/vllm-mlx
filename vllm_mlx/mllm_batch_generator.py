@@ -22,7 +22,18 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    TypedDict,
+    cast,
+)
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -30,6 +41,7 @@ import mlx.nn as nn
 from .memory_cache import (
     MemoryAwarePrefixCache,
     MemoryCacheConfig,
+    _CacheEntry,
     is_text_only_prefix_cache_request,
 )
 from .multimodal_processor import MultimodalProcessor
@@ -51,8 +63,12 @@ def _processors_can_retire(processors: Optional[List[Callable]]) -> bool:
     if os.getenv("VLLM_MLX_ENABLE_THINKING_RETIREMENT_RESUME") != "1":
         return False
     return bool(processors) and any(
-        isinstance(getattr(p, "is_retired", None), bool) for p in processors
+        isinstance(getattr(p, "is_retired", None), bool) for p in processors or []
     )
+
+
+def _request_has_media(request: "MLLMBatchRequest") -> bool:
+    return bool(request.images or request.videos or request.audio)
 
 
 def _mark_mtp_attempts_on_primary_responses(
@@ -115,7 +131,9 @@ def _sampling_logprobs(logits: mx.array, request: Any) -> mx.array:
     if temperature in (0, 0.0):
         token = mx.argmax(logprobs, axis=-1)
         result = mx.full(logprobs.shape, -float("inf"))
-        return mx.put_along_axis(result, token[:, None], 0.0, axis=-1)
+        return mx.put_along_axis(
+            result, token[:, None], mx.array(0.0, dtype=result.dtype), axis=-1
+        )
 
     if 0.0 < top_p < 1.0:
         logprobs = apply_top_p(logprobs, top_p)
@@ -245,6 +263,12 @@ class MLLMBatchRequest:
     num_tokens: int = 0  # Tokens generated so far
     output_tokens: List[int] = field(default_factory=list)
 
+    # Request-local Qwen mRoPE continuation state. The language model also
+    # keeps a process-global copy, but continuous batching cannot safely use
+    # one request's value for another request or for a restored prefix.
+    rope_deltas: Optional[mx.array] = None
+    prompt_position_ids: Optional[mx.array] = None
+
     # Vision state (populated after initial VLM forward pass)
     vision_encoded: bool = False
     cross_attention_states: Optional[Any] = None  # For models that use cross-attention
@@ -268,6 +292,7 @@ class MLLMBatchResponse:
     from_draft: bool = False  # True when this response is an accepted MTP draft
     mtp_attempted: bool = False  # True when the primary step attempted MTP
     mtp_attempted_count: int = 0  # Number of draft tokens attempted
+    prompt_tokens: Optional[int] = None  # Authoritative prompt token count from prefill
     cached_tokens: int | None = None  # Request-owned cached prompt positions
     specprefill_outcome: Optional[SpecPrefillOutcome] = None
 
@@ -313,7 +338,6 @@ class MLLMBatch:
             self.logits_processors = [self.logits_processors[k] for k in keep_idx]
         if self.samplers is not None:
             self.samplers = [self.samplers[k] for k in keep_idx]
-
         keep_idx_array = mx.array(keep_idx, mx.int32)
         if self.decode_rope_deltas is not None:
             self.decode_rope_deltas = self.decode_rope_deltas[keep_idx_array]
@@ -323,6 +347,46 @@ class MLLMBatch:
         for c in self.cache:
             if hasattr(c, "filter"):
                 c.filter(keep_idx_array)
+
+        self._sync_reshuffle_metadata()
+
+    def _sync_reshuffle_metadata(self) -> None:
+        """Materialize per-layer cache metadata after a membership change.
+
+        The decode loop only evaluates ``y``/``logprobs`` and their
+        ancestors. ``BatchKVCache.offset`` is written every step and rebuilt
+        on every filter/extend but never read by the decode-time forward
+        graph (``make_mask`` passes the Python-int ``_idx`` as the mask
+        offset), so it stays lazy and transitively retains the pre-reshuffle
+        graph -- and every buffer feeding it -- for the lifetime of the
+        batch. Under continuous traffic the batch never drains, so the
+        retained Metal buffer handles accumulate per membership change until
+        the per-process resource limit (499000) aborts the server.
+        ``left_padding`` is consumed by ``make_mask`` and forced by
+        ``filter()`` itself, so it usually self-materializes; it and
+        ``lengths`` are swept anyway because ``ArraysCache`` metadata has no
+        decode-time reader on hybrid models and evaluating an
+        already-materialized array is free. ``BatchRotatingKVCache`` guards
+        itself against the same hazard upstream via ``mx.depends`` on
+        ``(left_padding, offset)``; plain ``BatchKVCache`` has no such
+        guard. Recurses into ``CacheList`` containers so hybrid models that
+        wrap per-layer caches get the same protection.
+        """
+        sync = []
+        stack = list(self.cache)
+        while stack:
+            c = stack.pop()
+            if c is None:
+                continue
+            children = getattr(c, "caches", None)
+            if children is not None:
+                stack.extend(children)
+            for name in ("offset", "left_padding", "lengths"):
+                a = getattr(c, name, None)
+                if isinstance(a, mx.array):
+                    sync.append(a)
+        if sync:
+            mx.eval(*sync)
 
     def extend(self, other: "MLLMBatch") -> None:
         """
@@ -360,6 +424,7 @@ class MLLMBatch:
                 if self.decode_rope_deltas is not None
                 else other.decode_rope_deltas
             )
+            assert template is not None
             self_len = len(self.uids) - len(other.uids)
             left = self.decode_rope_deltas
             right = other.decode_rope_deltas
@@ -384,6 +449,8 @@ class MLLMBatch:
                 except Exception as e:
                     logger.warning(f"Failed to extend cache: {e}")
 
+        self._sync_reshuffle_metadata()
+
     def extract_cache(self, idx: int) -> List[Any]:
         """
         Extract cache for a single request (for prefix caching).
@@ -398,21 +465,23 @@ class MLLMBatch:
             RotatingKVCache,
         )
 
-        result = []
+        result: List[Any] = []
         for c in self.cache:
             if not hasattr(c, "extract"):
                 result.append(None)
             elif isinstance(c, BatchRotatingKVCache):
                 # Custom extraction: clamp left_padding to >= 0
                 cache = RotatingKVCache(c.max_size)
-                padding = max(0, c.left_padding[idx].item())
+                padding = max(0, cast(int, c.left_padding[idx].item()))
                 offset = c.offset[idx].item()
+                assert c.keys is not None
+                assert c.values is not None
                 cache.keys = c.keys[idx : idx + 1]
                 cache.values = c.values[idx : idx + 1]
                 cache._idx = c._idx
                 if c.rotated:
-                    cache.keys = mx.roll(cache.keys, -c._idx, axis=2)
-                    cache.values = mx.roll(cache.values, -c._idx, axis=2)
+                    cache.keys = mx.roll(cache.keys, -c._idx, 2)
+                    cache.values = mx.roll(cache.values, -c._idx, 2)
                     cache._idx = c.max_size
                 cache.keys = mx.contiguous(cache.keys[:, :, padding : cache._idx])
                 cache.values = mx.contiguous(cache.values[:, :, padding : cache._idx])
@@ -482,6 +551,33 @@ def _left_pad_prompts(
     return mx.array([[0] * (max_length - len(p)) + list(p) for p in prompts])
 
 
+class _PenaltyKwargs(TypedDict, total=False):
+    repetition_penalty: float
+    presence_penalty: float
+
+
+class _SpecPrefillStats(TypedDict):
+    decisions: int
+    engaged: int
+    fallbacks: int
+    original_tokens: int
+    selected_tokens: int
+    bypass_counts: Dict[str, int]
+
+
+class _PartialPrefill(TypedDict):
+    request: MLLMBatchRequest
+    cache: List[Any]
+    remaining_ids: mx.array
+    processed: int
+    total: int
+    cached_count: int
+    chunk_count: int
+    checkpoint_at: Optional[int]
+    checkpoint_key: Optional[List[int]]
+    checkpoint_entry: Optional[_CacheEntry]
+
+
 class MLLMBatchGenerator:
     """
     Batch generator for Vision Language Models.
@@ -508,6 +604,12 @@ class MLLMBatchGenerator:
 
     # Generation stream for async eval
     _stream = None
+
+    if TYPE_CHECKING:
+        get_mtp_stats: Callable[[], Dict[str, Any]]
+        _inner_next: Callable[[], List[MLLMBatchResponse]]
+        _partial: Optional[_PartialPrefill]
+        _chunked_prefill_budget: int
 
     def __init__(
         self,
@@ -560,7 +662,7 @@ class MLLMBatchGenerator:
         self.specprefill_backbone_pct = specprefill_backbone_pct
         self.specprefill_runtime_reason = specprefill_runtime_reason
         self._mtp_runtime_implementation: Optional[str] = None
-        self._specprefill_stats = {
+        self._specprefill_stats: _SpecPrefillStats = {
             "decisions": 0,
             "engaged": 0,
             "fallbacks": 0,
@@ -570,7 +672,7 @@ class MLLMBatchGenerator:
         }
 
         # Get language model for text generation
-        self.language_model = getattr(model, "language_model", model)
+        self.language_model: Any = getattr(model, "language_model", model)
 
         # Check if this is actually a VLM with separate language model
         self.is_vlm = hasattr(model, "language_model")
@@ -621,6 +723,10 @@ class MLLMBatchGenerator:
         # Set operations are GIL-protected, safe across event-loop and
         # executor threads.
         self._aborted_request_ids: set = set()
+        # Metadata-only synchronization between checkpoint publication and
+        # cancellation. The lock is never held across MLX evaluation.
+        self._prefix_checkpoint_lock = threading.Lock()
+        self._request_prefix_checkpoints: Dict[str, Dict[str, Any]] = {}
 
         # Deferred removal queue — UIDs scheduled for removal from another
         # thread (typically the event loop on client disconnect).  The
@@ -679,7 +785,7 @@ class MLLMBatchGenerator:
         self._old_wired_limit = None
         if mx.metal.is_available():
             self._old_wired_limit = mx.set_wired_limit(
-                mx.device_info()["max_recommended_working_set_size"]
+                cast(int, mx.device_info()["max_recommended_working_set_size"])
             )
 
     def _normalize_chat_template_for_prefix_cache(self) -> None:
@@ -755,7 +861,19 @@ class MLLMBatchGenerator:
         (typically ``<think>\\n`` = 2 tokens for Qwen3/Qwen3.5).
 
         Returns 0 if the template doesn't support ``enable_thinking``.
+
+        Also records ``_think_suffixes``: the token ids of the think block a
+        generation prompt ends with when thinking is enabled (``<think>\n``)
+        and, if the template appends one, when it is disabled (e.g.
+        ``<think>\n\n</think>\n\n``). Empty when unknown. Hybrid prefill
+        uses them to find a prompt's conversation boundary.
+
+        Templates whose enabled prompt ends with no think tag but whose
+        disabled prompt appends a short empty thought block after the same
+        assistant header (Gemma 4: ``<|channel>thought\\n<channel|>``) record
+        only the disabled block and return 0.
         """
+        self._think_suffixes: Tuple[Tuple[int, ...], ...] = ()
         try:
             # Find something with apply_chat_template
             applicator = None
@@ -797,6 +915,27 @@ class MLLMBatchGenerator:
                     suffix_tokens = tokenizer.encode(tag)
                     base_tokens = tokenizer.encode("")
                     suffix_len = len(suffix_tokens) - len(base_tokens)
+                    # The disabled think block is the tail of the disabled
+                    # prompt from its last think opener, when it follows the
+                    # same assistant header (earlier text can differ, e.g. a
+                    # thinking system preamble). Only a short block qualifies.
+                    header = text_with[: -len(tag)]
+                    pos = text_without.rfind(tag.strip())
+                    disabled = text_without[pos:] if pos >= 0 else ""
+                    tail = min(8, len(header))
+                    if len(disabled) > 64 or (
+                        text_without[:pos][-tail:] != header[-tail:]
+                    ):
+                        disabled = ""
+                    self._think_suffixes = tuple(
+                        ids
+                        for ids in (
+                            self._suffix_token_ids(tokenizer, text, base_tokens)
+                            for text in (tag, disabled)
+                            if text
+                        )
+                        if ids
+                    )
                     if suffix_len > 0:
                         logger.info(
                             f"[think_suffix] Detected think tag "
@@ -804,9 +943,35 @@ class MLLMBatchGenerator:
                         )
                     return max(0, suffix_len)
 
+            # No think tag when enabled, but the disabled prompt may still
+            # append an empty thought block after the same assistant header.
+            # The enabled prompt is then a prefix of the next turn already;
+            # only the disabled block marks a conversation boundary.
+            tail = min(8, len(text_with))
+            header = text_with[-tail:] if tail else ""
+            pos = text_without.rfind(header) if header else -1
+            disabled = text_without[pos + tail :] if pos >= 0 else ""
+            if 0 < len(disabled) <= 64:
+                tokenizer = getattr(self.processor, "tokenizer", self.processor)
+                ids = self._suffix_token_ids(tokenizer, disabled, tokenizer.encode(""))
+                if ids:
+                    self._think_suffixes = (ids,)
+                    logger.info(
+                        f"[think_suffix] Detected disabled thought block "
+                        f"= {len(ids)} token(s)"
+                    )
             return 0
         except Exception:
             return 0
+
+    @staticmethod
+    def _suffix_token_ids(tokenizer, text: str, base_tokens) -> Tuple[int, ...]:
+        """Token ids of ``text`` without the tokenizer's ``encode("")`` prefix."""
+        ids = list(tokenizer.encode(text))
+        base = list(base_tokens)
+        if len(ids) <= len(base) or ids[: len(base)] != base:
+            return ()
+        return tuple(int(t) for t in ids[len(base) :])
 
     def close(self) -> None:
         """Release resources and reset wired limit."""
@@ -820,10 +985,22 @@ class MLLMBatchGenerator:
 
         Called from the event loop thread when a client disconnects.
         The prefill loop checks this set between chunks and raises
-        PrefillAbortedError to exit early.
+        PrefillAbortedError to exit early. An abort that wins the checkpoint
+        commit lock prevents publication. Once the complete prompt boundary
+        has been committed successfully, the entry is valid independent of
+        the request and may remain reusable after a later disconnect.
         """
-        self._aborted_request_ids.add(request_id)
+        with self._prefix_checkpoint_lock:
+            self._aborted_request_ids.add(request_id)
+            state = self._request_prefix_checkpoints.pop(request_id, None)
+            if state is not None:
+                state["cancelled"] = True
         logger.info(f"[abort_prefill] Marked {request_id} for prefill abort")
+
+    def _discard_prefill_checkpoint(self, request_id: str) -> None:
+        """Forget request-local checkpoint publication state."""
+        with self._prefix_checkpoint_lock:
+            self._request_prefix_checkpoints.pop(request_id, None)
 
     def schedule_removal(self, uids: List[int]) -> None:
         """Thread-safe deferred removal of UIDs from the batch.
@@ -1151,6 +1328,13 @@ class MLLMBatchGenerator:
             logger.warning("Prefix cache copy rejected: %s", exc)
             return None
 
+    def _clone_prefix_for_replay(self, cache_list):
+        """Clone cached backing so replay cannot mutate the stored entry."""
+        clone = getattr(self.prefix_cache, "clone_for_replay", None)
+        if callable(clone):
+            return clone(cache_list)
+        return self._copy_prefix_cache(cache_list)
+
     @classmethod
     def _cache_leaves(cls, cache_list) -> Iterator[Any]:
         """Yield cache leaves from a possibly nested CacheList topology."""
@@ -1253,8 +1437,239 @@ class MLLMBatchGenerator:
                 return None
         return copied
 
+    @classmethod
+    def _needs_prefill_checkpoint(cls, cache_list, pending_tokens: int = 0) -> bool:
+        """Return whether any cache leaf cannot be rewound after generation.
+
+        Hybrid models such as Qwen3.5 mix ordinary KV caches with recurrent
+        ``ArraysCache`` state.  The recurrent state is safe to snapshot and
+        resume, but it cannot be rewound after output tokens have advanced it.
+        Such models must therefore store their reusable prompt state while
+        prefill is still at the cache-key boundary.
+
+        ``pending_tokens`` is the number of prompt tokens about to be
+        prefilled. A sliding-window ``RotatingKVCache`` is rewindable while
+        empty but not once it wraps, so it needs a checkpoint when the
+        pending tokens will fill its window.
+        """
+        for cache in cls._cache_leaves(cache_list):
+            is_trimmable = getattr(cache, "is_trimmable", None)
+            if not callable(is_trimmable) or not is_trimmable():
+                return True
+            max_size = getattr(cache, "max_size", None)
+            offset = getattr(cache, "offset", 0)
+            if (
+                pending_tokens > 0
+                and isinstance(max_size, int)
+                and isinstance(offset, int)
+                and offset + pending_tokens >= max_size
+            ):
+                return True
+        return False
+
+    def _derive_request_rope_deltas(
+        self, request: MLLMBatchRequest
+    ) -> Optional[mx.array]:
+        """Derive request-local mRoPE continuation state from the full prompt."""
+        get_rope_index = getattr(type(self.language_model), "get_rope_index", None)
+        if not callable(get_rope_index):
+            return None
+        input_ids = request.input_ids
+        if input_ids is None:
+            raise RuntimeError("cannot derive rope_deltas without input_ids")
+        if input_ids.ndim == 1:
+            input_ids = input_ids[None, :]
+        video_grid_thw = request.extra_kwargs.get("video_grid_thw")
+        position_ids, rope_deltas = get_rope_index(
+            self.language_model,
+            input_ids,
+            request.image_grid_thw,
+            video_grid_thw,
+            request.attention_mask,
+        )
+        if position_ids.ndim not in (2, 3):
+            raise RuntimeError(
+                f"position_ids must be rank 2 or 3, got rank {position_ids.ndim}"
+            )
+        if rope_deltas is None:
+            return mx.zeros((input_ids.shape[0], 1), dtype=mx.int32)
+        if rope_deltas.ndim == 0:
+            rope_deltas = rope_deltas.reshape(1, 1)
+        elif rope_deltas.ndim == 1:
+            rope_deltas = rope_deltas[:, None]
+        if rope_deltas.shape[0] != input_ids.shape[0]:
+            raise RuntimeError(
+                f"rope_deltas batch {rope_deltas.shape[0]} does not match "
+                f"request batch {input_ids.shape[0]}"
+            )
+        request.prompt_position_ids = position_ids
+        deltas: mx.array = rope_deltas
+        return deltas
+
+    @staticmethod
+    def _language_model_kwargs(
+        request: MLLMBatchRequest,
+        position_start: Optional[int] = None,
+        position_end: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        rope_deltas = getattr(request, "rope_deltas", None)
+        kwargs = {} if rope_deltas is None else {"rope_deltas": rope_deltas}
+        position_ids = getattr(request, "prompt_position_ids", None)
+        if (
+            position_ids is not None
+            and position_start is not None
+            and position_end is not None
+        ):
+            if position_ids.ndim == 2:
+                kwargs["position_ids"] = position_ids[:, position_start:position_end]
+            else:
+                kwargs["position_ids"] = position_ids[:, :, position_start:position_end]
+        return kwargs
+
+    @staticmethod
+    def _batch_rope_deltas(
+        requests: List[MLLMBatchRequest],
+    ) -> Optional[mx.array]:
+        # Sparse media prefill derives a continuation delta from the selected
+        # tokens. Dense and text-only requests retain their full-prompt delta.
+        deltas = []
+        for request in requests:
+            delta = getattr(request, "decode_rope_delta", None)
+            if delta is None:
+                delta = getattr(request, "rope_deltas", None)
+            deltas.append(delta)
+        if not deltas or all(delta is None for delta in deltas):
+            return None
+        if any(delta is None for delta in deltas):
+            raise RuntimeError("Cannot batch mixed mRoPE and non-mRoPE requests")
+        return mx.concatenate(cast(List[mx.array], deltas), axis=0)
+
+    def _conversation_boundary(self, token_ids: List[int]) -> Optional[int]:
+        """Return the token count before a trailing think suffix, else None.
+
+        A generation prompt ends with the template's think block: ``<think>\\n``
+        with thinking enabled and, for templates such as Qwen3.5's,
+        ``<think>\\n\\n</think>\\n\\n`` with it disabled. Once the turn is
+        replayed as history the template renders that position differently
+        (or drops it), so the full prompt is not a token prefix of the next
+        turn, but the prompt up to the think block is. Prompts that end with
+        neither (no think template) have no boundary.
+        """
+        suffixes = sorted(getattr(self, "_think_suffixes", ()) or (), key=len)
+        for suffix in reversed(suffixes):
+            if 0 < len(suffix) < len(token_ids) and (
+                tuple(token_ids[-len(suffix) :]) == tuple(suffix)
+            ):
+                return len(token_ids) - len(suffix)
+        return None
+
+    def _prefill_checkpoint_plan(self, input_ids, cache_list, start: int = 0):
+        """Return ``(token_count, key)`` for a non-rewindable prompt cache.
+
+        Hybrid recurrent state cannot be rewound, so the only reusable states
+        are those captured exactly at a cache key boundary. When the prompt
+        ends with the think suffix, checkpoint at the conversation boundary
+        (see :meth:`_conversation_boundary`); that entry replaces the
+        full-prompt entry, so the next turn hits it without any rewind and an
+        exact repeat replays only the suffix. Otherwise the full prompt state
+        and its final logits are stored after prefill, as before.
+
+        ``start`` is the number of prompt tokens already restored from the
+        prefix cache. Boundaries at or before it cannot be captured during
+        this prefill.
+        """
+        if self.prefix_cache is None:
+            return None, None
+        token_ids = cast(List[int], input_ids.reshape(-1).tolist())
+        if not self._needs_prefill_checkpoint(
+            cache_list, pending_tokens=len(token_ids) - start
+        ):
+            return None, None
+        boundary = self._conversation_boundary(token_ids)
+        if boundary is None or boundary <= start:
+            return None, None
+        return boundary, token_ids[:boundary]
+
+    def _publish_prefill_checkpoint(
+        self, request_id: str, checkpoint_entry: Any, *, evict_prefixes: bool = False
+    ) -> bool:
+        """Publish one checkpoint without racing cancellation ownership.
+
+        ``evict_prefixes`` drops stored entries whose key is a strict prefix
+        of this one. Prefill that started from a prefix-cache hit passes True:
+        its entry extends the one it was restored from and supersedes it, so a
+        growing conversation holds one entry instead of one per turn.
+        """
+        with self._prefix_checkpoint_lock:
+            if request_id in self._aborted_request_ids:
+                self._aborted_request_ids.discard(request_id)
+                raise PrefillAbortedError(request_id)
+            if checkpoint_entry is None:
+                return False
+            checkpoint_state: Dict[str, Any] = {
+                "key": list(checkpoint_entry.tokens),
+                "cancelled": False,
+            }
+            self._request_prefix_checkpoints[request_id] = checkpoint_state
+
+        def _commit_allowed() -> bool:
+            return (
+                self._request_prefix_checkpoints.get(request_id) is checkpoint_state
+                and not checkpoint_state["cancelled"]
+            )
+
+        assert self.prefix_cache is not None
+        stored = self.prefix_cache.commit_prepared(
+            checkpoint_entry,
+            evict_prefixes=evict_prefixes,
+            commit_lock=self._prefix_checkpoint_lock,
+            commit_guard=_commit_allowed,
+        )
+
+        with self._prefix_checkpoint_lock:
+            current = self._request_prefix_checkpoints.get(request_id)
+            if current is checkpoint_state:
+                self._request_prefix_checkpoints.pop(request_id, None)
+        if checkpoint_state["cancelled"]:
+            self._aborted_request_ids.discard(request_id)
+            raise PrefillAbortedError(request_id)
+        return stored
+
+    def _publish_prompt_state(
+        self,
+        req: MLLMBatchRequest,
+        cache: List[Any],
+        last_logits: Any,
+        *,
+        extends_cached: bool,
+    ) -> bool:
+        """Keep a resident conversation checkpoint or store the full prompt.
+
+        For non-rewindable caches, store the final logits with the full prompt
+        so exact resends can reuse it. A full prompt ending in a think suffix
+        cannot supersede a shorter checkpoint for future conversation turns.
+        """
+        if (
+            self.prefix_cache is None
+            or not is_text_only_prefix_cache_request(req)
+            or not self._needs_prefill_checkpoint(cache)
+            or not callable(getattr(self.prefix_cache, "prepare_store", None))
+        ):
+            return False
+        assert req.input_ids is not None
+        token_ids = cast(List[int], req.input_ids.reshape(-1).tolist())
+        boundary = self._conversation_boundary(token_ids)
+        if boundary is not None and token_ids[:boundary] in self.prefix_cache:
+            return True
+        entry = self.prefix_cache.prepare_store(
+            token_ids, cache, auxiliary={"last_logits": last_logits}
+        )
+        return self._publish_prefill_checkpoint(
+            req.request_id, entry, evict_prefixes=extends_cached and boundary is None
+        )
+
     def _run_chunked_text_prefill(
-        self, request: MLLMBatchRequest, cache: List[Any]
+        self, request: MLLMBatchRequest, cache: List[Any], start: int = 0
     ) -> mx.array:
         """
         Run prefill in chunks for text-only requests, reporting real progress.
@@ -1263,36 +1678,56 @@ class MLLMBatchGenerator:
         model, updating ``_prefill_progress`` after each chunk so the status
         endpoint can report accurate prefill percentage.
 
+        ``start`` is the number of leading prompt tokens already held by
+        ``cache`` (a prefix-cache hit); prefill resumes there. Positions and
+        the hybrid checkpoint plan stay absolute.
+
         Returns:
             Logits from the last chunk (same contract as _run_vision_encoding).
         """
         input_ids = request.input_ids
+        assert input_ids is not None
         if input_ids.ndim == 1:
             input_ids = input_ids[None, :]
 
         total = input_ids.shape[1]
         step = self.prefill_step_size
 
-        # Short prompt — process in one shot (no chunking overhead)
-        if total <= step:
+        checkpoint_at, checkpoint_key = self._prefill_checkpoint_plan(
+            input_ids, cache, start
+        )
+
+        # Short prompts without a required hybrid checkpoint can avoid the
+        # chunk loop while retaining request-local mRoPE inputs.
+        if total - start <= step and checkpoint_at is None:
             self._prefill_progress[request.request_id] = (total, total)
-            output = self.language_model(input_ids, cache=cache)
+            output = self.language_model(
+                input_ids[:, start:],
+                cache=cache,
+                **self._language_model_kwargs(request, start, total),
+            )
+            if request.request_id in self._aborted_request_ids:
+                self._aborted_request_ids.discard(request.request_id)
+                raise PrefillAbortedError(request.request_id)
             request.vision_encoded = True
             # Release preprocessed inputs after encoding (issue #442)
             self._release_preprocessed_inputs(request)
-            if hasattr(output, "logits"):
-                return output.logits
-            return output
+            short_output: mx.array = (
+                output.logits if hasattr(output, "logits") else output
+            )
+            return short_output
 
-        logger.info(
-            f"[chunked_prefill] Starting {request.request_id[:12]}: "
-            f"{total} tokens, step={step}"
-        )
+        if total - start > step or checkpoint_at is not None:
+            logger.info(
+                f"[chunked_prefill] Starting {request.request_id[:12]}: "
+                f"{total - start} tokens (cached={start}), step={step}"
+            )
 
-        # Process all chunks except the last
-        processed = 0
+        processed = start
         chunk_count = 0
-        while processed + step < total:
+        output = None
+        checkpoint_entry = None
+        while processed < total:
             # Check for abort between chunks (client disconnect)
             if request.request_id in self._aborted_request_ids:
                 self._aborted_request_ids.discard(request.request_id)
@@ -1302,16 +1737,52 @@ class MLLMBatchGenerator:
                 )
                 raise PrefillAbortedError(request.request_id)
 
-            chunk = input_ids[:, processed : processed + step]
-            self.language_model(chunk, cache=cache)
+            end = min(processed + step, total)
+            if checkpoint_at is not None and processed < checkpoint_at < end:
+                end = checkpoint_at
+
+            chunk = input_ids[:, processed:end]
+            output = self.language_model(
+                chunk,
+                cache=cache,
+                **self._language_model_kwargs(request, processed, end),
+            )
+            processed = end
+            chunk_count += 1
+
+            if checkpoint_at is not None and processed == checkpoint_at:
+                # KVCache writes suffix tokens into preallocated arrays in
+                # place. Materialize the active state before detaching it so
+                # the cold continuation and the restored continuation start
+                # from the same realized recurrent/KV state. Publish only
+                # after the remaining prefill succeeds.
+                _eval_prompt_cache(cache)
+                checkpoint_snapshot = self._rewind_prefix_cache(cache, 0)
+                if checkpoint_snapshot is not None:
+                    assert self.prefix_cache is not None
+                    checkpoint_entry = self.prefix_cache.prepare_store(
+                        checkpoint_key, checkpoint_snapshot
+                    )
+                    if checkpoint_entry is not None:
+                        continuation = self._clone_prefix_for_replay(
+                            checkpoint_entry.cache
+                        )
+                        if continuation is None or not self._prepare_rotating_caches(
+                            continuation
+                        ):
+                            checkpoint_entry = None
+                        else:
+                            cache[:] = continuation
+
+            if processed == total:
+                break
+
             # Eval ALL cache types to break the lazy graph between chunks.
             # ArraysCache (e.g. GatedDeltaNet) has .state; KVCache (full
             # attention) has .keys/.values. Hybrid models like Qwen3.5 use
             # both. Skipping either type lets the computation graph grow
             # across chunks → OOM on long prompts.
             _eval_prompt_cache(cache)
-            processed += step
-            chunk_count += 1
             self._prefill_progress[request.request_id] = (processed, total)
 
             # Log progress every 10 chunks so operators can see prefill
@@ -1329,23 +1800,37 @@ class MLLMBatchGenerator:
             if chunk_count % 4 == 0:
                 mx.clear_cache()
 
-        # Last chunk — return logits for sampling
-        last_chunk = input_ids[:, processed:]
-        output = self.language_model(last_chunk, cache=cache)
+        final_output: mx.array = output.logits if hasattr(output, "logits") else output
+
+        # A disconnect may arrive while the final suffix is executing.  Do
+        # not let an aborted or failed prefill populate or evict shared cache
+        # state merely because its checkpoint was reached.
+        if checkpoint_entry is not None:
+            # The final suffix forward is lazy. Complete both its logits and
+            # cache-state writes before the publication guard can declare the
+            # prompt checkpoint valid. Ordinary rewindable prefill retains its
+            # existing lazy sampling path.
+            _eval_prompt_cache(cache)
+            mx.eval(final_output)
+            self._publish_prefill_checkpoint(
+                request.request_id, checkpoint_entry, evict_prefixes=start > 0
+            )
+        elif request.request_id in self._aborted_request_ids:
+            self._aborted_request_ids.discard(request.request_id)
+            raise PrefillAbortedError(request.request_id)
+
         request.vision_encoded = True
         # Release preprocessed inputs after encoding (issue #442)
         self._release_preprocessed_inputs(request)
         self._prefill_progress[request.request_id] = (total, total)
 
-        if chunk_count > 0:
+        if chunk_count > 1:
             logger.info(
                 f"[chunked_prefill] Completed {request.request_id[:12]}: "
-                f"{total} tokens in {chunk_count + 1} chunks"
+                f"{total} tokens in {chunk_count} chunks"
             )
 
-        if hasattr(output, "logits"):
-            return output.logits
-        return output
+        return final_output
 
     def _run_vision_encoding(
         self, request: MLLMBatchRequest, cache: Optional[List[Any]] = None
@@ -1379,6 +1864,7 @@ class MLLMBatchGenerator:
         # The VLM passes cache= through to self.language_model(),
         # so the language model writes KV state directly into our cache.
         input_ids = request.input_ids
+        assert input_ids is not None
         if input_ids.ndim == 1:
             input_ids = input_ids[None, :]
 
@@ -1392,9 +1878,8 @@ class MLLMBatchGenerator:
         self._release_preprocessed_inputs(request)
 
         # Handle LanguageModelOutput or plain tensor
-        if hasattr(output, "logits"):
-            return output.logits
-        return output
+        logits: mx.array = output.logits if hasattr(output, "logits") else output
+        return logits
 
     @staticmethod
     def _release_preprocessed_inputs(request: MLLMBatchRequest) -> None:
@@ -1518,6 +2003,8 @@ class MLLMBatchGenerator:
                 self._aborted_request_ids.discard(request.request_id)
                 raise PrefillAbortedError(request.request_id)
 
+        assert config.keep_pct is not None
+        assert config.backbone_pct is not None
         try:
             logits, decode_rope_delta, selected_tokens = run_media_specprefill(
                 self.model,
@@ -1588,7 +2075,7 @@ class MLLMBatchGenerator:
                 self.language_model, "_rope_deltas", None
             )
 
-    def _process_prompts(self, requests: List[MLLMBatchRequest]) -> MLLMBatch:
+    def _process_prompts(self, requests: List[MLLMBatchRequest]) -> Optional[MLLMBatch]:
         """
         Process a batch of requests through vision encoding and initial prefill.
 
@@ -1613,6 +2100,7 @@ class MLLMBatchGenerator:
         for req in requests:
             try:
                 self._preprocess_request(req)
+                req.rope_deltas = self._derive_request_rope_deltas(req)
             except Exception as e:
                 logger.error(
                     f"Failed to preprocess request {req.request_id}: "
@@ -1646,7 +2134,7 @@ class MLLMBatchGenerator:
             need_pres = req.presence_penalty and req.presence_penalty != 0.0
             combined: List[Callable] = []
             if need_rep or need_pres:
-                lp_kwargs = {}
+                lp_kwargs: _PenaltyKwargs = {}
                 if need_rep:
                     lp_kwargs["repetition_penalty"] = req.repetition_penalty
                 if need_pres:
@@ -1681,6 +2169,8 @@ class MLLMBatchGenerator:
             sample_logits = logits
             processors = logits_processors_by_request.get(req.request_id)
             if processors:
+                # Processors may mutate their input; preserve reusable prompt logits.
+                sample_logits = logits + 0
                 empty_tokens = mx.array([], dtype=mx.uint32)
                 for processor in processors:
                     sample_logits = processor(empty_tokens, sample_logits)
@@ -1735,19 +2225,33 @@ class MLLMBatchGenerator:
                 # deltas. Restrict shared prefix state to text-only requests.
                 cached_kv = None
                 remaining_ids = None
+                cached_last_logits = None
                 if self.prefix_cache is not None and is_text_only_prefix_cache_request(
                     req
                 ):
-                    input_ids_list = req.input_ids.reshape(-1).tolist()
-                    # Strip think suffix from lookup key so stored entries
-                    # (also stripped) match as clean PREFIX.
-                    S = self._think_suffix_len
-                    lookup_ids = input_ids_list[:-S] if S > 0 else input_ids_list
-                    cached_kv, remaining_ids = self.prefix_cache.fetch(lookup_ids)
-                    # Append think suffix back to remaining so the model
-                    # sees the full generation prompt (<think>\n).
-                    if cached_kv is not None and S > 0:
-                        remaining_ids = list(remaining_ids) + input_ids_list[-S:]
+                    assert req.input_ids is not None
+                    input_ids_list = cast(List[int], req.input_ids.reshape(-1).tolist())
+                    fetch_auxiliary = getattr(
+                        self.prefix_cache, "fetch_exact_auxiliary", None
+                    )
+                    exact_aux = (
+                        fetch_auxiliary(input_ids_list)
+                        if callable(fetch_auxiliary)
+                        else None
+                    )
+                    if exact_aux is not None and "last_logits" in exact_aux:
+                        cached_kv, remaining_ids = self.prefix_cache.fetch(
+                            input_ids_list
+                        )
+                        cached_last_logits = exact_aux["last_logits"]
+                    else:
+                        # Ordinary rewindable caches retain historical prefix
+                        # matching by stripping the generated think suffix.
+                        S = self._think_suffix_len
+                        lookup_ids = input_ids_list[:-S] if S > 0 else input_ids_list
+                        cached_kv, remaining_ids = self.prefix_cache.fetch(lookup_ids)
+                        if cached_kv is not None and S > 0:
+                            remaining_ids = list(remaining_ids) + input_ids_list[-S:]
 
                 # Detect empty RotatingKVCache in cached entry — if any sliding-window
                 # layer has keys=None (all entries trimmed), the cache is unusable.
@@ -1761,8 +2265,16 @@ class MLLMBatchGenerator:
                     remaining_ids = None
 
                 prepared_cache = None
-                if cached_kv is not None and remaining_ids:
-                    prepared_cache = self._copy_prefix_cache(cached_kv)
+                if cached_kv is not None and cached_last_logits is not None:
+                    prepared_cache = self._clone_prefix_for_replay(cached_kv)
+                    if prepared_cache is None or not self._prepare_rotating_caches(
+                        prepared_cache
+                    ):
+                        cached_kv = None
+                        cached_last_logits = None
+                        prepared_cache = None
+                elif cached_kv is not None and remaining_ids:
+                    prepared_cache = self._clone_prefix_for_replay(cached_kv)
                     if prepared_cache is None or not self._prepare_rotating_caches(
                         prepared_cache
                     ):
@@ -1775,7 +2287,12 @@ class MLLMBatchGenerator:
                         remaining_ids = None
                         prepared_cache = None
                 elif cached_kv is not None and not remaining_ids:
-                    prepared_cache = self._rewind_prefix_cache(cached_kv, 1)
+                    isolated_cache = self._clone_prefix_for_replay(cached_kv)
+                    prepared_cache = (
+                        None
+                        if isolated_cache is None
+                        else self._rewind_prefix_cache(isolated_cache, 1)
+                    )
                     if prepared_cache is None:
                         logger.debug(
                             "Prefix cache exact hit for %s cannot be rewound "
@@ -1784,68 +2301,43 @@ class MLLMBatchGenerator:
                         )
                         cached_kv = None
 
-                if cached_kv is not None and remaining_ids:
+                if cached_kv is not None and cached_last_logits is not None:
+                    assert prepared_cache is not None
+                    request_cache = prepared_cache
+                    last_logits = cached_last_logits
+                    sampled, logprobs = _sample_first_token(req, last_logits)
+                    first_tokens.append(sampled.item())
+                    all_logprobs.append(logprobs.squeeze(0))
+                    per_request_caches.append(request_cache)
+                    req.vision_encoded = True
+                    self._prefill_progress[req.request_id] = (
+                        len(input_ids_list),
+                        len(input_ids_list),
+                    )
+                elif cached_kv is not None and remaining_ids:
                     # Prefix/LCP match — run language model on remaining tokens.
                     # The prepared cache is an isolated recursive copy.
+                    assert prepared_cache is not None
                     request_cache = prepared_cache
-                    remaining = mx.array(remaining_ids)[None, :]
                     cached_count = len(input_ids_list) - len(remaining_ids)
-                    total_tokens = len(input_ids_list)
                     remaining_count = len(remaining_ids)
 
-                    with mx.stream(MLLMBatchGenerator._stream):
-                        step = self.prefill_step_size
-                        if remaining_count <= step:
-                            # Short remaining — process in one shot
-                            self._prefill_progress[req.request_id] = (
-                                total_tokens,
-                                total_tokens,
-                            )
-                            logits = self.language_model(remaining, cache=request_cache)
-                        else:
-                            # Chunked prefill on remaining tokens
-                            self._prefill_progress[req.request_id] = (
-                                cached_count,
-                                total_tokens,
-                            )
-                            processed = 0
-                            chunk_count = 0
-                            while processed + step < remaining_count:
-                                # Check for abort between chunks
-                                if req.request_id in self._aborted_request_ids:
-                                    self._aborted_request_ids.discard(req.request_id)
-                                    logger.info(
-                                        f"[chunked_prefill] Aborted {req.request_id} "
-                                        f"at {cached_count + processed}/{total_tokens} tokens"
-                                    )
-                                    raise PrefillAbortedError(req.request_id)
-
-                                chunk = remaining[:, processed : processed + step]
-                                self.language_model(chunk, cache=request_cache)
-                                # Eval ALL cache types (see _run_chunked_text_prefill)
-                                _eval_prompt_cache(request_cache)
-                                processed += step
-                                chunk_count += 1
-                                self._prefill_progress[req.request_id] = (
-                                    cached_count + processed,
-                                    total_tokens,
-                                )
-                                if chunk_count % 4 == 0:
-                                    mx.clear_cache()
-                            # Last chunk — return logits
-                            remaining = remaining[:, processed:]
-                            logits = self.language_model(remaining, cache=request_cache)
-                            self._prefill_progress[req.request_id] = (
-                                total_tokens,
-                                total_tokens,
-                            )
-
+                    with mx.stream(cast(mx.Stream, MLLMBatchGenerator._stream)):
+                        # Same chunked prefill as a miss, resumed at the restored
+                        # prefix, so a hit can publish its own (longer) reusable
+                        # state for the next turn.
+                        logits = self._run_chunked_text_prefill(
+                            req, request_cache, start=cached_count
+                        )
                         if hasattr(logits, "logits"):
                             logits = logits.logits
 
                         last_logits = logits[:, -1, :]
 
                         sampled, logprobs = _sample_first_token(req, last_logits)
+                        self._publish_prompt_state(
+                            req, request_cache, last_logits, extends_cached=True
+                        )
 
                         first_tokens.append(sampled.item())
                         all_logprobs.append(logprobs.squeeze(0))
@@ -1865,6 +2357,8 @@ class MLLMBatchGenerator:
                     # Trim by 1 so re-running the last token produces correct
                     # logits for the next-token prediction.
                     # The prepared cache is a safe recursive one-token rewind.
+                    assert prepared_cache is not None
+                    assert req.input_ids is not None
                     request_cache = prepared_cache
                     last_token = req.input_ids[:, -1:]
                     total_tokens = len(input_ids_list)
@@ -1873,8 +2367,14 @@ class MLLMBatchGenerator:
                         total_tokens,
                     )
 
-                    with mx.stream(MLLMBatchGenerator._stream):
-                        logits = self.language_model(last_token, cache=request_cache)
+                    with mx.stream(cast(mx.Stream, MLLMBatchGenerator._stream)):
+                        logits = self.language_model(
+                            last_token,
+                            cache=request_cache,
+                            **self._language_model_kwargs(
+                                req, total_tokens - 1, total_tokens
+                            ),
+                        )
                         if hasattr(logits, "logits"):
                             logits = logits.logits
 
@@ -1902,7 +2402,7 @@ class MLLMBatchGenerator:
                         max_kv_size=self.max_kv_size or None,
                     )
 
-                    with mx.stream(MLLMBatchGenerator._stream):
+                    with mx.stream(cast(mx.Stream, MLLMBatchGenerator._stream)):
                         # Text-only: chunked prefill with real progress tracking
                         # Multimodal: atomic VLM forward (vision encoder needs full input)
                         if req.is_text_only:
@@ -1936,7 +2436,15 @@ class MLLMBatchGenerator:
                         # Extract last token logits
                         last_logits = logits[:, -1, :]
 
+                        # Keep the cold request's first-token path identical
+                        # whether or not a prompt snapshot will be published.
+                        # prepare_store() materializes a detached cache-wide
+                        # copy, so sampling must complete before that barrier.
                         sampled, logprobs = _sample_first_token(req, last_logits)
+
+                        self._publish_prompt_state(
+                            req, request_cache, last_logits, extends_cached=False
+                        )
 
                         first_tokens.append(sampled.item())
                         all_logprobs.append(logprobs.squeeze(0))
@@ -1945,6 +2453,7 @@ class MLLMBatchGenerator:
 
             except PrefillAbortedError:
                 aborted_requests.append(req)
+                self._discard_prefill_checkpoint(req.request_id)
                 self._prefill_progress.pop(req.request_id, None)
                 self._pending_error_responses.append(
                     MLLMBatchResponse(
@@ -2051,6 +2560,7 @@ class MLLMBatchGenerator:
         # for the entire generation duration pins Metal buffers (issue #442).
         for req in requests:
             self._release_preprocessed_inputs(req)
+            req.prompt_position_ids = None
 
         return MLLMBatch(
             uids=[req.uid for req in requests],
@@ -2073,6 +2583,7 @@ class MLLMBatchGenerator:
         logits_processors: Optional[List[Optional[List[Callable]]]] = None,
         output_tokens: Optional[List[List[int]]] = None,
         samplers: Optional[List[Optional[Callable]]] = None,
+        rope_deltas: Optional[mx.array] = None,
     ) -> Tuple[mx.array, List[mx.array]]:
         """
         Run one generation step through the language model.
@@ -2094,7 +2605,9 @@ class MLLMBatchGenerator:
         # Run language model only (not full VLM). Supported Qwen media models
         # require request-local MRoPE deltas during every decode step.
         model_kwargs = {}
-        if (
+        if rope_deltas is not None:
+            model_kwargs["rope_deltas"] = rope_deltas
+        elif (
             self.active_batch is not None
             and self.active_batch.decode_rope_deltas is not None
             and len(self.active_batch) == int(input_tokens.shape[0])
@@ -2120,7 +2633,7 @@ class MLLMBatchGenerator:
                     # tokens including the current step's input token (built
                     # by the caller as ``req.output_tokens + [token]``).
                     full_context = output_tokens[e]
-                    for processor in logits_processors[e]:
+                    for processor in logits_processors[e] or []:
                         sample_logits = processor(mx.array(full_context), sample_logits)
                 processed_logits.append(sample_logits)
             logits = mx.concatenate(processed_logits, axis=0)
@@ -2130,7 +2643,7 @@ class MLLMBatchGenerator:
         if samplers and any(samplers):
             sampled_list = []
             for e in range(logprobs.shape[0]):
-                s = samplers[e] if samplers[e] else self.sampler
+                s = samplers[e] or self.sampler
                 sampled_list.append(s(logprobs[e : e + 1]))
             sampled = mx.concatenate(sampled_list, axis=0)
         else:
@@ -2188,6 +2701,7 @@ class MLLMBatchGenerator:
                     r for r in self.unprocessed_requests if r.uid not in requested_uids
                 ]
                 for req in requests:
+                    self._discard_prefill_checkpoint(req.request_id)
                     self._pending_error_responses.append(
                         MLLMBatchResponse(
                             uid=req.uid,
@@ -2205,7 +2719,7 @@ class MLLMBatchGenerator:
             self, "_allow_mid_batch_extend", True
         ):
             text_only = self._compatible_pending_requests(
-                [r for r in self.unprocessed_requests if not r.images and not r.videos],
+                [r for r in self.unprocessed_requests if not _request_has_media(r)],
                 self.completion_batch_size,
             )
 
@@ -2220,6 +2734,7 @@ class MLLMBatchGenerator:
                         r for r in self.unprocessed_requests if r.uid not in all_uids
                     ]
                     if new_batch is not None:
+                        assert batch is not None
                         batch.extend(new_batch)
                     prompt_processing = True
                 except Exception as e:
@@ -2235,6 +2750,7 @@ class MLLMBatchGenerator:
                         if r.uid not in processed_uids
                     ]
                     for req in text_only:
+                        self._discard_prefill_checkpoint(req.request_id)
                         self._pending_error_responses.append(
                             MLLMBatchResponse(
                                 uid=req.uid,
@@ -2260,21 +2776,24 @@ class MLLMBatchGenerator:
         y, logprobs = batch.y, batch.logprobs
         output_tokens = None
         if batch.logits_processors:
-            y_list = y.tolist()
+            y_list = cast(List[int], y.tolist())
             output_tokens = [
                 list(req.output_tokens) + [token]
                 for req, token in zip(batch.requests, y_list)
             ]
+        rope_deltas = self._batch_rope_deltas(batch.requests)
+        step_kwargs = {"rope_deltas": rope_deltas} if rope_deltas is not None else {}
         batch.y, batch.logprobs = self._step(
             y[:, None],
             batch.cache,
             batch.logits_processors,
             output_tokens,
             batch.samplers,
+            **step_kwargs,
         )
         mx.async_eval(batch.y, batch.logprobs)
 
-        y = y.tolist()
+        emitted_tokens = cast(List[int], y.tolist())
         toc = time.perf_counter()
 
         if prompt_processing and num_active == 0:
@@ -2292,7 +2811,7 @@ class MLLMBatchGenerator:
 
         for i, (token, uid, request_id, num_tok, max_tok, req) in enumerate(
             zip(
-                y,
+                emitted_tokens,
                 batch.uids,
                 batch.request_ids,
                 batch.num_tokens,
@@ -2343,6 +2862,9 @@ class MLLMBatchGenerator:
                 # Cleanup prefill progress tracking
                 self._prefill_progress.pop(request_id, None)
 
+            req = batch.requests[i]
+            prompt_tokens = req.input_ids.size if req.input_ids is not None else None
+
             responses.append(
                 MLLMBatchResponse(
                     uid=uid,
@@ -2351,6 +2873,7 @@ class MLLMBatchGenerator:
                     logprobs=logprobs[i],
                     finish_reason=finish_reason,
                     prompt_cache=cache_fn,
+                    prompt_tokens=prompt_tokens,
                     cached_tokens=req.cached_tokens,
                     specprefill_outcome=req.specprefill_outcome,
                 )
@@ -2376,7 +2899,7 @@ class MLLMBatchGenerator:
         Returns:
             List of MLLMBatchResponse, one per active request
         """
-        with mx.stream(MLLMBatchGenerator._stream):
+        with mx.stream(cast(mx.Stream, MLLMBatchGenerator._stream)):
             return self._next()
 
     def stats(self) -> MLLMBatchStats:
@@ -2396,6 +2919,8 @@ class MLLMBatchGenerator:
         trim_by: int,
         request_id: str,
         source: str,
+        *,
+        evict_prefixes: bool = True,
     ) -> bool:
         """Store an isolated, key-aligned cache snapshot when rewind is safe."""
         if self.prefix_cache is None:
@@ -2410,8 +2935,13 @@ class MLLMBatchGenerator:
                 trim_by,
             )
             return False
-        self.prefix_cache.store(cache_key, snapshot)
-        return True
+        return bool(
+            self.prefix_cache.store(
+                cache_key,
+                snapshot,
+                evict_prefixes=evict_prefixes,
+            )
+        )
 
     def _maybe_store_prefix_cache(
         self, batch: MLLMBatch, end_indices: List[int]
@@ -2425,9 +2955,11 @@ class MLLMBatchGenerator:
         for i in end_indices:
             req = batch.requests[i]
             if is_text_only_prefix_cache_request(req):
+                assert req.input_ids is not None
+                self._discard_prefill_checkpoint(req.request_id)
                 try:
                     extracted = batch.extract_cache(i)
-                    input_ids_list = req.input_ids.reshape(-1).tolist()
+                    input_ids_list = cast(List[int], req.input_ids.reshape(-1).tolist())
                     # Store prompt-only KV: trim generated tokens (+ think
                     # suffix) so the stored offset equals key length exactly.
                     # The exact-match path trims by 1 at fetch time to
@@ -2474,7 +3006,7 @@ class MLLMBatchGenerator:
 
     def get_specprefill_stats(self) -> Dict[str, Any]:
         """Return aggregate media SpecPrefill decisions and compression."""
-        stats = dict(self._specprefill_stats)
+        stats: Dict[str, Any] = dict(self._specprefill_stats)
         stats["bypass_counts"] = dict(stats["bypass_counts"])
         stats.update(
             {
@@ -2507,7 +3039,7 @@ def _draft_external_mtp_active_batch(
     """Draft one token per row without conflating mixed KV positions."""
     from mlx_vlm.speculative.mtp import _mtp_draft_block_active
 
-    return _mtp_draft_block_active(
+    draft_block: mx.array = _mtp_draft_block_active(
         draft_model,
         primary_tokens.tolist(),
         hidden_states[:, -1:, :],
@@ -2516,7 +3048,8 @@ def _draft_external_mtp_active_batch(
         primary_tokens.dtype,
         positions,
         greedy_sampling=True,
-    )[:, 0]
+    )
+    return draft_block[:, 0]
 
 
 def install_mtp_mllm(
@@ -2562,12 +3095,14 @@ def install_mtp_mllm(
     def _shared_kv(cache: List[Any]) -> Dict[str, Any]:
         from mlx_vlm.speculative.mtp import _mtp_shared_kv_from_prompt_cache
 
-        return _mtp_shared_kv_from_prompt_cache(language_model, cache)
+        shared: Dict[str, Any] = _mtp_shared_kv_from_prompt_cache(language_model, cache)
+        return shared
 
     def _cache_positions(cache: List[Any], batch_size: int) -> Tuple[int, List[int]]:
         from mlx_vlm.speculative.mtp import _mtp_cache_positions
 
-        return _mtp_cache_positions(cache, batch_size)
+        positions: Tuple[int, List[int]] = _mtp_cache_positions(cache, batch_size)
+        return positions
 
     # Skip state belongs to a request, not a batch position. Text-only work
     # may join/leave a continuous batch between decode steps; positional state
@@ -2624,9 +3159,11 @@ def install_mtp_mllm(
         logits_processors: Optional[List[Optional[List[Callable]]]] = None,
         output_tokens: Optional[List[List[int]]] = None,
         samplers: Optional[List[Optional[Callable]]] = None,
+        rope_deltas: Optional[mx.array] = None,
     ) -> Tuple[mx.array, List[mx.array]]:
         """Extended _step with MTP always-advance strategy."""
         batch_size = input_tokens.shape[0]
+        model_kwargs = {"rope_deltas": rope_deltas} if rope_deltas is not None else {}
         active_requests = (
             list(batch_gen.active_batch.requests)
             if batch_gen.active_batch is not None
@@ -2640,9 +3177,14 @@ def install_mtp_mllm(
         logits_processors_bypass = logits_processors is not None and any(
             logits_processors
         )
+        mrope_media_bypass = external_drafter and any(
+            getattr(request, "images", None) or getattr(request, "videos", None)
+            for request in active_requests
+        )
         assistant_not_requested_bypass = external_drafter and (
             not active_requests
             or not all(request.mllm_draft for request in active_requests)
+            or mrope_media_bypass
         )
         if (
             prefill_bypass
@@ -2666,10 +3208,19 @@ def install_mtp_mllm(
                 if assistant_not_requested_bypass:
                     _bypass_counts["assistant_not_requested"] += 1
             _skip_state_by_uid.clear()
+            original_step_kwargs = (
+                {"rope_deltas": rope_deltas} if rope_deltas is not None else {}
+            )
             return _orig_step(
-                input_tokens, cache, logits_processors, output_tokens, samplers
+                input_tokens,
+                cache,
+                logits_processors,
+                output_tokens,
+                samplers,
+                **original_step_kwargs,
             )
 
+        assert batch_gen.active_batch is not None
         current_uids = list(batch_gen.active_batch.uids)
         skip_entries = [_skip_state_by_uid.pop(uid, None) for uid in current_uids]
         if any(skip_entries) and not all(skip_entries):
@@ -2687,27 +3238,41 @@ def install_mtp_mllm(
             skip_entries = []
 
         if skip_entries and all(skip_entries):
-            logits = mx.concatenate([entry["logits"] for entry in skip_entries], axis=0)
-            hidden_states = mx.concatenate(
-                [entry["hidden"] for entry in skip_entries], axis=0
+            present_entries = [entry for entry in skip_entries if entry is not None]
+            logits = mx.concatenate(
+                [entry["logits"] for entry in present_entries], axis=0
+            )
+            hidden_states: Optional[mx.array] = mx.concatenate(
+                [entry["hidden"] for entry in present_entries], axis=0
             )
         else:
             # Normal forward with return_hidden
-            model_output = language_model(input_tokens, cache=cache, return_hidden=True)
+            model_output = language_model(
+                input_tokens, cache=cache, return_hidden=True, **model_kwargs
+            )
             logits, hidden_states = _model_parts(model_output)
             if hidden_states is None:
+                original_step_kwargs = (
+                    {"rope_deltas": rope_deltas} if rope_deltas is not None else {}
+                )
                 return _orig_step(
-                    input_tokens, cache, logits_processors, output_tokens, samplers
+                    input_tokens,
+                    cache,
+                    logits_processors,
+                    output_tokens,
+                    samplers,
+                    **original_step_kwargs,
                 )
             logits = logits[:, -1, :]
 
+        assert hidden_states is not None
         # Apply logits processors before sampling
         if logits_processors and output_tokens and any(logits_processors):
             processed_logits = []
             for e in range(batch_size):
                 sample_logits = logits[e : e + 1]
                 if logits_processors[e]:
-                    for processor in logits_processors[e]:
+                    for processor in logits_processors[e] or []:
                         sample_logits = processor(
                             mx.array(output_tokens[e]), sample_logits
                         )
@@ -2719,7 +3284,7 @@ def install_mtp_mllm(
         if samplers and any(samplers):
             sampled_list = []
             for e in range(logprobs.shape[0]):
-                s = samplers[e] if samplers[e] else batch_gen.sampler
+                s = samplers[e] or batch_gen.sampler
                 sampled_list.append(s(logprobs[e : e + 1]))
             primary_tokens = mx.concatenate(sampled_list, axis=0)
         else:
@@ -2808,14 +3373,14 @@ def install_mtp_mllm(
                 [primary_tokens[:, None], draft_tokens[:, None]], axis=1
             )
             verify_output = language_model(
-                verify_input, cache=cache, return_hidden=True
+                verify_input, cache=cache, return_hidden=True, **model_kwargs
             )
             verify_logits, verify_hidden = _model_parts(verify_output)
 
             # Verify in each request's sampler space. The old argmax equality
             # check was valid only for greedy decoding and silently bypassed
             # Qwen's normal temperature/top-p/top-k requests.
-            draft_list = draft_tokens.tolist()
+            draft_list = cast(List[int], draft_tokens.tolist())
             residual_tokens_by_uid: Dict[int, int] = {}
             residual_logprobs_by_uid: Dict[int, mx.array] = {}
             if uses_stochastic_sampling and external_drafter:
@@ -2833,11 +3398,12 @@ def install_mtp_mllm(
                 mx.eval(sampled_target, draft_tokens)
                 all_accepted = sampled_target.tolist() == draft_list
                 if not all_accepted:
-                    sampled_target_list = sampled_target.tolist()
+                    sampled_target_list = cast(List[int], sampled_target.tolist())
                     for row, uid in enumerate(current_uids):
                         residual_tokens_by_uid[uid] = int(sampled_target_list[row])
                         residual_logprobs_by_uid[uid] = verify_distribution[row]
             elif uses_stochastic_sampling:
+                assert draft_distribution is not None
                 verify_distribution = mx.concatenate(
                     [
                         _sampling_logprobs(verify_logits[row : row + 1, 0, :], request)
@@ -2851,9 +3417,11 @@ def install_mtp_mllm(
                 for row, uid in enumerate(current_uids):
                     draft_token = int(draft_list[row])
                     accepted = _accept_sampled_draft(
-                        float(verify_distribution[row, draft_token].item()),
-                        float(draft_distribution[row, draft_token].item()),
-                        float(draws[row].item()),
+                        float(
+                            cast(float, verify_distribution[row, draft_token].item())
+                        ),
+                        float(cast(float, draft_distribution[row, draft_token].item())),
+                        float(cast(float, draws[row].item())),
                     )
                     all_accepted = all_accepted and accepted
                     if not accepted and batch_size == 1:
@@ -2863,7 +3431,9 @@ def install_mtp_mllm(
                         )
                         residual_token = mx.random.categorical(residual)
                         mx.eval(residual_token)
-                        residual_tokens_by_uid[uid] = int(residual_token.item())
+                        residual_tokens_by_uid[uid] = int(
+                            cast(int, residual_token.item())
+                        )
                         residual_logprobs_by_uid[uid] = residual[0]
             else:
                 verify_pred = mx.argmax(verify_logits[:, 0, :], axis=-1)
@@ -2931,6 +3501,7 @@ def install_mtp_mllm(
                         (replay_tokens if sampled_reject else primary_tokens[:, None]),
                         cache=cache,
                         return_hidden=True,
+                        **model_kwargs,
                     )
                     rerun_logits, rerun_hidden = _model_parts(rerun_out)
                     if rerun_hidden is not None:
@@ -2962,6 +3533,7 @@ def install_mtp_mllm(
                             residual_tokens[:, None],
                             cache=cache,
                             return_hidden=True,
+                            **model_kwargs,
                         )
                         if isinstance(rerun_out, tuple) or hasattr(rerun_out, "logits"):
                             rerun_logits, rerun_hidden = _model_parts(rerun_out)
@@ -2970,6 +3542,7 @@ def install_mtp_mllm(
                             # 2-D (batch, vocab) convention every other
                             # _skip_state_by_uid write in this function uses.
                             rerun_logits = rerun_logits[:, -1, :]
+                            assert rerun_hidden is not None
                             rerun_hidden = rerun_hidden[:, -1:, :]
                         else:
                             rerun_logits, rerun_hidden = rerun_out[:, -1, :], None
@@ -3092,6 +3665,7 @@ def install_mtp_mllm(
                                 logprobs=draft_lp,
                                 finish_reason="stop",
                                 from_draft=from_draft,
+                                prompt_tokens=r.prompt_tokens,
                                 cached_tokens=r.cached_tokens,
                                 specprefill_outcome=r.specprefill_outcome,
                             )
@@ -3118,6 +3692,7 @@ def install_mtp_mllm(
                                 logprobs=draft_lp,
                                 finish_reason=draft_finish,
                                 from_draft=from_draft,
+                                prompt_tokens=r.prompt_tokens,
                                 cached_tokens=r.cached_tokens,
                                 specprefill_outcome=r.specprefill_outcome,
                             )
@@ -3153,8 +3728,8 @@ def install_mtp_mllm(
 
         return augmented
 
-    batch_gen._step = _mtp_step
-    batch_gen._next = _mtp_next
+    setattr(batch_gen, "_step", _mtp_step)
+    setattr(batch_gen, "_next", _mtp_next)
     batch_gen._mtp_runtime_implementation = (
         "external_assistant" if external_drafter else "native_target_head"
     )
@@ -3218,17 +3793,20 @@ def install_chunked_prefill_mllm(
             if batch.logits_processors
             else None
         )
+        rope_deltas = batch_gen._batch_rope_deltas(batch.requests)
+        step_kwargs = {"rope_deltas": rope_deltas} if rope_deltas is not None else {}
         batch.y, batch.logprobs = batch_gen._step(
             y[:, None],
             batch.cache,
             batch.logits_processors,
             output_tokens,
             batch.samplers,
+            **step_kwargs,
         )
         # Synchronous eval — must have results before context switch
         mx.eval(batch.y, batch.logprobs)
 
-        y = y.tolist()
+        emitted_tokens = cast(List[int], y.tolist())
         batch_gen._stats.generation_time += time.perf_counter() - tic
 
         # Build responses and track finished
@@ -3238,7 +3816,7 @@ def install_chunked_prefill_mllm(
 
         for i, (token, uid, request_id, num_tok, max_tok, req) in enumerate(
             zip(
-                y,
+                emitted_tokens,
                 batch.uids,
                 batch.request_ids,
                 batch.num_tokens,
@@ -3265,6 +3843,12 @@ def install_chunked_prefill_mllm(
             if finish_reason is not None:
                 batch_gen._prefill_progress.pop(request_id, None)
 
+            req = batch.requests[i]
+            prompt_tokens = req.input_ids.size if req.input_ids is not None else None
+
+            def cache_fn(idx: int = i) -> List[Any]:
+                return batch.extract_cache(idx)
+
             responses.append(
                 MLLMBatchResponse(
                     uid=uid,
@@ -3272,11 +3856,8 @@ def install_chunked_prefill_mllm(
                     token=token,
                     logprobs=logprobs[i],
                     finish_reason=finish_reason,
-                    prompt_cache=(
-                        (lambda idx=i: batch.extract_cache(idx))
-                        if finish_reason is not None
-                        else None
-                    ),
+                    prompt_cache=cache_fn if finish_reason is not None else None,
+                    prompt_tokens=prompt_tokens,
                     cached_tokens=req.cached_tokens,
                     specprefill_outcome=req.specprefill_outcome,
                 )
@@ -3324,15 +3905,56 @@ def install_chunked_prefill_mllm(
             step = batch_gen._chunked_prefill_budget
             remaining = partial["remaining_ids"]
             remaining_count = remaining.shape[1]
+            take = min(step, remaining_count)
+            checkpoint_at = partial.get("checkpoint_at")
+            current_position = partial["cached_count"] + partial["processed"]
+            if (
+                checkpoint_at is not None
+                and current_position < checkpoint_at < current_position + take
+            ):
+                take = checkpoint_at - current_position
 
-            if remaining_count > step:
+            if remaining_count > take:
                 # Process ONE chunk
                 tic = time.perf_counter()
-                batch_gen.language_model(remaining[:, :step], cache=partial["cache"])
+                batch_gen.language_model(
+                    remaining[:, :take],
+                    cache=partial["cache"],
+                    **batch_gen._language_model_kwargs(
+                        req, current_position, current_position + take
+                    ),
+                )
                 _eval_prompt_cache(partial["cache"])
-                partial["remaining_ids"] = remaining[:, step:]
-                partial["processed"] += step
+                partial["remaining_ids"] = remaining[:, take:]
+                partial["processed"] += take
                 partial["chunk_count"] += 1
+                if (
+                    checkpoint_at is not None
+                    and partial["cached_count"] + partial["processed"] == checkpoint_at
+                ):
+                    checkpoint_snapshot = batch_gen._rewind_prefix_cache(
+                        partial["cache"], 0
+                    )
+                    if checkpoint_snapshot is not None:
+                        assert batch_gen.prefix_cache is not None
+                        assert partial["checkpoint_key"] is not None
+                        partial["checkpoint_entry"] = (
+                            batch_gen.prefix_cache.prepare_store(
+                                partial["checkpoint_key"], checkpoint_snapshot
+                            )
+                        )
+                        checkpoint_entry = partial["checkpoint_entry"]
+                        if checkpoint_entry is not None:
+                            continuation = batch_gen._clone_prefix_for_replay(
+                                checkpoint_entry.cache
+                            )
+                            if (
+                                continuation is None
+                                or not batch_gen._prepare_rotating_caches(continuation)
+                            ):
+                                partial["checkpoint_entry"] = None
+                            else:
+                                partial["cache"][:] = continuation
                 batch_gen._prefill_progress[req.request_id] = (
                     partial["cached_count"] + partial["processed"],
                     partial["total"],
@@ -3390,6 +4012,10 @@ def install_chunked_prefill_mllm(
                                     )
                                 )
                                 continue
+                        # Resolve audio once (including terminal failures), but
+                        # never select it for the text-only inline path.
+                        if _request_has_media(r):
+                            continue
                         if r.input_ids is not None and r.input_ids.size <= _budget:
                             short_reqs.append(r)
                     if short_reqs:
@@ -3411,13 +4037,31 @@ def install_chunked_prefill_mllm(
             else:
                 # Last chunk — finalize prefill
                 tic = time.perf_counter()
-                logits = batch_gen.language_model(remaining, cache=partial["cache"])
+                logits = batch_gen.language_model(
+                    remaining,
+                    cache=partial["cache"],
+                    **batch_gen._language_model_kwargs(
+                        req, current_position, current_position + remaining_count
+                    ),
+                )
                 if hasattr(logits, "logits"):
                     logits = logits.logits
-                last_logits = logits[:, -1, :]
+                prompt_last_logits = logits[:, -1, :]
+                last_logits = prompt_last_logits
+
+                from mlx_lm.sample_utils import make_sampler
+
+                req_sampler = make_sampler(
+                    temp=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    min_p=req.min_p,
+                )
 
                 # Apply logits processors for first token
-                if getattr(req, "logits_processors", None):
+                if req.logits_processors:
+                    # Preserve the raw prompt logits stored with the checkpoint.
+                    last_logits = prompt_last_logits + 0
                     empty_tokens = mx.array([], dtype=mx.int32)
                     for processor in req.logits_processors:
                         last_logits = processor(empty_tokens, last_logits)
@@ -3425,8 +4069,54 @@ def install_chunked_prefill_mllm(
                 logprobs = last_logits - mx.logsumexp(
                     last_logits, axis=-1, keepdims=True
                 )
-                sampled = batch_gen.sampler(logprobs)
+                sampled = req_sampler(logprobs)
                 mx.eval(sampled, logprobs)
+
+                # Snapshot only after first-token sampling has materialized.
+                # The stored auxiliary remains the raw prompt logits, before
+                # request-local processors are applied.
+                extends_cached = partial["cached_count"] > 0
+                prefix_cache: Optional[MemoryAwarePrefixCache] = getattr(
+                    batch_gen, "prefix_cache", None
+                )
+                checkpoint_entry = partial.get("checkpoint_entry")
+                try:
+                    prompt_cached = (
+                        checkpoint_entry is not None
+                        and batch_gen._publish_prefill_checkpoint(
+                            req.request_id,
+                            checkpoint_entry,
+                            evict_prefixes=extends_cached,
+                        )
+                    )
+                    if (
+                        not prompt_cached
+                        and prefix_cache is not None
+                        and req.input_ids is not None
+                    ):
+                        prompt_cached = batch_gen._publish_prompt_state(
+                            req,
+                            partial["cache"],
+                            prompt_last_logits,
+                            extends_cached=extends_cached,
+                        )
+                    if req.request_id in batch_gen._aborted_request_ids:
+                        batch_gen._aborted_request_ids.discard(req.request_id)
+                        raise PrefillAbortedError(req.request_id)
+                except PrefillAbortedError:
+                    batch_gen._partial = None
+                    batch_gen._prefill_progress.pop(req.request_id, None)
+                    batch_gen._pending_error_responses.append(
+                        MLLMBatchResponse(
+                            uid=req.uid,
+                            request_id=req.request_id,
+                            token=0,
+                            logprobs=mx.zeros(1),
+                            finish_reason="abort",
+                        )
+                    )
+                    mx.clear_cache()
+                    return _generation_step()
 
                 batch_gen._prefill_progress[req.request_id] = (
                     partial["total"],
@@ -3435,13 +4125,13 @@ def install_chunked_prefill_mllm(
                 batch_gen._stats.prompt_time += time.perf_counter() - tic
 
                 # Build single-request batch
-                from mlx_lm.sample_utils import make_logits_processors, make_sampler
+                from mlx_lm.sample_utils import make_logits_processors
 
                 req_lp = []
                 need_rep = req.repetition_penalty and req.repetition_penalty != 1.0
                 need_pres = req.presence_penalty and req.presence_penalty != 0.0
                 if need_rep or need_pres:
-                    lp_kwargs = {}
+                    lp_kwargs: _PenaltyKwargs = {}
                     if need_rep:
                         lp_kwargs["repetition_penalty"] = req.repetition_penalty
                     if need_pres:
@@ -3449,15 +4139,6 @@ def install_chunked_prefill_mllm(
                     req_lp.extend(make_logits_processors(**lp_kwargs))
                 if req.logits_processors:
                     req_lp.extend(req.logits_processors)
-
-                req_sampler = None
-                if req.top_k != 0 or req.min_p != 0.0:
-                    req_sampler = make_sampler(
-                        temp=req.temperature,
-                        top_p=req.top_p,
-                        top_k=req.top_k,
-                        min_p=req.min_p,
-                    )
 
                 new_batch = MLLMBatch(
                     uids=[req.uid],
@@ -3469,7 +4150,7 @@ def install_chunked_prefill_mllm(
                     cache=partial["cache"],
                     requests=[req],
                     logits_processors=[req_lp] if req_lp else None,
-                    samplers=[req_sampler] if req_sampler else None,
+                    samplers=[req_sampler],
                 )
 
                 # Extend active batch or set as new
@@ -3517,21 +4198,22 @@ def install_chunked_prefill_mllm(
 
                 # Store in prefix cache (prompt-only)
                 if (
-                    batch_gen.prefix_cache is not None
+                    not prompt_cached
+                    and prefix_cache is not None
                     and is_text_only_prefix_cache_request(req)
                 ):
                     try:
-                        input_ids_list = req.input_ids.reshape(-1).tolist()
+                        assert req.input_ids is not None
+                        input_ids_list = cast(
+                            List[int], req.input_ids.reshape(-1).tolist()
+                        )
                         S = batch_gen._think_suffix_len
                         cache_key = input_ids_list[:-S] if S > 0 else input_ids_list
-                        # Trim output: at store time output_count=0, so
-                        # trim by S only (matching canonical path's
-                        # output_count + S invariant).
-                        trim_amount = S
+                        # At store time output_count=0, so trim by S only.
                         batch_gen._store_prefix_snapshot(
                             cache_key,
                             partial["cache"],
-                            trim_amount,
+                            S,
                             req.request_id,
                             "interleaved prefill",
                         )
@@ -3547,6 +4229,7 @@ def install_chunked_prefill_mllm(
                     f"{partial['total']} tokens in {partial['chunk_count']} chunks"
                 )
                 req.cached_tokens = partial["cached_count"]
+                req.prompt_position_ids = None
                 batch_gen._partial = None
                 mx.clear_cache()
                 return _generation_step()
@@ -3565,7 +4248,7 @@ def install_chunked_prefill_mllm(
                 len(batch_gen.unprocessed_requests),
             )
             for r in compatible_pending:
-                if not r.images and not r.videos and not r.audio:
+                if not _request_has_media(r):
                     text_only_req = r
                     break
 
@@ -3574,6 +4257,9 @@ def install_chunked_prefill_mllm(
                 try:
                     # Preprocess to get input_ids
                     batch_gen._preprocess_request(text_only_req)
+                    text_only_req.rope_deltas = batch_gen._derive_request_rope_deltas(
+                        text_only_req
+                    )
                 except Exception as e:
                     logger.error(
                         f"Failed to preprocess request "
@@ -3594,6 +4280,7 @@ def install_chunked_prefill_mllm(
 
                 # Check prefix cache
                 input_ids = text_only_req.input_ids
+                assert input_ids is not None
                 if input_ids.ndim == 1:
                     input_ids = input_ids[None, :]
 
@@ -3605,7 +4292,19 @@ def install_chunked_prefill_mllm(
                 if batch_gen.prefix_cache is not None and (
                     is_text_only_prefix_cache_request(text_only_req)
                 ):
-                    input_ids_list = input_ids.reshape(-1).tolist()
+                    input_ids_list = cast(List[int], input_ids.reshape(-1).tolist())
+                    fetch_auxiliary = getattr(
+                        batch_gen.prefix_cache, "fetch_exact_auxiliary", None
+                    )
+                    if callable(fetch_auxiliary) and fetch_auxiliary(input_ids_list):
+                        batch_gen.unprocessed_requests.remove(text_only_req)
+                        new_batch = batch_gen._process_prompts([text_only_req])
+                        if new_batch is not None:
+                            if batch_gen.active_batch is not None:
+                                batch_gen.active_batch.extend(new_batch)
+                            else:
+                                batch_gen.active_batch = new_batch
+                        return _generation_step()
                     S = batch_gen._think_suffix_len
                     lookup_ids = input_ids_list[:-S] if S > 0 else input_ids_list
                     cached_kv, remaining_ids = batch_gen.prefix_cache.fetch(lookup_ids)
@@ -3621,7 +4320,7 @@ def install_chunked_prefill_mllm(
 
                 prepared_cache = None
                 if cached_kv is not None and remaining_ids:
-                    prepared_cache = batch_gen._copy_prefix_cache(cached_kv)
+                    prepared_cache = batch_gen._clone_prefix_for_replay(cached_kv)
                     if (
                         prepared_cache is None
                         or not batch_gen._prepare_rotating_caches(prepared_cache)
@@ -3630,12 +4329,18 @@ def install_chunked_prefill_mllm(
                         remaining_ids = None
                         prepared_cache = None
                 elif cached_kv is not None and not remaining_ids:
-                    prepared_cache = batch_gen._rewind_prefix_cache(cached_kv, 1)
+                    isolated_cache = batch_gen._clone_prefix_for_replay(cached_kv)
+                    prepared_cache = (
+                        None
+                        if isolated_cache is None
+                        else batch_gen._rewind_prefix_cache(isolated_cache, 1)
+                    )
                     if prepared_cache is None:
                         cached_kv = None
 
                 if cached_kv is not None and remaining_ids:
                     # Prefix cache hit
+                    assert prepared_cache is not None
                     request_cache = prepared_cache
                     remaining = mx.array(remaining_ids)[None, :]
                     cached_count = total_tokens - len(remaining_ids)
@@ -3643,6 +4348,7 @@ def install_chunked_prefill_mllm(
                 elif cached_kv is not None and not remaining_ids:
                     # Exact hit — trim cache by 1 so replaying the last token
                     # produces correct logits (same as _process_prompts path).
+                    assert prepared_cache is not None
                     request_cache = prepared_cache
                     remaining = input_ids[:, -1:]
                     cached_count = total_tokens - 1
@@ -3661,6 +4367,11 @@ def install_chunked_prefill_mllm(
                 # (immediate or across interleaved chunks) can report the
                 # prefix-cache reuse from this prefill.
                 text_only_req.cached_tokens = cached_count
+                # Absolute token position; also planned after a prefix hit so
+                # each turn leaves a reusable state for the next one.
+                checkpoint_at, checkpoint_key = batch_gen._prefill_checkpoint_plan(
+                    input_ids, request_cache, cached_count
+                )
 
                 # Decide: interleave or immediate
                 if remaining_count > batch_gen._chunked_prefill_budget:
@@ -3679,20 +4390,63 @@ def install_chunked_prefill_mllm(
                         "total": total_tokens,
                         "cached_count": cached_count,
                         "chunk_count": 0,
+                        "checkpoint_at": checkpoint_at,
+                        "checkpoint_key": checkpoint_key,
+                        "checkpoint_entry": None,
                     }
                     batch_gen.unprocessed_requests.remove(text_only_req)
                     text_only_req.vision_encoded = True
 
                     # Process first chunk immediately
                     step = batch_gen._chunked_prefill_budget
+                    take = min(step, remaining_count)
+                    if (
+                        checkpoint_at is not None
+                        and cached_count < checkpoint_at < cached_count + take
+                    ):
+                        take = checkpoint_at - cached_count
                     tic = time.perf_counter()
-                    batch_gen.language_model(remaining[:, :step], cache=request_cache)
+                    batch_gen.language_model(
+                        remaining[:, :take],
+                        cache=request_cache,
+                        **batch_gen._language_model_kwargs(
+                            text_only_req, cached_count, cached_count + take
+                        ),
+                    )
                     _eval_prompt_cache(request_cache)
-                    batch_gen._partial["remaining_ids"] = remaining[:, step:]
-                    batch_gen._partial["processed"] = step
+                    batch_gen._partial["remaining_ids"] = remaining[:, take:]
+                    batch_gen._partial["processed"] = take
                     batch_gen._partial["chunk_count"] = 1
+                    if (
+                        checkpoint_at is not None
+                        and cached_count + take == checkpoint_at
+                    ):
+                        checkpoint_snapshot = batch_gen._rewind_prefix_cache(
+                            request_cache, 0
+                        )
+                        if checkpoint_snapshot is not None:
+                            assert batch_gen.prefix_cache is not None
+                            batch_gen._partial["checkpoint_entry"] = (
+                                batch_gen.prefix_cache.prepare_store(
+                                    checkpoint_key, checkpoint_snapshot
+                                )
+                            )
+                            checkpoint_entry = batch_gen._partial["checkpoint_entry"]
+                            if checkpoint_entry is not None:
+                                continuation = batch_gen._clone_prefix_for_replay(
+                                    checkpoint_entry.cache
+                                )
+                                if (
+                                    continuation is None
+                                    or not batch_gen._prepare_rotating_caches(
+                                        continuation
+                                    )
+                                ):
+                                    batch_gen._partial["checkpoint_entry"] = None
+                                else:
+                                    request_cache[:] = continuation
                     batch_gen._prefill_progress[text_only_req.request_id] = (
-                        cached_count + step,
+                        cached_count + take,
                         total_tokens,
                     )
                     batch_gen._stats.prompt_time += time.perf_counter() - tic
@@ -3722,7 +4476,7 @@ def install_chunked_prefill_mllm(
                 mx.clear_cache()
         _orig_remove(uids)
 
-    batch_gen.remove = _patched_remove
-    batch_gen._next = _chunked_next
+    setattr(batch_gen, "remove", _patched_remove)
+    setattr(batch_gen, "_next", _chunked_next)
 
     logger.info(f"[chunked-prefill-mllm] Installed (budget={budget} tokens/step)")

@@ -65,6 +65,7 @@ class FunctionaryToolParser(ToolParser):
         Extract tool calls from Functionary model output.
         """
         tool_calls = []
+        cleaned_text: str | None
         cleaned_text = model_output
 
         # Try recipient pattern (Functionary v3)
@@ -175,19 +176,6 @@ class FunctionaryToolParser(ToolParser):
         if any(m in delta_text for m in end_markers):
             result = self.extract_tool_calls(current_text)
             if result.tools_called:
-                return {
-                    "tool_calls": [
-                        {
-                            "index": i,
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["name"],
-                                "arguments": tc["arguments"],
-                            },
-                        }
-                        for i, tc in enumerate(result.tool_calls)
-                    ]
-                }
+                return self._new_streaming_tool_calls(result.tool_calls)
 
         return None

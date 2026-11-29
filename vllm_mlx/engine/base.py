@@ -31,17 +31,17 @@ class GenerationOutput:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: str | None = "stop"
-    # For streaming
-    new_text: str = ""
-    finished: bool = True
     # MTP speculative decoding counters. Zero means no MTP attempt occurred.
     mtp_drafts: int = 0
     mtp_accepted: int = 0
+    # For streaming
+    new_text: str = ""
+    finished: bool = True
+    # Request-level sparse-prefill decision and diagnostics.
+    specprefill_outcome: "SpecPrefillOutcome | None" = None
     # Request-owned prompt positions supplied by a validated cache. None means
     # the engine did not provide request-level cache accounting.
     cached_tokens: int | None = None
-    # Request-level sparse-prefill decision and diagnostics.
-    specprefill_outcome: "SpecPrefillOutcome | None" = None
 
 
 class EngineBusy(RuntimeError):
@@ -246,6 +246,8 @@ class BaseEngine(ABC):
     allowing the server to use either without code changes.
     """
 
+    use_harmony_rendering: bool
+
     @property
     @abstractmethod
     def model_name(self) -> str:
@@ -324,7 +326,7 @@ class BaseEngine(ABC):
         pass
 
     @abstractmethod
-    async def stream_generate(
+    def stream_generate(
         self,
         prompt: str,
         max_tokens: int = 256,
@@ -380,7 +382,7 @@ class BaseEngine(ABC):
         pass
 
     @abstractmethod
-    async def stream_chat(
+    def stream_chat(
         self,
         messages: list[dict[str, Any]],
         max_tokens: int = 256,
@@ -408,6 +410,17 @@ class BaseEngine(ABC):
             GenerationOutput with incremental text
         """
         pass
+
+    def is_healthy(self) -> bool:
+        """Check whether the engine's background work is still alive.
+
+        Engines without a persistent background loop (e.g. SimpleEngine,
+        which runs each request synchronously to completion) can't go
+        stale this way, so the default is always healthy. Engines that run
+        a background task (BatchedEngine) override this to detect a task
+        that has exited without going through the engine's own stop path.
+        """
+        return True
 
     def get_stats(self) -> dict[str, Any]:
         """Get engine statistics. Override in subclasses."""

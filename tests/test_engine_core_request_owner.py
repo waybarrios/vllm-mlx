@@ -2,13 +2,73 @@
 """Portable coverage for request admission on the MLX owner thread."""
 
 import asyncio
+import gc
 import importlib
 import sys
 import threading
 import types
+import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
+
+
+@contextmanager
+def _isolated_module_import(module_name):
+    """Restore both import-cache and package links after a stubbed import."""
+    missing = object()
+    previous_module = sys.modules.pop(module_name, missing)
+    parent_name, _, child_name = module_name.rpartition(".")
+    parent = sys.modules.get(parent_name)
+    previous_attr = vars(parent).get(child_name, missing) if parent else missing
+    try:
+        yield importlib.import_module(module_name)
+    finally:
+        if previous_module is missing:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous_module
+        if parent is None:
+            parent = sys.modules.get(parent_name)
+        if parent is not None:
+            if previous_attr is missing:
+                vars(parent).pop(child_name, None)
+            else:
+                setattr(parent, child_name, previous_attr)
+
+
+@pytest.mark.parametrize("fixture_name", ["engine_core_module", "batched_module"])
+@pytest.mark.parametrize("preexisting", [False, True], ids=["absent", "present"])
+def test_import_fixture_restores_module_and_parent(
+    monkeypatch, fixture_name, preexisting
+):
+    module_name = {
+        "engine_core_module": "vllm_mlx.engine_core",
+        "batched_module": "vllm_mlx.engine.batched",
+    }[fixture_name]
+    parent_name, _, child_name = module_name.rpartition(".")
+    parent = importlib.import_module(parent_name)
+    previous = types.ModuleType(module_name)
+    monkeypatch.setitem(sys.modules, module_name, previous)
+    monkeypatch.setitem(vars(parent), child_name, previous)
+    if not preexisting:
+        sys.modules.pop(module_name)
+        vars(parent).pop(child_name)
+
+    with pytest.MonkeyPatch.context() as local_patch:
+        fixture = globals()[fixture_name].__wrapped__(local_patch)
+        if isinstance(fixture, types.GeneratorType):
+            next(fixture)
+            with pytest.raises(StopIteration):
+                next(fixture)
+
+    if preexisting:
+        assert sys.modules[module_name] is previous
+        assert vars(parent)[child_name] is previous
+    else:
+        assert module_name not in sys.modules
+        assert child_name not in vars(parent)
 
 
 @pytest.fixture
@@ -30,16 +90,17 @@ def engine_core_module(monkeypatch):
     fake_registry.get_registry = lambda: None
 
     fake_streams = types.ModuleType("vllm_mlx.mlx_streams")
+    fake_streams.GenerationStreamBinding = object
     fake_streams.bind_generation_streams = lambda: None
+    fake_streams.capture_generation_streams = None
 
     monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
     monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
     monkeypatch.setitem(sys.modules, "vllm_mlx.scheduler", fake_scheduler)
     monkeypatch.setitem(sys.modules, "vllm_mlx.model_registry", fake_registry)
     monkeypatch.setitem(sys.modules, "vllm_mlx.mlx_streams", fake_streams)
-    monkeypatch.delitem(sys.modules, "vllm_mlx.engine_core", raising=False)
-
-    return importlib.import_module("vllm_mlx.engine_core")
+    with _isolated_module_import("vllm_mlx.engine_core") as module:
+        yield module
 
 
 @pytest.fixture
@@ -52,10 +113,8 @@ def batched_module(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
     monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
-    monkeypatch.delitem(sys.modules, "vllm_mlx.engine.batched", raising=False)
-
-    module = importlib.import_module("vllm_mlx.engine.batched")
-    return module, fake_mx
+    with _isolated_module_import("vllm_mlx.engine.batched") as module:
+        yield module, fake_mx
 
 
 @pytest.mark.anyio
@@ -225,7 +284,61 @@ async def test_stop_clears_mlx_cache_on_model_owner_thread(batched_module):
 
     await engine.stop()
 
-    assert clear_threads == [owner_thread]
+    # The owner thread flushes before it exits; the final flush, after the
+    # model references are gone, runs on the caller.
+    assert clear_threads == [owner_thread, threading.get_ident()]
+
+
+@pytest.mark.anyio
+async def test_stop_collects_self_referencing_scheduler_before_clearing_cache(
+    batched_module,
+):
+    """Chunked prefill/MTP make the MLLM batch generator self-referential, so
+    dropping BatchedEngine's references alone frees nothing until a cyclic GC
+    pass, which an idle server may never run. stop() must collect before its
+    final clear_cache(), or the weights stay resident after an idle unload."""
+    module, fake_mx = batched_module
+
+    class FakeModel:
+        pass
+
+    class FakeBatchGenerator:
+        def __init__(self, model):
+            self.model = model
+            self._next = lambda: self
+
+    class FakeMLLMScheduler:
+        def __init__(self, model):
+            self.batch_generator = FakeBatchGenerator(model)
+
+        async def stop(self):
+            pass
+
+    model = FakeModel()
+    model_ref = weakref.ref(model)
+    model_alive_at_clear = []
+    fake_mx.clear_cache = lambda: model_alive_at_clear.append(model_ref() is not None)
+
+    engine = object.__new__(module.BatchedEngine)
+    engine._generation_executor = None
+    engine._engine = None
+    engine._mllm_scheduler = FakeMLLMScheduler(model)
+    engine._model = model
+    engine._tokenizer = None
+    engine._processor = object()
+    engine._mllm_instance = None
+    engine._loaded = True
+    del model
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        await engine.stop()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    assert model_alive_at_clear == [False]
 
 
 @pytest.mark.anyio
