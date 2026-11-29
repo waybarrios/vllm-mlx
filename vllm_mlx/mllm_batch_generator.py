@@ -2310,6 +2310,7 @@ class MLLMBatchGenerator:
                     all_logprobs.append(logprobs.squeeze(0))
                     per_request_caches.append(request_cache)
                     req.vision_encoded = True
+                    req.cached_tokens = len(input_ids_list)
                     self._prefill_progress[req.request_id] = (
                         len(input_ids_list),
                         len(input_ids_list),
