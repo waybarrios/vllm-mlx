@@ -2195,10 +2195,12 @@ class SimpleEngine(BaseEngine):
             response_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
             abort_event = threading.Event()
 
-            def _emit_response(resp: Any) -> None:
+            def _emit_response(resp: Any, cached_tokens: int) -> None:
                 if abort_event.is_set():
                     return
-                loop.call_soon_threadsafe(response_queue.put_nowait, ("resp", resp))
+                loop.call_soon_threadsafe(
+                    response_queue.put_nowait, ("resp", (resp, cached_tokens))
+                )
 
             def _emit_done() -> None:
                 loop.call_soon_threadsafe(response_queue.put_nowait, ("done", None))
@@ -2220,6 +2222,8 @@ class SimpleEngine(BaseEngine):
                 prefix_trie_hit = False
                 prefix_trie_rest_tokens: list[int] | None = None
                 local_hit_snapshot = hit_snapshot
+                # Prompt positions restored by whichever cache is selected below.
+                reused_token_count = 0
 
                 # A system snapshot can coexist with a longer conversation-prefix
                 # entry. Preserve the empty-trie fast path, otherwise let them
@@ -2245,6 +2249,7 @@ class SimpleEngine(BaseEngine):
                         prefix_trie_hit = True
                         local_hit_snapshot = trie_cache
                         prefix_trie_rest_tokens = trie_rest
+                        reused_token_count = trie_tokens_saved
                         logger.info(
                             "Prefix trie cache HIT (stream_chat): "
                             "reusing %d tokens, prefilling %d new",
@@ -2263,6 +2268,7 @@ class SimpleEngine(BaseEngine):
                     # state containers so decode cannot mutate the saved LRU
                     # snapshot by reference.
                     self._restore_prompt_cache(bc, local_hit_snapshot)
+                    reused_token_count = system_token_count
                     # Bump LRU position. Safe to mutate here because the
                     # worker is serialized under ``_generation_lock``.
                     if system_hash is not None and system_hash in self._system_kv_cache:
@@ -2347,7 +2353,7 @@ class SimpleEngine(BaseEngine):
                             cache_key.append(int(token))
                         except TypeError:
                             cache_key.append(int(token.item()))
-                    _emit_response(resp)
+                    _emit_response(resp, reused_token_count)
 
                 if not abort_event.is_set() and bc is not None:
                     self._insert_prefix_trie_cache(model, cache_key, bc)
@@ -2390,7 +2396,7 @@ class SimpleEngine(BaseEngine):
                         # Already streamed partial output; can't cleanly
                         # restart on the uncached path, so surface the error.
                         raise payload
-                    resp = payload
+                    resp, cached_tokens = payload
                     token_count += 1
                     new_text = resp.text if hasattr(resp, "text") else str(resp)
                     accumulated_text += new_text
@@ -2407,9 +2413,7 @@ class SimpleEngine(BaseEngine):
                         tokens=list(token_ids) if finished else [],
                         prompt_tokens=full_token_count,
                         completion_tokens=token_count,
-                        # System-prefix KV-cache reuse: on a HIT the whole system
-                        # prefix is served from cache; a MISS prefills it fresh.
-                        cached_tokens=system_token_count if cache_hit else 0,
+                        cached_tokens=cached_tokens,
                         finished=finished,
                         finish_reason=finish_reason,
                     )
