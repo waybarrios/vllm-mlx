@@ -1,7 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 """Counting the tokens of a rendered prompt the way the engines encode it."""
 
-from vllm_mlx.utils.tokenizer import count_prompt_tokens
+import pytest
+
+from vllm_mlx.utils.tokenizer import count_prompt_tokens, encode_prompt
+
+
+class _Processor:
+    """A processor that wraps a tokenizer and has no ``encode`` of its own."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+
+def test_encode_prompt_uses_the_tokenizer_defaults():
+    tokenizer = _Tokenizer(bos_token="<s>")
+    assert encode_prompt(tokenizer, "a b") == ["<s>", "a", "b"]
+    assert tokenizer.calls == [True]
+
+
+def test_encode_prompt_reaches_the_tokenizer_inside_a_processor():
+    processor = _Processor(_Tokenizer(bos_token="<s>"))
+    assert encode_prompt(processor, "a") == ["<s>", "a"]
+
+
+@pytest.mark.parametrize("tokenizer", [object(), _Processor(object())])
+def test_encode_prompt_rejects_a_tokenizer_without_encode(tokenizer):
+    with pytest.raises(AttributeError, match="no 'encode' method"):
+        encode_prompt(tokenizer, "a")
 
 
 class _Tokenizer:

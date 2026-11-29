@@ -2097,9 +2097,7 @@ class Scheduler:
         if request.prompt_token_ids is None:
             if isinstance(request.prompt, str):
                 # Tokenizers and processors that wrap one (for MLLM models)
-                request.prompt_token_ids = encode_prompt(
-                    self.tokenizer, request.prompt
-                )
+                request.prompt_token_ids = encode_prompt(self.tokenizer, request.prompt)
             else:
                 request.prompt_token_ids = list(request.prompt)
             request.num_prompt_tokens = len(request.prompt_token_ids)

@@ -472,6 +472,17 @@ def test_multimodal_engine_cannot_count_a_chat_prompt(build_engine):
     assert engine.count_chat_prompt_tokens([{"role": "user", "content": "hi"}]) is None
 
 
+def test_engines_that_cannot_encode_report_no_prompt_count(build_engine):
+    mllm = build_engine(_ModelWithArgs(40960), _TemplateTokenizer(), mllm=True)
+    unloaded = build_engine(None, None, loaded=False)
+    assert mllm.count_prompt_tokens("hi") is None
+    assert unloaded.count_prompt_tokens("hi") is None
+
+
+def test_base_engine_cannot_count_a_prompt_by_default():
+    assert BaseEngine.count_prompt_tokens(object(), "hi") is None
+
+
 def test_unloaded_engine_cannot_count_a_chat_prompt(build_engine):
     engine = build_engine(None, None, loaded=False)
     assert engine.count_chat_prompt_tokens([{"role": "user", "content": "hi"}]) is None
@@ -591,4 +602,3 @@ def test_batched_template_token_ids_over_context_are_refused(make_client):
     )
 
     _assert_refusal(response, CONTEXT + 5, "messages")
-
