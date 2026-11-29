@@ -39,6 +39,7 @@ from .ssd_cache import SSDCacheConfig, SSDCacheTier
 from .prefix_cache import BlockAwarePrefixCache, PrefixCacheManager
 from .request import Request, RequestOutput, RequestStatus, SamplingParams
 from .utils.mamba_cache import ensure_mamba_support
+from .utils.tokenizer import encode_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -2095,21 +2096,10 @@ class Scheduler:
         # Tokenize if needed
         if request.prompt_token_ids is None:
             if isinstance(request.prompt, str):
-                # Handle both tokenizers and processors (for MLLM models)
-                if hasattr(self.tokenizer, "encode"):
-                    request.prompt_token_ids = self.tokenizer.encode(request.prompt)
-                elif hasattr(self.tokenizer, "tokenizer") and hasattr(
-                    self.tokenizer.tokenizer, "encode"
-                ):
-                    # Processor wraps tokenizer (e.g., Qwen3VLProcessor)
-                    request.prompt_token_ids = self.tokenizer.tokenizer.encode(
-                        request.prompt
-                    )
-                else:
-                    raise AttributeError(
-                        f"Tokenizer {type(self.tokenizer)} has no 'encode' method. "
-                        "Continuous batching requires a tokenizer with encode support."
-                    )
+                # Tokenizers and processors that wrap one (for MLLM models)
+                request.prompt_token_ids = encode_prompt(
+                    self.tokenizer, request.prompt
+                )
             else:
                 request.prompt_token_ids = list(request.prompt)
             request.num_prompt_tokens = len(request.prompt_token_ids)

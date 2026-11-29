@@ -753,6 +753,12 @@ class SimpleEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             enable_thinking=enable_thinking,
         )
+        return self.count_prompt_tokens(prompt)
+
+    def count_prompt_tokens(self, prompt: str) -> int | None:
+        """Tokens this engine feeds the model for a text prompt, or None."""
+        if self._is_mllm or self._model is None:
+            return None
         return count_prompt_tokens(self.tokenizer, prompt)
 
     def _generation_lock_holder_summary(self) -> str:

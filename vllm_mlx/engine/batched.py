@@ -46,7 +46,7 @@ from .drafter_capabilities import (
     continuous_batching_capability,
     explicit_bool,
 )
-from ..utils.tokenizer import count_prompt_tokens
+from ..utils.tokenizer import encode_prompt
 from ..utils.truncation import declared_context_limit
 
 logger = logging.getLogger(__name__)
@@ -295,7 +295,13 @@ class BatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             enable_thinking=enable_thinking,
         )
-        return count_prompt_tokens(self.tokenizer, prompt)
+        return self.count_prompt_tokens(prompt)
+
+    def count_prompt_tokens(self, prompt: str) -> int | None:
+        """Tokens the scheduler encodes for a text prompt, or None."""
+        if self._is_mllm or self._tokenizer is None:
+            return None
+        return len(encode_prompt(self.tokenizer, prompt))
 
     def prepare_for_start(self) -> None:
         """Load heavyweight model state off the serving event loop."""

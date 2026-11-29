@@ -63,6 +63,9 @@ class _FakeEngine:
             return None
         extra = (chat_template_kwargs or {}).get("padding", "")
         prompt = " ".join([m["content"] for m in messages] + [extra]).strip()
+        return self.count_prompt_tokens(prompt)
+
+    def count_prompt_tokens(self, prompt):
         return count_prompt_tokens(self.tokenizer, prompt)
 
     async def generate(self, prompt, **kwargs):
@@ -456,8 +459,8 @@ def test_engine_counts_the_prompt_it_renders(build_engine):
     assert call["add_generation_prompt"] is True
 
 
-def test_engine_counts_a_prompt_that_starts_with_bos_once(build_engine):
-    engine = build_engine(_ModelWithArgs(40960), _TemplateTokenizer(prefix="<s> "))
+def test_simple_engine_counts_a_prompt_that_starts_with_bos_once():
+    engine = _simple_engine(_ModelWithArgs(40960), _TemplateTokenizer(prefix="<s> "))
 
     count = engine.count_chat_prompt_tokens([{"role": "user", "content": _words(5)}])
 
@@ -507,3 +510,42 @@ def test_raw_completion_prompt_counts_the_bos_the_engine_adds(make_client):
 
     _assert_refusal(response, CONTEXT + 1, "prompt")
     assert engine.generations == 0
+
+
+def test_batched_engine_counts_the_scheduler_encoding_of_a_bos_prompt():
+    """The scheduler encodes with the tokenizer defaults, so a leading BOS is
+    counted on top of the one encode adds."""
+    tokenizer = _TemplateTokenizer(prefix="<s> ")
+    engine = _batched_engine(_ModelWithArgs(CONTEXT), tokenizer)
+    messages = [{"role": "user", "content": _words(CONTEXT - 1)}]
+
+    count = engine.count_chat_prompt_tokens(messages)
+
+    prompt = tokenizer.apply_chat_template(messages)
+    assert count == len(tokenizer.encode(prompt)) == CONTEXT + 1
+
+
+def test_batched_prompt_one_token_over_the_scheduler_count_is_refused(make_client):
+    engine = _batched_engine(_ModelWithArgs(CONTEXT), _TemplateTokenizer(prefix="<s> "))
+    client = make_client(engine)
+
+    response = client.post("/v1/chat/completions", json=_chat(CONTEXT - 1))
+
+    _assert_refusal(response, CONTEXT + 1, "messages")
+
+
+def test_batched_prompt_at_the_scheduler_count_is_within_the_limit():
+    engine = _batched_engine(_ModelWithArgs(CONTEXT), _TemplateTokenizer(prefix="<s> "))
+
+    count = engine.count_chat_prompt_tokens(
+        [{"role": "user", "content": _words(CONTEXT - 2)}]
+    )
+
+    assert count == CONTEXT
+
+
+def test_batched_completion_prompt_counts_the_scheduler_encoding():
+    engine = _batched_engine(_ModelWithArgs(CONTEXT), _BosTokenizer())
+
+    assert engine.count_prompt_tokens("<s> " + _words(CONTEXT - 1)) == CONTEXT + 1
+

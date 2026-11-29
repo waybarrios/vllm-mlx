@@ -185,7 +185,6 @@ from .models.mllm import UnsafeRemoteURLError, _validate_url_safety, is_url
 from .reasoning import DeltaMessage, get_parser as get_reasoning_parser
 from .reasoning.base import ReasoningParser
 from .tool_parsers import ToolParserManager, get_parser_stop_tokens
-from .utils.tokenizer import count_prompt_tokens
 
 if TYPE_CHECKING:
     from .tool_parsers.abstract_tool_parser import ToolParserTokenizer
@@ -349,9 +348,9 @@ def _reject_prompts_over_context(engine: BaseEngine, prompts: list[str]) -> None
     if limit is None:
         return
     for prompt in prompts:
-        _reject_prompt_over_context(
-            limit, count_prompt_tokens(engine.tokenizer, prompt), "prompt"
-        )
+        prompt_tokens = engine.count_prompt_tokens(prompt)
+        if prompt_tokens is not None:
+            _reject_prompt_over_context(limit, prompt_tokens, "prompt")
 
 
 def _resolve_chat_template_kwargs(

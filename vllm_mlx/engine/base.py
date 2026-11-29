@@ -268,6 +268,10 @@ class BaseEngine(ABC):
         """Context length in tokens the model declares, or None when unknown."""
         return None
 
+    def count_prompt_tokens(self, prompt: str) -> int | None:
+        """Tokens this engine feeds the model for a text prompt, or None when unknown."""
+        return None
+
     def count_chat_prompt_tokens(
         self,
         messages: list[dict[str, Any]],

@@ -33,6 +33,22 @@ def _needs_tokenizer_fallback(model_name: str) -> bool:
     return any(pattern.lower() in model_lower for pattern in FALLBACK_MODELS)
 
 
+def encode_prompt(tokenizer, prompt: str) -> list[int]:
+    """Encode a text prompt the way the continuous-batching scheduler does.
+
+    Accepts a tokenizer or a processor that wraps one (MLLM models).
+    """
+    if hasattr(tokenizer, "encode"):
+        return tokenizer.encode(prompt)
+    inner = getattr(tokenizer, "tokenizer", None)
+    if hasattr(inner, "encode"):
+        return inner.encode(prompt)
+    raise AttributeError(
+        f"Tokenizer {type(tokenizer)} has no 'encode' method. "
+        "Continuous batching requires a tokenizer with encode support."
+    )
+
+
 def count_prompt_tokens(tokenizer, prompt: str) -> int:
     """Count the tokens the engines feed the model for a rendered prompt.
 
