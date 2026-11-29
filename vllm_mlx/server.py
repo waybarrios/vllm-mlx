@@ -6621,12 +6621,10 @@ async def create_anthropic_message(
             model=_response_model_name(anthropic_request.model),
             content=content_blocks,
             stop_reason=stop_reason,
-            usage=AnthropicUsage(
-                input_tokens=output.prompt_tokens,
-                output_tokens=output.completion_tokens,
-                # Anthropic surfaces prefix-cache reuse as cache_read_input_tokens.
-                cache_read_input_tokens=(getattr(output, "cached_tokens", None) or 0)
-                or None,
+            usage=AnthropicUsage.from_request_usage(
+                output.prompt_tokens,
+                output.completion_tokens,
+                getattr(output, "cached_tokens", None),
             ),
         )
         tracker.finish(
@@ -6806,6 +6804,7 @@ async def _stream_anthropic_messages(
     start_time = time.perf_counter()
     result_label = "success"
     prompt_tokens = 0
+    cached_tokens: int | None = None
     finish_reason = None
 
     messages = prepared.messages
@@ -6882,6 +6881,9 @@ async def _stream_anthropic_messages(
 
             if hasattr(output, "prompt_tokens") and output.prompt_tokens:
                 prompt_tokens = output.prompt_tokens
+            output_cached_tokens = getattr(output, "cached_tokens", None)
+            if type(output_cached_tokens) is int:
+                cached_tokens = output_cached_tokens
 
             finish_reason = getattr(output, "finish_reason", None) or finish_reason
 
@@ -7092,10 +7094,9 @@ async def _stream_anthropic_messages(
         message_delta = {
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-            "usage": {
-                "input_tokens": prompt_tokens,
-                "output_tokens": completion_tokens,
-            },
+            "usage": AnthropicUsage.from_request_usage(
+                prompt_tokens, completion_tokens, cached_tokens
+            ).model_dump(exclude_none=True),
         }
         yield f"event: message_delta\ndata: {json.dumps(message_delta)}\n\n"
 

@@ -236,6 +236,101 @@ class TestChatCompletionCachedTokens:
             assert usage["prompt_tokens_details"] == {"cached_tokens": 15}
 
 
+class TestAnthropicCachedTokens:
+    """/v1/messages reports the same disjoint input counts in both modes."""
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+    @pytest.mark.parametrize(
+        "cached_tokens, expected",
+        [
+            (15, {"input_tokens": 5, "cache_read_input_tokens": 15}),
+            (0, {"input_tokens": 20}),
+            (None, {"input_tokens": 20}),
+        ],
+        ids=["hit", "miss", "unavailable"],
+    )
+    def test_messages_usage_excludes_cache_reads_from_input(
+        self, monkeypatch, stream, cached_tokens, expected
+    ):
+        from fastapi.testclient import TestClient
+
+        import vllm_mlx.server as server
+
+        class FakeEngine:
+            model_name = "fake-engine"
+            is_mllm = False
+            preserve_native_tool_format = False
+
+            async def chat(self, messages, **kwargs):
+                return GenerationOutput(
+                    text="Hello",
+                    prompt_tokens=20,
+                    completion_tokens=2,
+                    cached_tokens=cached_tokens,
+                    finish_reason="stop",
+                )
+
+            async def stream_chat(self, messages, **kwargs):
+                yield GenerationOutput(
+                    text="Hel",
+                    new_text="Hel",
+                    prompt_tokens=20,
+                    completion_tokens=1,
+                    cached_tokens=cached_tokens,
+                    finished=False,
+                    finish_reason=None,
+                )
+                yield GenerationOutput(
+                    text="Hello",
+                    new_text="lo",
+                    prompt_tokens=20,
+                    completion_tokens=2,
+                    cached_tokens=cached_tokens,
+                    finished=True,
+                    finish_reason="stop",
+                )
+
+        monkeypatch.setattr(server, "_engine", FakeEngine())
+        monkeypatch.setattr(server, "_model_name", "served-model")
+        monkeypatch.setattr(server, "_model_manager", None)
+        monkeypatch.setattr(server, "_residency_manager", None)
+        monkeypatch.setattr(server, "_default_timeout", 30.0)
+        monkeypatch.setattr(server, "_default_max_tokens", 128)
+        monkeypatch.setattr(server, "_api_key", None)
+        monkeypatch.setattr(server, "_reasoning_parser", None)
+        monkeypatch.setattr(server, "_enable_auto_tool_choice", False)
+        monkeypatch.setattr(server, "_tool_call_parser", None)
+        monkeypatch.setattr(server, "_tool_parser_instance", None)
+        monkeypatch.setattr(
+            server,
+            "_rate_limiter",
+            server.RateLimiter(requests_per_minute=60, enabled=False),
+        )
+
+        response = TestClient(server.app).post(
+            "/v1/messages",
+            json={
+                "model": "served-model",
+                "max_tokens": 16,
+                "stream": stream,
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+        )
+
+        assert response.status_code == 200
+        if stream:
+            (usage,) = [
+                event["usage"]
+                for line in response.text.splitlines()
+                if line.startswith("data: ")
+                for event in [json.loads(line.removeprefix("data: "))]
+                if event["type"] == "message_delta"
+            ]
+        else:
+            usage = response.json()["usage"]
+        assert usage == {**expected, "output_tokens": 2}
+
+
 @pytest.mark.skipif(
     sys.platform != "darwin" or platform.machine() != "arm64",
     reason="Requires MLX (vllm_mlx.mllm_scheduler imports mlx.core)",
