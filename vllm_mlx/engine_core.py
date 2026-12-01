@@ -13,6 +13,7 @@ The design follows vLLM's engine architecture adapted for MLX.
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -121,6 +122,8 @@ class EngineCore:
         self.tokenizer = tokenizer
         self.config = config or EngineConfig()
         self._external_generation_worker = generation_worker
+        self._active_generation_worker: Optional[ThreadPoolExecutor] = None
+        self._generation_thread_id: Optional[int] = None
         self._engine_id = engine_id or str(uuid.uuid4())
         self._owns_model = False
         self._closed = False
@@ -331,6 +334,10 @@ class EngineCore:
         _memory_check_interval = 64
 
         try:
+            self._generation_thread_id = await loop.run_in_executor(
+                worker, threading.get_ident
+            )
+            self._active_generation_worker = worker
             while self._running:
                 try:
                     if self.scheduler.has_requests():
@@ -352,6 +359,8 @@ class EngineCore:
                                         worker, _recover_stream_thread_error_on_worker
                                     )
                                     use_worker_thread = False
+                                    self._active_generation_worker = None
+                                    self._generation_thread_id = None
                                     stream_thread_fallback_used = True
                                     _bind_model_streams_once()
                                     logger.warning(
@@ -452,6 +461,8 @@ class EngineCore:
                         worker.shutdown(wait=True)
                         if worker_stream_binding is not None:
                             worker_stream_binding.retire()
+                    self._active_generation_worker = None
+                    self._generation_thread_id = None
 
     async def add_request(
         self,
@@ -785,9 +796,15 @@ class EngineCore:
         return self.scheduler.clear_runtime_caches()
 
     def clear_prefix_cache(self) -> None:
-        """Clear the prefix cache (delegates to scheduler)."""
+        """Clear the prefix cache on the generation worker, waiting for writes."""
         if hasattr(self.scheduler, "clear_prefix_cache"):
-            self.scheduler.clear_prefix_cache()
+            worker = getattr(self, "_active_generation_worker", None)
+            if worker is not None and threading.get_ident() != getattr(
+                self, "_generation_thread_id", None
+            ):
+                worker.submit(self.scheduler.clear_prefix_cache).result()
+            else:
+                self.scheduler.clear_prefix_cache()
 
     def _release_model(self) -> None:
         """Release model ownership."""
@@ -946,9 +963,5 @@ class AsyncEngineCore:
         return self.engine.clear_runtime_caches()
 
     def clear_prefix_cache(self) -> None:
-        """Clear the in-memory prefix cache (delegates to EngineCore).
-
-        BatchedEngine and the DELETE /v1/cache/prefix handler look this up
-        with ``hasattr``; without it the clear was silently skipped.
-        """
+        """Clear the in-memory prefix cache on the engine's generation worker."""
         self.engine.clear_prefix_cache()

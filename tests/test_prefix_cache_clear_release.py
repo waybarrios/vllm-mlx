@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Clearing the prefix cache must reach the scheduler and free Metal memory.
+"""Prefix cache clears must serialize with writes and release Metal memory."""
 
-Regression coverage for issue #793:
-
-* ``AsyncEngineCore`` had no ``clear_prefix_cache``, so the ``hasattr`` check
-  in ``BatchedEngine`` and ``DELETE /v1/cache/prefix`` silently skipped the
-  clear while still answering ``{"status": "cleared"}``.
-* Even when entries were dropped, their buffers stayed in MLX's retained
-  buffer pool, so the process footprint never shrank.
-"""
+import asyncio
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
 from vllm_mlx import scheduler as scheduler_module
-from vllm_mlx.engine_core import AsyncEngineCore, EngineCore
+from vllm_mlx import engine_core as engine_core_module
+from vllm_mlx.engine_core import AsyncEngineCore, EngineConfig, EngineCore
+from vllm_mlx.prefix_cache import PrefixCacheManager
 from vllm_mlx.scheduler import Scheduler
 
 
@@ -111,3 +111,144 @@ def test_clear_runtime_caches_without_caches_does_not_touch_allocator(events):
 
     assert not any(cleared.values())
     assert events == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("supplied_worker", [False, True])
+async def test_standalone_clear_waits_for_legacy_prefix_cache_write(
+    monkeypatch, supplied_worker
+):
+    """A clear during an existing-entry write must not invalidate its LRU key."""
+    write_started = threading.Event()
+    release_write = threading.Event()
+    clear_dispatched = threading.Event()
+    write_errors = []
+    write_threads = []
+    clear_threads = []
+
+    class PausedLRU(OrderedDict):
+        def move_to_end(self, key):
+            write_started.set()
+            assert release_write.wait(timeout=5)
+            super().move_to_end(key)
+
+        def clear(self):
+            clear_threads.append(threading.get_ident())
+            super().clear()
+            clear_dispatched.set()
+
+    cache = PrefixCacheManager(object())
+    cache.store_cache([1, 2, 3], [])
+    cache._lru = PausedLRU(cache._lru)
+    scheduler = _bare_scheduler(prefix=cache)
+    monkeypatch.setattr(engine_core_module, "bind_generation_streams", lambda: None)
+    monkeypatch.setattr(
+        engine_core_module,
+        "capture_generation_streams",
+        lambda: nullcontext(SimpleNamespace(retire=lambda: None)),
+    )
+    engine = object.__new__(EngineCore)
+    engine.config = EngineConfig(step_interval=0)
+    engine._running = True
+    engine._steps_executed = 0
+    engine.scheduler = scheduler
+    core = object.__new__(AsyncEngineCore)
+    core.engine = engine
+
+    def step():
+        write_threads.append(threading.get_ident())
+        try:
+            cache.store_cache([1, 2, 3], [])
+        except Exception as error:
+            write_errors.append(error)
+        engine._running = False
+        return SimpleNamespace(outputs=[], finished_request_ids=[])
+
+    monkeypatch.setattr(scheduler, "step", step)
+    monkeypatch.setattr(scheduler, "has_requests", lambda: True)
+    monkeypatch.setattr(scheduler, "_close_batch_generator", lambda: None)
+    monkeypatch.setattr(scheduler, "close_ssd_tier", lambda: None)
+
+    submit = ThreadPoolExecutor.submit
+
+    def track_submit(worker, operation, *args, **kwargs):
+        future = submit(worker, operation, *args, **kwargs)
+        if operation == scheduler.clear_prefix_cache:
+            clear_dispatched.set()
+        return future
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", track_submit)
+    worker = ThreadPoolExecutor(max_workers=1) if supplied_worker else None
+    engine._external_generation_worker = worker
+    loop_task = asyncio.create_task(engine._engine_loop())
+    clear_task = None
+    try:
+        assert await asyncio.to_thread(write_started.wait, 5)
+        clear_task = asyncio.create_task(asyncio.to_thread(core.clear_prefix_cache))
+        assert await asyncio.to_thread(clear_dispatched.wait, 5)
+        release_write.set()
+        await asyncio.wait_for(clear_task, timeout=5)
+        await asyncio.wait_for(loop_task, timeout=5)
+    finally:
+        release_write.set()
+        engine._running = False
+        if clear_task is not None:
+            await clear_task
+        await loop_task
+        if worker is not None:
+            worker.shutdown(wait=True)
+
+    assert write_errors == []
+    assert clear_threads == write_threads
+    assert clear_threads[0] != threading.get_ident()
+    assert len(cache) == 0
+    assert cache.fetch_cache([1, 2, 3]) == (None, [1, 2, 3])
+
+
+@pytest.mark.anyio
+async def test_clear_on_idle_generation_worker_does_not_resubmit(monkeypatch):
+    """Owner-thread clears must complete even before the first scheduler step."""
+    parked = asyncio.Event()
+
+    class IdleEvent(asyncio.Event):
+        async def wait(self):
+            parked.set()
+            return await super().wait()
+
+    cache = PrefixCacheManager(object())
+    cache.store_cache([1, 2, 3], [])
+    engine = object.__new__(EngineCore)
+    engine.config = EngineConfig(step_interval=10)
+    engine._running = True
+    engine._steps_executed = 0
+    engine._request_event = IdleEvent()
+    engine.scheduler = _bare_scheduler(prefix=cache)
+    monkeypatch.setattr(engine.scheduler, "has_requests", lambda: False)
+    monkeypatch.setattr(engine.scheduler, "_close_batch_generator", lambda: None)
+    monkeypatch.setattr(engine.scheduler, "close_ssd_tier", lambda: None)
+    monkeypatch.setattr(engine_core_module, "bind_generation_streams", lambda: None)
+    core = object.__new__(AsyncEngineCore)
+    core.engine = engine
+
+    worker = ThreadPoolExecutor(max_workers=1)
+    engine._external_generation_worker = worker
+    owner_thread = worker.submit(threading.get_ident).result(timeout=5)
+    submit = worker.submit
+
+    def reject_reentrant_submission(operation, *args, **kwargs):
+        assert threading.get_ident() != owner_thread, "owner would deadlock"
+        return submit(operation, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "submit", reject_reentrant_submission)
+    loop_task = asyncio.create_task(engine._engine_loop())
+    try:
+        await asyncio.wait_for(parked.wait(), timeout=5)
+        await asyncio.wait_for(
+            asyncio.wrap_future(worker.submit(core.clear_prefix_cache)), timeout=5
+        )
+        assert len(cache) == 0
+    finally:
+        engine._running = False
+        engine._request_event.set()
+        await loop_task
+        worker.shutdown(wait=True)
