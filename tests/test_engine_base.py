@@ -42,6 +42,7 @@ class TestGenerationOutput:
             "new_text",
             "finished",
             "specprefill_outcome",
+            "cached_tokens",
         )
         declared = fields(GenerationOutput)
         assert tuple(item.name for item in declared) == expected_names
@@ -56,6 +57,7 @@ class TestGenerationOutput:
             str,
             bool,
             "SpecPrefillOutcome | None",
+            int | None,
         )
         assert declared[0].default is MISSING
         assert declared[1].default is MISSING
@@ -68,6 +70,7 @@ class TestGenerationOutput:
             0,
             "",
             True,
+            None,
             None,
         )
         assert all(item.default_factory is MISSING for item in declared[2:])
@@ -98,18 +101,20 @@ class TestGenerationOutput:
             "new_text": "",
             "finished": True,
             "specprefill_outcome": None,
+            "cached_tokens": None,
         }
         assert asdict(first) == expected
         assert json.dumps(asdict(first)) == (
             '{"text": "hello", "tokens": [], "prompt_tokens": 0, '
             '"completion_tokens": 0, "finish_reason": "stop", "mtp_drafts": 0, '
             '"mtp_accepted": 0, "new_text": "", "finished": true, '
-            '"specprefill_outcome": null}'
+            '"specprefill_outcome": null, "cached_tokens": null}'
         )
         assert repr(first) == (
             "GenerationOutput(text='hello', tokens=[], prompt_tokens=0, "
             "completion_tokens=0, finish_reason='stop', mtp_drafts=0, "
-            "mtp_accepted=0, new_text='', finished=True, specprefill_outcome=None)"
+            "mtp_accepted=0, new_text='', finished=True, specprefill_outcome=None, "
+            "cached_tokens=None)"
         )
         assert first == second
         assert first.tokens is not second.tokens
@@ -145,12 +150,13 @@ class TestGenerationOutput:
             "new_text": "lo",
             "finished": False,
             "specprefill_outcome": None,
+            "cached_tokens": None,
         }
         assert json.dumps(asdict(positional)) == (
             '{"text": "hello", "tokens": [7, 8], "prompt_tokens": 3, '
             '"completion_tokens": 2, "finish_reason": null, "mtp_drafts": 9, '
             '"mtp_accepted": 4, "new_text": "lo", "finished": false, '
-            '"specprefill_outcome": null}'
+            '"specprefill_outcome": null, "cached_tokens": null}'
         )
         keyword.mtp_accepted = 3
         assert positional != keyword

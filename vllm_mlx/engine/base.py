@@ -39,6 +39,9 @@ class GenerationOutput:
     finished: bool = True
     # Request-level sparse-prefill decision and diagnostics.
     specprefill_outcome: "SpecPrefillOutcome | None" = None
+    # Request-owned prompt positions supplied by a validated cache. None means
+    # the engine did not provide request-level cache accounting.
+    cached_tokens: int | None = None
 
 
 class EngineBusy(RuntimeError):
