@@ -50,6 +50,7 @@ class AutoToolParser(ToolParser):
 
     # Patterns for different formats
     MISTRAL_TOKEN = "[TOOL_CALLS]"
+    MISTRAL_ARGS_TOKEN = "[ARGS]"
 
     # GLM-4.7's native format opens with a bare function name right after
     # <tool_call> (e.g. "Bash\n<arg_key>..." or "Bash</tool_call>" for a
@@ -138,11 +139,17 @@ class AutoToolParser(ToolParser):
                 if not raw:
                     continue
 
-                # New Mistral format: func_name{"args"}
+                # New Mistral formats: func_name[ARGS]{...} (v11+) and
+                # func_name{...}
                 if not raw.startswith("[") and "{" in raw:
+                    args_idx = raw.find(self.MISTRAL_ARGS_TOKEN)
                     end_name = raw.find("{")
-                    name = raw[:end_name].strip()
-                    args = raw[end_name:]
+                    if 0 <= args_idx < end_name:
+                        name = raw[:args_idx].strip()
+                        args = raw[args_idx + len(self.MISTRAL_ARGS_TOKEN) :]
+                    else:
+                        name = raw[:end_name].strip()
+                        args = raw[end_name:]
                     if name:
                         tool_calls.append(
                             {"id": generate_tool_id(), "name": name, "arguments": args}
@@ -320,12 +327,22 @@ class AutoToolParser(ToolParser):
                 tools_called=False, tool_calls=[], content=model_output
             )
 
+    @staticmethod
+    def _raw_json_arguments(call: dict[str, Any]) -> str:
+        """Serialize parameters while preserving explicit arguments."""
+        if "arguments" in call:
+            args = call["arguments"]
+            if isinstance(args, dict):
+                return json.dumps(args, ensure_ascii=False)
+            return str(args)
+        return json.dumps(call.get("parameters", {}), ensure_ascii=False)
+
     def _parse_raw_json_tool_calls(self, text: str) -> list[dict[str, Any]]:
         """
         Parse raw JSON tool calls from text.
 
         Handles:
-        - Single JSON object: {"name": "func", "arguments": {...}}
+        - Single JSON object with a tool name and optional arguments or parameters
         - JSON array: [{...}, {...}]
         """
         if not text:
@@ -344,16 +361,11 @@ class AutoToolParser(ToolParser):
                             # Support "name" and "type" fields (Granite)
                             func_name = item.get("name") or item.get("type")
                             if func_name:
-                                args = item.get("arguments", {})
                                 tool_calls.append(
                                     {
                                         "id": generate_tool_id(),
                                         "name": func_name,
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
+                                        "arguments": self._raw_json_arguments(item),
                                     }
                                 )
                     return tool_calls
@@ -384,16 +396,11 @@ class AutoToolParser(ToolParser):
                             # Support both "name" and "type" fields
                             func_name = obj.get("name") or obj.get("type")
                             if func_name:
-                                args = obj.get("arguments", {})
                                 tool_calls.append(
                                     {
                                         "id": generate_tool_id(),
                                         "name": func_name,
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
+                                        "arguments": self._raw_json_arguments(obj),
                                     }
                                 )
                     except json.JSONDecodeError:
