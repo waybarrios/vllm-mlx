@@ -256,6 +256,77 @@ class TestConvertMessage:
         assert result[0].content == ""
 
 
+class TestConvertMessageThinking:
+    """Replayed thinking blocks must reach the chat template as reasoning_content."""
+
+    def test_thinking_before_tool_use_kept(self):
+        msg = AnthropicMessage(
+            role="assistant",
+            content=[
+                AnthropicContentBlock(type="thinking", thinking="Need to list files."),
+                AnthropicContentBlock(
+                    type="tool_use", id="call_1", name="Bash", input={"command": "ls"}
+                ),
+            ],
+        )
+        result = _convert_message(msg)
+        assert len(result) == 1
+        assert result[0].reasoning_content == "Need to list files."
+        assert result[0].tool_calls[0]["function"]["name"] == "Bash"
+
+    def test_thinking_before_text_kept(self):
+        msg = AnthropicMessage(
+            role="assistant",
+            content=[
+                AnthropicContentBlock(type="thinking", thinking="Line 3 holds 21."),
+                AnthropicContentBlock(type="text", text="21"),
+            ],
+        )
+        result = _convert_message(msg)
+        assert result[0].content == "21"
+        assert result[0].reasoning_content == "Line 3 holds 21."
+
+    def test_thinking_parses_from_raw_dict(self):
+        # Clients send a signature field alongside thinking; it must not be rejected.
+        msg = AnthropicMessage.model_validate(
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": ""},
+                    {"type": "text", "text": "done"},
+                ],
+            }
+        )
+        assert _convert_message(msg)[0].reasoning_content == "plan"
+
+    def test_no_thinking_leaves_reasoning_unset(self):
+        msg = AnthropicMessage(
+            role="assistant",
+            content=[AnthropicContentBlock(type="text", text="hi")],
+        )
+        assert _convert_message(msg)[0].reasoning_content is None
+
+    def test_request_carries_reasoning_to_openai_messages(self):
+        req = AnthropicRequest(
+            model="m",
+            max_tokens=10,
+            messages=[
+                AnthropicMessage(role="user", content="q"),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        AnthropicContentBlock(type="thinking", thinking="why"),
+                        AnthropicContentBlock(type="text", text="a"),
+                    ],
+                ),
+                AnthropicMessage(role="user", content="q2"),
+            ],
+        )
+        out = anthropic_to_openai(req)
+        assistant = [m for m in out.messages if m.role == "assistant"]
+        assert assistant[0].reasoning_content == "why"
+
+
 class TestAnthropicToOpenai:
     """Tests for anthropic_to_openai conversion."""
 
