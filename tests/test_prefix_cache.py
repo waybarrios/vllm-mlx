@@ -1001,6 +1001,33 @@ class TestCloneForReplayCacheClasses:
 
         assert gen._clone_prefix_for_replay([object()]) is None
 
+    @pytest.mark.parametrize("disk_first", [True, False])
+    def test_disk_loaded_kv_batches_with_in_process_kv(self, disk_first):
+        mx = pytest.importorskip("mlx.core")
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+        mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+
+        # Disk-loaded entries keep mlx-lm KVCache leaves; the batch takes the
+        # class of whichever request comes first.
+        def filled(cls, length):
+            cache = cls()
+            keys = mx.arange(2 * length * 4, dtype=mx.float32).reshape(1, 2, length, 4)
+            cache.update_and_fetch(keys, keys + 1)
+            return cache, keys
+
+        disk, disk_keys = filled(mlx_lm_cache.KVCache, 3)
+        live, live_keys = filled(mlx_vlm_cache.KVCache, 5)
+        rows = [(disk, disk_keys), (live, live_keys)]
+        if not disk_first:
+            rows.reverse()
+
+        batch = rows[0][0].merge([cache for cache, _ in rows])
+
+        for idx, (_, keys) in enumerate(rows):
+            extracted = batch.extract(idx)
+            assert extracted.offset == keys.shape[2]
+            assert mx.array_equal(extracted.state[0], keys)
+
 
 class TestRewindPrefixCache:
     def test_nested_plain_cache_rewinds_without_mutating_storage(self):
