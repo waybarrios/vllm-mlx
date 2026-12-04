@@ -6674,6 +6674,10 @@ async def count_anthropic_tokens(request: Request):
                         text = block.get("text", "")
                         if text:
                             total_tokens += len(tokenizer.encode(text))
+                        # Replayed thinking reaches the prompt as reasoning_content.
+                        thinking = block.get("thinking", "")
+                        if isinstance(thinking, str) and thinking:
+                            total_tokens += len(tokenizer.encode(thinking))
                         # tool_use input
                         if block.get("input"):
                             total_tokens += len(

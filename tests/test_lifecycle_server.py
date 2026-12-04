@@ -3060,6 +3060,66 @@ class TestLifecycleFailureHandling:
         assert status["state"] == "unloaded"
 
     @pytest.mark.anyio
+    async def test_count_tokens_counts_replayed_thinking(self, monkeypatch):
+        """Thinking blocks reach the prompt, so count_tokens must count them."""
+        import vllm_mlx.server as srv
+
+        class FakeTokenizer:
+            def encode(self, text):
+                return list(range(len(text)))
+
+        class FakeEngine:
+            preserve_native_tool_format = False
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return None
+
+            @property
+            def tokenizer(self):
+                return FakeTokenizer()
+
+        class FakeRequest:
+            async def json(self):
+                return {
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "abcd",
+                                    "signature": "",
+                                },
+                                {"type": "text", "text": "ok"},
+                            ],
+                        },
+                    ],
+                }
+
+            async def is_disconnected(self):
+                return False
+
+        async def fake_engine_factory(spec):
+            return FakeEngine()
+
+        monkeypatch.setattr(srv, "_engine_factory", fake_engine_factory)
+        monkeypatch.setattr(srv, "_engine", None, raising=False)
+        monkeypatch.setattr(srv, "_residency_manager", None, raising=False)
+        monkeypatch.setattr(srv, "_default_model_key", None, raising=False)
+        monkeypatch.setattr(srv, "_mcp_manager", None, raising=False)
+        monkeypatch.setattr(srv, "_lifecycle_task", None, raising=False)
+        monkeypatch.setattr(srv, "_lifespan_active", False, raising=False)
+
+        srv.load_model("mlx-community/Qwen3-0.6B-8bit", lazy_load_model=True)
+
+        response = await srv.count_anthropic_tokens(FakeRequest())
+        assert response == {"input_tokens": 8}
+
+    @pytest.mark.anyio
     async def test_count_tokens_validates_model_before_resident_acquire(
         self, monkeypatch
     ):
