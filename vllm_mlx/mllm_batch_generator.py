@@ -1326,8 +1326,36 @@ class MLLMBatchGenerator:
         """Clone cached backing so replay cannot mutate the stored entry."""
         clone = getattr(self.prefix_cache, "clone_for_replay", None)
         if callable(clone):
-            return clone(cache_list)
-        return self._copy_prefix_cache(cache_list)
+            cloned = clone(cache_list)
+        else:
+            cloned = self._copy_prefix_cache(cache_list)
+        if cloned is None:
+            return None
+        return self._to_mlx_vlm_cache_classes(cloned)
+
+    @classmethod
+    def _to_mlx_vlm_cache_classes(cls, cache_list):
+        """Rebuild mlx-lm ``ArraysCache`` leaves as mlx-vlm ``ArraysCache``.
+
+        Entries loaded from disk go through ``mlx_lm.load_prompt_cache``, which
+        rebuilds mlx-lm classes. mlx-vlm hybrid models such as Qwen3.5 call
+        ``ArraysCache.update_window``, which only the mlx-vlm class has.
+        """
+        from mlx_lm.models import cache as mlx_lm_cache
+        from mlx_vlm.models import cache as mlx_vlm_cache
+
+        cache_lists, _, _ = cls._cache_class_families()
+
+        def convert(cache):
+            if isinstance(cache, cache_lists):
+                return type(cache)(*(convert(c) for c in cache.caches))
+            if type(cache) is mlx_lm_cache.ArraysCache:
+                return mlx_vlm_cache.ArraysCache.from_state(
+                    cache.state, cache.meta_state
+                )
+            return cache
+
+        return [convert(c) for c in cache_list]
 
     @classmethod
     def _cache_leaves(cls, cache_list) -> Iterator[Any]:

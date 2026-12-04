@@ -942,6 +942,93 @@ class TestCopyPrefixCache:
         assert child.offset == 3
 
 
+class TestCloneForReplayCacheClasses:
+    """Disk-loaded hybrid entries must reach mlx-vlm models as mlx-vlm caches."""
+
+    @staticmethod
+    def _disk_round_trip(tmp_path, caches):
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+        path = str(tmp_path / "entry.safetensors")
+        mlx_lm_cache.save_prompt_cache(path, caches)
+        return mlx_lm_cache.load_prompt_cache(path)
+
+    def test_disk_loaded_arrays_cache_regains_update_window(self, tmp_path):
+        mx = pytest.importorskip("mlx.core")
+        mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+
+        from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+
+        arrays = mlx_vlm_cache.ArraysCache(2)
+        arrays[0] = mx.ones((1, 3, 8))
+        arrays[1] = mx.ones((1, 2, 4, 4))
+        kv = mlx_vlm_cache.KVCache()
+        kv.update_and_fetch(mx.zeros((1, 2, 4, 8)), mx.zeros((1, 2, 4, 8)))
+        loaded = self._disk_round_trip(tmp_path, [arrays, kv])
+        assert not hasattr(loaded[0], "update_window")
+
+        gen = MLLMBatchGenerator.__new__(MLLMBatchGenerator)
+        gen.prefix_cache = SimpleNamespace(clone_for_replay=lambda cache: cache)
+        replay = gen._clone_prefix_for_replay(loaded)
+
+        assert type(replay[0]) is mlx_vlm_cache.ArraysCache
+        assert hasattr(replay[0], "update_window")
+        assert mx.array_equal(replay[0][0], arrays[0])
+        assert mx.array_equal(replay[0][1], arrays[1])
+        assert replay[1] is loaded[1]
+
+    def test_nested_arrays_cache_is_converted(self, tmp_path):
+        mx = pytest.importorskip("mlx.core")
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+        mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+
+        from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+
+        arrays = mlx_lm_cache.ArraysCache(1)
+        arrays[0] = mx.ones((1, 3, 8))
+        nested = [mlx_lm_cache.CacheList(arrays)]
+
+        converted = MLLMBatchGenerator._to_mlx_vlm_cache_classes(nested)
+
+        assert type(converted[0].caches[0]) is mlx_vlm_cache.ArraysCache
+
+    def test_failed_clone_stays_none(self):
+        pytest.importorskip("mlx.core")
+
+        from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+
+        gen = MLLMBatchGenerator.__new__(MLLMBatchGenerator)
+        gen.prefix_cache = SimpleNamespace(clone_for_replay=lambda cache: None)
+
+        assert gen._clone_prefix_for_replay([object()]) is None
+
+    @pytest.mark.parametrize("disk_first", [True, False])
+    def test_disk_loaded_kv_batches_with_in_process_kv(self, disk_first):
+        mx = pytest.importorskip("mlx.core")
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+        mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+
+        # Disk-loaded entries keep mlx-lm KVCache leaves; the batch takes the
+        # class of whichever request comes first.
+        def filled(cls, length):
+            cache = cls()
+            keys = mx.arange(2 * length * 4, dtype=mx.float32).reshape(1, 2, length, 4)
+            cache.update_and_fetch(keys, keys + 1)
+            return cache, keys
+
+        disk, disk_keys = filled(mlx_lm_cache.KVCache, 3)
+        live, live_keys = filled(mlx_vlm_cache.KVCache, 5)
+        rows = [(disk, disk_keys), (live, live_keys)]
+        if not disk_first:
+            rows.reverse()
+
+        batch = rows[0][0].merge([cache for cache, _ in rows])
+
+        for idx, (_, keys) in enumerate(rows):
+            extracted = batch.extract(idx)
+            assert extracted.offset == keys.shape[2]
+            assert mx.array_equal(extracted.state[0], keys)
+
+
 class TestRewindPrefixCache:
     def test_nested_plain_cache_rewinds_without_mutating_storage(self):
         mx = pytest.importorskip("mlx.core")
