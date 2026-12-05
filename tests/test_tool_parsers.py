@@ -2852,6 +2852,35 @@ class TestMuseGlimmerToolParser:
         # carries only reply text -- none here.
         assert result.content is None
 
+    def test_call_example_opening_the_self_channel_is_not_a_call(self):
+        """``to=self`` is the reasoning channel whatever follows it.
+
+        The tool parser runs before the reasoning parser in ``/v1/responses``
+        (``_run_responses_request``), so an ``<atem:function_calls>`` example
+        that opens the ``to=self`` channel must not be returned as a call.
+        """
+        output = (
+            "to=self<|message|><atem:function_calls>\n"
+            '<atem:invoke name="get_weather">\n'
+            '<atem:parameter name="city">Paris</atem:parameter>\n'
+            "</atem:invoke>\n"
+            "</atem:function_calls> but no call is needed."
+            "<|eom|>assistant to=user<|message|>No action needed."
+        )
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert result.tools_called is False
+        assert result.tool_calls == []
+
+    def test_self_prefixed_tool_channel_is_still_a_call(self):
+        """``to=self_check`` continues the name: a real tool channel."""
+        output = "to=self_check<|message|>" + self.SINGLE.replace(
+            "weather.get", "self_check"
+        )
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert result.tools_called is True
+        [call] = result.tool_calls
+        assert call["name"] == "self_check"
+
     def test_bare_invoke_outside_a_block_is_not_a_call(self):
         """An ``<atem:invoke>`` outside ``<atem:function_calls>`` is prose.
 

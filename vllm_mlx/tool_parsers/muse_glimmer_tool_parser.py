@@ -51,10 +51,13 @@ _TOOL_CALLS_START = "<atem:function_calls>"
 _TOOL_CALLS_END = "</atem:function_calls>"
 _EOM = "<|eom|>"
 _FRAMING_RE = re.compile(r"<\|start\|>|<\|message\|>")
-# Local duplicate of the reasoning module's bare-header pattern (tool parsers
-# must not import from ``vllm_mlx.reasoning``): a ``to=<name>`` channel header
-# that is NOT followed by a tool-call marker, i.e. the reasoning channel.
-_SELF_HEADER_RE = re.compile(r"to=self(?![\w.\-]*\s*<atem:function_calls>)")
+# The reasoning channel's header (tool parsers must not import from
+# ``vllm_mlx.reasoning``, so this mirrors ``_self_channel_state`` there):
+# ``self`` is a reserved recipient the server rejects as a tool name, so
+# ``to=self`` opens the reasoning channel whatever follows it -- a call marker
+# directly after it is an example inside reasoning. ``to=self_check``
+# continues the name and stays a tool channel.
+_SELF_HEADER_RE = re.compile(r"to=self(?![\w.\-])")
 _CHANNEL_HEADER_RE = re.compile(r"(?:assistant\s+)?to=[\w.\-]+")
 _INVOKE_RE = re.compile(
     r'<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)">(?P<body>.*?)</atem:invoke>',

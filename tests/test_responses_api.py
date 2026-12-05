@@ -570,6 +570,103 @@ class TestResponsesEndpoint:
         assert body["output"][0]["name"] == "shell"
         assert body["output_text"] == ""
 
+    @staticmethod
+    def _use_muse_glimmer_parsers(monkeypatch):
+        import vllm_mlx.server as srv
+        from vllm_mlx.reasoning import get_parser as get_reasoning_parser
+
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(srv, "_tool_call_parser", "muse_glimmer")
+        monkeypatch.setattr(srv, "_tool_parser_instance", None)
+        monkeypatch.setattr(srv, "_reasoning_parser_name", "muse_glimmer")
+        monkeypatch.setattr(
+            srv, "_reasoning_parser", get_reasoning_parser("muse_glimmer")()
+        )
+
+    @staticmethod
+    def _weather_tool():
+        return {
+            "type": "function",
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
+        }
+
+    def test_muse_glimmer_reasoning_example_is_not_a_function_call(
+        self, client, monkeypatch
+    ):
+        """A call example inside the ``to=self`` channel stays reasoning.
+
+        Non-streaming Responses runs the tool parser first on the raw output,
+        so it has to classify the recipient before it drops the channel: a
+        call example that opens the reasoning channel is not a call.
+        """
+        import vllm_mlx.server as srv
+
+        srv._engine = _mock_engine(
+            _output(
+                " to=self<atem:function_calls>\n"
+                '<atem:invoke name="get_weather">\n'
+                '<atem:parameter name="city">Paris</atem:parameter>\n'
+                "</atem:invoke>\n"
+                "</atem:function_calls> but no call is needed."
+                "<|eom|>assistant to=userNo action needed."
+            )
+        )
+        self._use_muse_glimmer_parsers(monkeypatch)
+
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Weather in Paris?",
+                "tools": [self._weather_tool()],
+            },
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["type"] for item in body["output"]] == ["reasoning", "message"]
+        assert body["output_text"] == "No action needed."
+
+    def test_muse_glimmer_tool_channel_after_reasoning_is_a_function_call(
+        self, client, monkeypatch
+    ):
+        """A genuine tool channel after the reasoning block is still a call."""
+        import vllm_mlx.server as srv
+
+        srv._engine = _mock_engine(
+            _output(
+                " to=selfCheck the weather.<|eom|>assistant to=get_weather"
+                "<atem:function_calls>\n"
+                '<atem:invoke name="get_weather">\n'
+                '<atem:parameter name="city">Paris</atem:parameter>\n'
+                "</atem:invoke>\n"
+                "</atem:function_calls>"
+            )
+        )
+        self._use_muse_glimmer_parsers(monkeypatch)
+
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Weather in Paris?",
+                "tools": [self._weather_tool()],
+            },
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [item["type"] for item in body["output"]] == [
+            "reasoning",
+            "function_call",
+        ]
+        assert body["output"][1]["name"] == "get_weather"
+        assert json.loads(body["output"][1]["arguments"]) == {"city": "Paris"}
+
     def test_store_false_skips_persistence(self, client):
         import vllm_mlx.server as srv
 
