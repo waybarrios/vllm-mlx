@@ -1994,3 +1994,29 @@ class TestMuseGlimmerParser:
 
     def test_non_streaming_bare_user_header(self, parser):
         assert parser.extract_reasoning("to=userGood morning") == (None, "Good morning")
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (" to=user<|message|>Hello", True),
+            (" to=self<|message|>R<|eom|>assistant to=userHello", True),
+            ("<|start|>assistant to=user<|message|>Hello", True),
+            (" to=lookup<|message|><atem:function_calls>", True),
+            # A streamed header can arrive split, so its prefix counts too.
+            (" to", True),
+            (" to=", True),
+            ("assistant to=", True),
+            # Prose is not framing, even when it starts with "to".
+            ("Hello there", False),
+            ("to be honest, no", False),
+        ],
+    )
+    def test_has_explicit_markers(self, parser, text, expected):
+        """Framing counts even without a reasoning channel; prose does not."""
+        assert parser.has_explicit_markers(text) is expected
+
+    def test_streaming_untagged_text_is_content(self, parser):
+        """Untagged text is content, as non-streaming already reports it."""
+        reasoning, content = self._stream(parser, "Hello there", 3)
+        assert reasoning is None
+        assert content == "Hello there"

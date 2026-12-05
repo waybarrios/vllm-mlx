@@ -58,6 +58,9 @@ _HEADER_PATTERNS = {
     _BARE_HEADER: _header_pattern(_BARE_HEADER),
 }
 
+# Any channel header at the start of a turn, whatever the recipient.
+_CHANNEL_HEADER_AT_START_RE = re.compile(r"(?:assistant\s+)?to=[\w.\-]+")
+
 # Where an unfinished tool-call block starts: the whole tail from the block
 # marker on is dropped (non-streaming) or withheld (streaming) whenever no
 # ``</atem:function_calls>`` follows, so a max_tokens cut inside a block can
@@ -174,6 +177,26 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
     def end_token(self) -> str:
         return "<|eom|>"
 
+    def has_explicit_markers(self, text: str) -> bool:
+        """True when ``text`` carries ATEM framing this parser has to strip.
+
+        The server keeps the reasoning parser off while thinking is disabled
+        unless explicit markers are present, so that implicit-thinking parsers
+        cannot swallow plain content. Muse Glimmer's framing is not only the
+        reasoning channel: a reply that skipped reasoning still opens with a
+        channel header (``to=user`` or ``to=<tool>``), and a streamed header
+        can arrive split, so text that could still grow into one counts too.
+        Untagged text is left alone.
+        """
+        stripped = _FRAMING_RE.sub("", text).lstrip()
+        if self.end_token in stripped:
+            return True
+        return (
+            _header_incomplete(stripped, _BARE_HEADER)
+            or _header_incomplete(stripped, _HEADER)
+            or bool(_CHANNEL_HEADER_AT_START_RE.match(stripped))
+        )
+
     def __init__(self, tokenizer=None):
         super().__init__(tokenizer)
         self.reset_state()
@@ -275,9 +298,11 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
             return self._transition_to_content(
                 None, _strip_header(buffer, _BARE_HEADER)
             )
-        # Doesn't resolve into a header at all -- shouldn't happen given the
-        # model's format, but fall back to the base class's default behavior.
-        return super().extract_reasoning_streaming("", buffer, buffer)
+        # Not a header at all: untagged text is content here, exactly as it
+        # already is non-streaming. The base class's "assume reasoning"
+        # default would drop it whenever thinking is disabled.
+        self._phase = "content"
+        return self._transition_to_content(None, buffer)
 
     def _content_delta(self, delta_text: str) -> DeltaMessage | None:
         if self._content_started or self._calls_hold:

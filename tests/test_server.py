@@ -3887,6 +3887,70 @@ class TestStreamChatCompletion:
             == "I could call <atem:function_calls>"
         )
 
+    @pytest.mark.anyio
+    async def test_muse_header_stripped_with_thinking_disabled(self, monkeypatch):
+        """Thinking off still strips a streamed channel header split over deltas."""
+        from vllm_mlx.engine.base import GenerationOutput
+        from vllm_mlx.server import (
+            ChatCompletionRequest,
+            Message,
+            stream_chat_completion,
+        )
+        import vllm_mlx.server as server
+
+        pieces = [" to", "=user", "<|message|>", "Hello there"]
+
+        class FakeEngine:
+            model_name = "fake-engine"
+
+            async def stream_chat(self, **kwargs):
+                for piece in pieces:
+                    yield GenerationOutput(
+                        text=piece,
+                        new_text=piece,
+                        finished=False,
+                        finish_reason=None,
+                        prompt_tokens=1,
+                        completion_tokens=1,
+                    )
+                yield GenerationOutput(
+                    text="",
+                    new_text="",
+                    finished=True,
+                    finish_reason="stop",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                )
+
+        monkeypatch.setattr(server, "_model_name", "served-model")
+        monkeypatch.setattr(server, "_reasoning_parser_name", "muse_glimmer")
+        monkeypatch.setattr(server, "_reasoning_parser", None)
+        monkeypatch.setattr(server, "_enable_auto_tool_choice", False)
+        monkeypatch.setattr(server, "_tool_call_parser", None)
+        monkeypatch.setattr(server, "_tool_parser_instance", None)
+
+        request = ChatCompletionRequest(
+            model="request-model",
+            messages=[Message(role="user", content="hi")],
+            stream=True,
+            enable_thinking=False,
+        )
+
+        chunks = [
+            chunk
+            async for chunk in stream_chat_completion(
+                FakeEngine(), request.messages, request
+            )
+        ]
+        payloads = [
+            json.loads(chunk.removeprefix("data: ").strip())
+            for chunk in chunks
+            if chunk != "data: [DONE]\n\n"
+        ]
+        deltas = [p["choices"][0]["delta"] for p in payloads if p.get("choices")]
+        assert "".join(d.get("content") or "" for d in deltas) == "Hello there"
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == ""
+
     def test_muse_detects_native_tool_support(self, monkeypatch):
         """muse_glimmer declares native role="tool"/tool_calls replay support."""
         import vllm_mlx.server as server
@@ -4510,6 +4574,33 @@ class TestReasoningAndToolCallsNonStreaming:
         from vllm_mlx.server import app
 
         return TestClient(app)
+
+    def test_muse_framing_is_stripped_with_thinking_disabled(self, monkeypatch):
+        """Thinking off must still strip ATEM framing, without exposing reasoning."""
+        import vllm_mlx.server as server
+        from vllm_mlx.reasoning import get_parser as get_reasoning_parser
+
+        monkeypatch.setattr(
+            server, "_reasoning_parser", get_reasoning_parser("muse_glimmer")()
+        )
+        request = SimpleNamespace(tools=None)
+
+        # A reply that skipped the reasoning block: without the parser its
+        # channel header would reach the user.
+        reasoning, content, tool_calls = server._extract_reasoning_and_tool_calls(
+            " to=user<|message|>Hello there", request, allow_reasoning=False
+        )
+        assert (reasoning, content, tool_calls) == (None, "Hello there", None)
+
+        # A reasoning block emitted anyway: framing is stripped, the thoughts
+        # themselves stay suppressed.
+        reasoning, content, _ = server._extract_reasoning_and_tool_calls(
+            " to=self<|message|>Thinking anyway.<|eom|>assistant to=userHello there",
+            request,
+            allow_reasoning=False,
+        )
+        assert reasoning is None
+        assert content == "Hello there"
 
     def test_chat_completion_preserves_reasoning_with_tool_calls(
         self, client, monkeypatch

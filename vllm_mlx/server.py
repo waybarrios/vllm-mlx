@@ -3653,10 +3653,16 @@ def _explicit_reasoning_markers_present(text: str, parser=None) -> bool:
     hazard cannot occur, while skipping the parser leaks the raw markers
     into content. Non-streaming checks the complete output; streaming paths
     use this as a latch on the accumulated raw text.
+
+    Parsers whose framing also appears without a reasoning marker (a channel
+    header, say) opt in with ``has_explicit_markers(text)``.
     """
     active_parser = parser if parser is not None else _reasoning_parser
     if not active_parser:
         return False
+    has_markers = getattr(active_parser, "has_explicit_markers", None)
+    if has_markers is not None and has_markers(text):
+        return True
     start = getattr(active_parser, "start_token", None)
     if start and start in text:
         return True
