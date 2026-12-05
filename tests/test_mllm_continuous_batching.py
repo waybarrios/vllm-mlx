@@ -307,6 +307,207 @@ class TestMLLMBatchResponse:
         assert "req-err" not in scheduler._detokenizer_pool
         assert len(outputs) == 1
         assert outputs[0].new_text == ""
+        assert outputs[0].prompt_tokens == 0
+
+    def test_process_batch_responses_propagates_authoritative_prompt_tokens(self):
+        """Authoritative prompt_tokens from MLLMBatchResponse must propagate to request and output."""
+        from unittest.mock import MagicMock
+
+        from vllm_mlx.mllm_batch_generator import MLLMBatchResponse
+        from vllm_mlx.mllm_scheduler import MLLMScheduler
+        from vllm_mlx.request import RequestStatus
+
+        scheduler = MLLMScheduler.__new__(MLLMScheduler)
+        scheduler._detokenizer_pool = {}
+        scheduler.uid_to_request_id = {0: "req-1"}
+        scheduler.total_prompt_tokens = 0
+        scheduler.total_completion_tokens = 0
+        scheduler.num_requests_processed = 0
+
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.decode.return_value = "hello"
+        mock_processor = MagicMock()
+        mock_processor.tokenizer = mock_tokenizer
+        scheduler.processor = mock_processor
+
+        mock_request = MagicMock()
+        mock_request.request_id = "req-1"
+        mock_request.output_tokens = []
+        mock_request.num_output_tokens = 0
+        mock_request.num_prompt_tokens = 0  # Initial estimate was 0
+        mock_request.status = RequestStatus.RUNNING
+        mock_request.first_token_time = None
+        mock_request.mtp_drafts = 0
+        mock_request.mtp_accepted = 0
+        scheduler.running = {"req-1": mock_request}
+
+        # Step 1: Generator yields first token with authoritative prompt_tokens=42
+        resp1 = MLLMBatchResponse(
+            uid=0,
+            request_id="req-1",
+            token=100,
+            logprobs=mx.array([0.0]),
+            finish_reason=None,
+            prompt_tokens=42,
+        )
+
+        outputs, finished = scheduler._process_batch_responses([resp1])
+        assert len(outputs) == 1
+        assert outputs[0].prompt_tokens == 42
+        assert mock_request.num_prompt_tokens == 42
+        assert scheduler.total_prompt_tokens == 42
+
+        # Step 2: Next token step should not double-count total_prompt_tokens
+        resp2 = MLLMBatchResponse(
+            uid=0,
+            request_id="req-1",
+            token=101,
+            logprobs=mx.array([0.0]),
+            finish_reason="stop",
+            prompt_tokens=42,
+        )
+
+        outputs, finished = scheduler._process_batch_responses([resp2])
+        assert len(outputs) == 1
+        assert outputs[0].prompt_tokens == 42
+        assert mock_request.num_prompt_tokens == 42
+        assert scheduler.total_prompt_tokens == 42
+
+    def test_add_request_logs_diagnostic_on_tokenizer_failure(self, caplog):
+        """Tokenizer failure in add_request should log diagnostic rather than fail silently."""
+        import logging
+        from unittest.mock import MagicMock
+
+        from vllm_mlx.mllm_scheduler import MLLMScheduler
+        from vllm_mlx.request import SamplingParams
+
+        scheduler = MLLMScheduler.__new__(MLLMScheduler)
+        scheduler.requests = {}
+        scheduler.waiting = []
+
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.encode.side_effect = RuntimeError(
+            "VLM tokenizer contract mismatch"
+        )
+        mock_processor = MagicMock()
+        mock_processor.tokenizer = mock_tokenizer
+        scheduler.processor = mock_processor
+
+        with caplog.at_level(logging.DEBUG):
+            req_id = scheduler.add_request(
+                prompt="Say OK",
+                sampling_params=SamplingParams(),
+            )
+
+        assert scheduler.requests[req_id].num_prompt_tokens == 0
+        assert any(
+            "Could not pre-estimate prompt tokens for request" in record.message
+            for record in caplog.records
+        )
+
+    def test_end_to_end_prompt_tokens_for_text_and_media_requests(self):
+        """Assert usage.prompt_tokens == processed input_ids.size for text and media requests."""
+        from unittest.mock import MagicMock
+
+        from vllm_mlx.mllm_batch_generator import (
+            MLLMBatch,
+            MLLMBatchGenerator,
+            MLLMBatchRequest,
+            MLLMBatchStats,
+        )
+        from vllm_mlx.mllm_scheduler import MLLMScheduler
+        from vllm_mlx.request import RequestStatus
+
+        # Setup generator
+        generator = MLLMBatchGenerator.__new__(MLLMBatchGenerator)
+        generator.max_kv_size = 0
+        generator._stats = MLLMBatchStats()
+        generator.stop_tokens = set()
+        generator.unprocessed_requests = []
+        generator._pending_error_responses = []
+        generator._prefill_progress = {}
+        generator.prefix_cache = None
+        generator._maybe_store_prefix_cache = lambda batch, end_idx: None
+        generator._step = lambda *args: (
+            mx.array([10, 20]),
+            [mx.array([0.5]), mx.array([0.5])],
+        )
+
+        # Request 1: Text-only request (e.g. 20 tokens)
+        req_text = MLLMBatchRequest(uid=1, request_id="req-text", prompt="Say OK")
+        req_text.input_ids = mx.zeros((1, 20), dtype=mx.uint32)
+
+        # Request 2: Media-expanded request (e.g. 615 tokens with vision tokens)
+        req_media = MLLMBatchRequest(
+            uid=2, request_id="req-media", prompt="Describe image", images=["fake.jpg"]
+        )
+        req_media.input_ids = mx.zeros((1, 615), dtype=mx.uint32)
+
+        generator.active_batch = MLLMBatch(
+            uids=[1, 2],
+            request_ids=["req-text", "req-media"],
+            y=mx.array([1, 2]),
+            logprobs=[mx.array([0.1]), mx.array([0.2])],
+            max_tokens=[10, 10],
+            num_tokens=[1, 1],
+            cache=[],
+            requests=[req_text, req_media],
+            logits_processors=None,
+            samplers=None,
+        )
+
+        responses = MLLMBatchGenerator._next(generator)
+        assert len(responses) == 2
+        assert responses[0].prompt_tokens == 20
+        assert responses[1].prompt_tokens == 615
+
+        # Now verify scheduler propagates to RequestOutput and total_prompt_tokens
+        scheduler = MLLMScheduler.__new__(MLLMScheduler)
+        scheduler._detokenizer_pool = {}
+        scheduler.uid_to_request_id = {1: "req-text", 2: "req-media"}
+        scheduler.total_prompt_tokens = 0
+        scheduler.total_completion_tokens = 0
+        scheduler.num_requests_processed = 0
+
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.decode.return_value = "token"
+        mock_processor = MagicMock()
+        mock_processor.tokenizer = mock_tokenizer
+        scheduler.processor = mock_processor
+
+        mock_req_text = MagicMock()
+        mock_req_text.request_id = "req-text"
+        mock_req_text.output_tokens = []
+        mock_req_text.num_output_tokens = 0
+        mock_req_text.num_prompt_tokens = 0  # Initial 0 from failed/skipped estimate
+        mock_req_text.status = RequestStatus.RUNNING
+        mock_req_text.first_token_time = None
+        mock_req_text.mtp_drafts = 0
+        mock_req_text.mtp_accepted = 0
+
+        mock_req_media = MagicMock()
+        mock_req_media.request_id = "req-media"
+        mock_req_media.output_tokens = []
+        mock_req_media.num_output_tokens = 0
+        mock_req_media.num_prompt_tokens = 0
+        mock_req_media.status = RequestStatus.RUNNING
+        mock_req_media.first_token_time = None
+        mock_req_media.mtp_drafts = 0
+        mock_req_media.mtp_accepted = 0
+
+        scheduler.running = {
+            "req-text": mock_req_text,
+            "req-media": mock_req_media,
+        }
+
+        outputs, finished = scheduler._process_batch_responses(responses)
+
+        assert len(outputs) == 2
+        assert outputs[0].prompt_tokens == req_text.input_ids.size == 20
+        assert outputs[1].prompt_tokens == req_media.input_ids.size == 615
+        assert mock_req_text.num_prompt_tokens == 20
+        assert mock_req_media.num_prompt_tokens == 615
+        assert scheduler.total_prompt_tokens == 20 + 615 == 635
 
 
 class TestMLLMBatch:
@@ -1027,6 +1228,69 @@ if __name__ == "__main__":
 
 
 class TestMLLMBatchGeneratorMTPGuards:
+    def test_process_prompts_never_fetches_media_from_token_only_cache(
+        self, monkeypatch
+    ):
+        from vllm_mlx.mllm_batch_generator import (
+            MLLMBatchGenerator,
+            MLLMBatchRequest,
+            MLLMBatchStats,
+        )
+
+        class FakeCache:
+            def merge(self, caches):
+                return self
+
+        monkeypatch.setattr(mx, "stream", lambda stream: nullcontext())
+        monkeypatch.setattr(
+            "mlx_lm.models.cache.make_prompt_cache",
+            lambda model, **kwargs: [FakeCache()],
+        )
+        monkeypatch.setattr(
+            "mlx_lm.sample_utils.make_sampler",
+            lambda **_: MagicMock(return_value=mx.array([1], dtype=mx.uint32)),
+        )
+        monkeypatch.setattr(
+            "mlx_lm.sample_utils.make_logits_processors", lambda **_: []
+        )
+
+        generator = MLLMBatchGenerator.__new__(MLLMBatchGenerator)
+        generator.max_kv_size = 0
+        generator._stats = MLLMBatchStats()
+        generator._pending_error_responses = []
+        generator._aborted_request_ids = set()
+        generator._prefill_progress = {}
+        generator.prefix_cache = MagicMock()
+        generator._think_suffix_len = 0
+        generator.prefill_step_size = 512
+        generator.language_model = object()
+        generator.model = MagicMock()
+        generator.sampler = MagicMock()
+        generator._preprocess_request = lambda req: None
+        generator._resolved_specprefill_config = lambda req: (None, False)
+        generator._run_chunked_text_prefill = MagicMock(
+            side_effect=AssertionError("media request used text prefill")
+        )
+        vision_prefill = MagicMock(
+            return_value=mx.array([[[0.0, 1.0]]], dtype=mx.float32)
+        )
+        generator._run_vision_encoding = vision_prefill
+
+        request = MLLMBatchRequest(
+            uid=1,
+            request_id="image-b",
+            prompt="same text, different image",
+            images=["image-b.png"],
+        )
+        request.input_ids = mx.array([[10, 20, 30]], dtype=mx.uint32)
+        request.is_text_only = False
+
+        batch = MLLMBatchGenerator._process_prompts(generator, [request])
+
+        generator.prefix_cache.fetch.assert_not_called()
+        vision_prefill.assert_called_once()
+        assert batch.requests == [request]
+
     def test_process_prompts_rejects_unsafe_exact_rotating_hit(self, monkeypatch):
         from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
 
@@ -2491,6 +2755,22 @@ class TestBatchedMLLMConfigWiring:
         assert captured["scheduler_kwargs"]["specprefill_draft_model"] is None
 
 
+@pytest.mark.parametrize("media_field", ["images", "videos", "audio"])
+def test_text_only_selectors_reject_every_media_kind(media_field):
+    from vllm_mlx.mllm_batch_generator import MLLMBatchRequest, _request_has_media
+
+    request = MLLMBatchRequest(uid=1, request_id=media_field, prompt="same text")
+    setattr(request, media_field, [f"{media_field}-input"])
+
+    assert _request_has_media(request) is True
+    assert (
+        _request_has_media(
+            MLLMBatchRequest(uid=2, request_id="text", prompt="text only")
+        )
+        is False
+    )
+
+
 class TestPreprocessIdempotent:
     """_preprocess_request must be idempotent for text-only requests.
 
@@ -2866,6 +3146,33 @@ class TestChunkedPrefillCacheHandling:
         ], f"Expected _copy_prefix_cache called once, got {copy_calls}"
         assert rewind_calls == []
 
+    def test_audio_request_is_not_selected_for_text_only_chunked_prefill(self):
+        from vllm_mlx.mllm_batch_generator import (
+            MLLMBatchRequest,
+            install_chunked_prefill_mllm,
+        )
+
+        gen = self._make_fake_batch_gen()
+        gen.prefix_cache = MagicMock()
+        original_next = MagicMock(return_value=[])
+        gen._next = original_next
+        install_chunked_prefill_mllm(gen, budget=2)
+
+        request = MLLMBatchRequest(
+            uid=3,
+            request_id="audio-request",
+            prompt="transcribe",
+            audio=["audio.wav"],
+        )
+        request.input_ids = mx.array([[1, 2, 3, 4]])
+        request.is_text_only = False
+        gen.unprocessed_requests.append(request)
+
+        gen._next()
+
+        gen.prefix_cache.fetch.assert_not_called()
+        original_next.assert_called_once()
+
     def test_abort_cleans_up_partial_prefill(self):
         """Aborting a request during chunked prefill must clean up _partial."""
         from vllm_mlx.mllm_batch_generator import (
@@ -2922,7 +3229,10 @@ class TestChunkedPrefillCacheHandling:
         )
 
         gen = self._make_fake_batch_gen()
+        # Prompt [1..10] does not end with the think suffix, so the full
+        # prompt state and its logits are published (no boundary split).
         gen._think_suffix_len = 2
+        gen._think_suffixes = ((98, 99),)
         gen.prefix_cache = MemoryAwarePrefixCache(
             MagicMock(),
             MemoryCacheConfig(max_memory_mb=1, min_prefix_tokens=1),
@@ -3037,6 +3347,257 @@ class TestChunkedPrefillCacheHandling:
         assert stored[1].keys.shape[2] == 10
         assert stored[1].keys.reshape(-1).tolist() == list(range(1, 11))
 
+    def _queue_interleaved(self, gen, request_id, tokens, *, logits_processors=None):
+        from vllm_mlx.mllm_batch_generator import MLLMBatchRequest
+
+        req = MLLMBatchRequest(uid=len(request_id), request_id=request_id, prompt="x")
+        req.input_ids = mx.array([tokens])
+        req.is_text_only = True
+        req.temperature = 0.0
+        req.top_p = 1.0
+        req.logits_processors = logits_processors
+        gen.active_batch = None
+        gen.unprocessed_requests.append(req)
+        return req
+
+    def _run_interleaved(
+        self, gen, request_id, tokens, max_steps=20, *, logits_processors=None
+    ):
+        req = self._queue_interleaved(
+            gen, request_id, tokens, logits_processors=logits_processors
+        )
+        for _ in range(max_steps):
+            gen._next()
+            if gen._partial is None and req not in gen.unprocessed_requests:
+                return req
+        raise AssertionError("interleaved prefill did not finish")
+
+    def _interleaved_hybrid_gen(self, monkeypatch):
+        from mlx_lm.models.cache import ArraysCache, KVCache
+
+        from vllm_mlx.memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
+        from vllm_mlx.mllm_batch_generator import install_chunked_prefill_mllm
+
+        gen = self._make_fake_batch_gen()
+        gen._think_suffix_len = 2
+        gen._think_suffixes = ((98, 99),)
+        gen.prefix_cache = MemoryAwarePrefixCache(
+            MagicMock(),
+            MemoryCacheConfig(max_memory_mb=1, min_prefix_tokens=1),
+        )
+        monkeypatch.setattr(
+            "mlx_lm.models.cache.make_prompt_cache",
+            lambda *_args, **_kwargs: [ArraysCache(size=1), KVCache()],
+        )
+        chunks = []
+
+        class LanguageModel:
+            def __call__(self, tokens, cache, **_kwargs):
+                chunks.append(tokens.reshape(-1).tolist())
+                previous = 0 if cache[0][0] is None else int(cache[0][0].item())
+                cache[0][0] = mx.array([[previous + tokens.shape[1]]])
+                start = int(cache[1].offset)
+                values = mx.arange(start + 1, start + 1 + tokens.shape[1]).reshape(
+                    1, 1, -1, 1
+                )
+                cache[1].update_and_fetch(values, values + 100)
+                return mx.zeros((1, tokens.shape[1], 4))
+
+        gen.language_model = LanguageModel()
+        gen.stop_tokens = {1}
+        gen._next = lambda: []
+        gen._preprocess_request = lambda _: None
+        install_chunked_prefill_mllm(gen, budget=4)
+        return gen, chunks
+
+    def test_interleaved_hybrid_checkpoints_at_think_suffix_boundary(self, monkeypatch):
+        gen, chunks = self._interleaved_hybrid_gen(monkeypatch)
+        turn1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 98, 99]
+
+        self._run_interleaved(gen, "turn1", turn1)
+
+        # Chunks stop exactly at the boundary (9), then run the suffix; any
+        # later single-token calls are decode steps.
+        assert chunks[:4] == [[1, 2, 3, 4], [5, 6, 7, 8], [9], [98, 99]]
+        assert all(len(chunk) == 1 for chunk in chunks[4:])
+        assert sorted(gen.prefix_cache._entries) == [tuple(turn1[:9])]
+        assert gen.prefix_cache.fetch_exact_auxiliary(turn1) is None
+        stored, remaining = gen.prefix_cache.fetch(turn1[:9])
+        assert remaining == []
+        assert int(stored[0][0].item()) == 9
+        assert stored[1].offset == 9
+
+    def test_interleaved_hybrid_hit_checkpoints_next_boundary(self, monkeypatch):
+        gen, chunks = self._interleaved_hybrid_gen(monkeypatch)
+        turn1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 98, 99]
+        self._run_interleaved(gen, "turn1", turn1)
+        chunks.clear()
+
+        turn2 = [*turn1[:9], 50, 51, 52, 53, 54, 55, 98, 99]
+        self._run_interleaved(gen, "turn2", turn2)
+
+        # Resumes at 9; the boundary (15) splits the second chunk. Positions
+        # are absolute even though prefill started from a cache hit.
+        assert chunks[:3] == [[50, 51, 52, 53], [54, 55], [98, 99]]
+        assert all(len(chunk) == 1 for chunk in chunks[3:])
+        # Turn 2's boundary supersedes the turn-1 entry it was restored from.
+        assert sorted(gen.prefix_cache._entries) == [tuple(turn2[:15])]
+        stored, remaining = gen.prefix_cache.fetch(turn2[:15])
+        assert remaining == []
+        assert int(stored[0][0].item()) == 15
+        assert stored[1].offset == 15
+
+    def _interleaved_rotating_gen(
+        self, monkeypatch, make_cache, *, min_prefix_tokens=1, budget=1, head_dim=1
+    ):
+        from vllm_mlx.memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
+        from vllm_mlx.mllm_batch_generator import install_chunked_prefill_mllm
+
+        gen = self._make_fake_batch_gen()
+        gen._think_suffixes = ((100, 45518, 107, 101),)
+        gen.prefill_step_size = 512
+        gen.prefix_cache = MemoryAwarePrefixCache(
+            MagicMock(),
+            MemoryCacheConfig(max_memory_mb=1, min_prefix_tokens=min_prefix_tokens),
+        )
+        monkeypatch.setattr(
+            "mlx_lm.models.cache.make_prompt_cache",
+            lambda *_args, **_kwargs: [make_cache()],
+        )
+        chunks = []
+
+        def language_model(tokens, cache, **_kwargs):
+            chunks.append(tokens.reshape(-1).tolist())
+            keys = tokens[:, None, :, None].astype(mx.float32)
+            keys = mx.broadcast_to(keys, (*keys.shape[:-1], head_dim))
+            cache[0].update_and_fetch(keys, keys)
+            values = tokens.astype(mx.float32)
+            return mx.stack((values, values - 1, values - 2, values - 3), axis=-1)
+
+        gen.language_model = language_model
+        gen.stop_tokens = {0, 2}
+        gen._next = lambda: []
+        gen._preprocess_request = lambda _: None
+        install_chunked_prefill_mllm(gen, budget=budget)
+        return gen, chunks
+
+    @staticmethod
+    def _favor_token_two(_tokens, logits):
+        logits[:, 2] += 10.0
+        return logits
+
+    def _assert_interleaved_exact_replays(self, gen, chunks, prompt):
+        for request_id, processors, sampled in (
+            ("repeat-1", [self._favor_token_two], 2),
+            ("repeat-2", None, 0),
+        ):
+            chunks.clear()
+            req = self._run_interleaved(
+                gen, request_id, prompt, logits_processors=processors
+            )
+            assert chunks == [[sampled]]  # The lone forward is a decode step.
+            assert req.output_tokens == [sampled]
+            assert gen.prefix_cache.fetch_exact_auxiliary(prompt)[
+                "last_logits"
+            ].tolist() == [[101.0, 100.0, 99.0, 98.0]]
+
+    @pytest.mark.parametrize(
+        "cache_module", ["mlx_lm.models.cache", "mlx_vlm.models.cache"]
+    )
+    def test_interleaved_exact_repeats_keep_rotating_checkpoint(
+        self, monkeypatch, cache_module
+    ):
+        cache_types = pytest.importorskip(cache_module)
+        gen, chunks = self._interleaved_rotating_gen(
+            monkeypatch, lambda: cache_types.RotatingKVCache(max_size=4)
+        )
+        suffix = (100, 45518, 107, 101)
+        prompt = [10, 11, 12, 13, 14, 15, *suffix]
+
+        self._run_interleaved(gen, "first", prompt)
+        for request_id in ("repeat-1", "repeat-2"):
+            chunks.clear()
+            self._run_interleaved(gen, request_id, prompt)
+            assert chunks[: len(suffix)] == [[token] for token in suffix]
+
+    def test_interleaved_trimmed_neighbor_keeps_prompt_fallback(self, monkeypatch):
+        from mlx_vlm.models.cache import RotatingKVCache
+
+        gen, chunks = self._interleaved_rotating_gen(
+            monkeypatch, lambda: RotatingKVCache(max_size=5)
+        )
+        neighbor = [10, 11, 12, 90]
+        cache = [RotatingKVCache(max_size=5)]
+        gen.language_model(mx.array([neighbor]), cache=cache)
+        assert gen.prefix_cache.store(neighbor, cache)
+
+        suffix = (100, 45518, 107, 101)
+        prompt = [10, 11, 12, *suffix]
+        chunks.clear()
+        req = self._run_interleaved(
+            gen, "neighbor-hit", prompt, logits_processors=[self._favor_token_two]
+        )
+
+        assert chunks == [[token] for token in (*suffix, 2)]
+        assert req.output_tokens == [2]
+        self._assert_interleaved_exact_replays(gen, chunks, prompt)
+        chunks.clear()
+        self._run_interleaved(gen, "extension", [*prompt, 20, 21])
+        assert chunks[:2] == [[20], [21]]
+
+    def test_interleaved_refused_boundary_keeps_prompt_fallback(self, monkeypatch):
+        from mlx_vlm.models.cache import RotatingKVCache
+
+        # At the boundary, the raw rotating buffer exceeds the 1 MiB cap.
+        # The suffix compacts the buffer enough for a full-prompt entry.
+        gen, chunks = self._interleaved_rotating_gen(
+            monkeypatch,
+            lambda: RotatingKVCache(max_size=512),
+            budget=1024,
+            head_dim=192,
+        )
+        boundary = list(range(1000, 2021))
+        suffix = [100, 45518, 107, 101]
+        prompt = boundary + suffix
+
+        req = self._run_interleaved(
+            gen, "cold", prompt, logits_processors=[self._favor_token_two]
+        )
+
+        assert chunks == [boundary, suffix, [2]]
+        assert req.output_tokens == [2]
+        assert boundary not in gen.prefix_cache
+        self._assert_interleaved_exact_replays(gen, chunks, prompt)
+
+    def test_interleaved_abort_during_fallback_commit(self, monkeypatch):
+        from mlx_vlm.models.cache import RotatingKVCache
+
+        gen, _ = self._interleaved_rotating_gen(
+            monkeypatch, lambda: RotatingKVCache(max_size=5), min_prefix_tokens=4
+        )
+        prompt = [10, 11, 12, 100, 45518, 107, 101]
+        req = self._queue_interleaved(gen, "abort-fallback", prompt)
+        commit_prepared = gen.prefix_cache.commit_prepared
+
+        def abort_before_commit(entry, **kwargs):
+            if entry.tokens == tuple(prompt):
+                gen.abort_prefill(req.request_id)
+            return commit_prepared(entry, **kwargs)
+
+        monkeypatch.setattr(gen.prefix_cache, "commit_prepared", abort_before_commit)
+
+        for _ in prompt[:-1]:
+            assert gen._next() == []
+        responses = gen._next()
+
+        assert [(r.request_id, r.finish_reason) for r in responses] == [
+            (req.request_id, "abort")
+        ]
+        assert prompt not in gen.prefix_cache
+        assert gen.get_prefill_progress(req.request_id) is None
+        assert gen.active_batch is None
+        assert gen._next() == []
+
     def test_interleaved_abort_during_checkpoint_commit_is_request_local(self):
         from types import SimpleNamespace
 
@@ -3114,8 +3675,9 @@ class TestChunkedPrefillCacheHandling:
             "checkpoint_entry": None,
         }
 
-        def publish(_request_id, entry):
+        def publish(_request_id, entry, *, evict_prefixes=False):
             assert entry is full_prompt_entry
+            assert evict_prefixes is False  # cold prefill evicts nothing
             raise PrefillAbortedError(req.request_id)
 
         gen._publish_prefill_checkpoint = publish

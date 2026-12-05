@@ -11,19 +11,29 @@ The scheduler follows vLLM's design with:
 - Continuous batching via BatchGenerator
 """
 
+import importlib
 import logging
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from threading import Lock
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import mlx.core as mx
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tokenizer_utils import NaiveStreamingDetokenizer
 
-from .memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
+from .batch_compat import (
+    _normalize_logits_processors,
+    _sanitize_batch_generator_logits_processors,
+)
+from .memory_cache import (
+    MemoryAwarePrefixCache,
+    MemoryCacheConfig,
+    _is_cache_layer_trimmable,
+    _trim_cache_offset,
+)
 from .paged_cache import PagedCacheManager
 from .ssd_cache import SSDCacheConfig, SSDCacheTier
 from .prefix_cache import BlockAwarePrefixCache, PrefixCacheManager
@@ -41,28 +51,6 @@ CACHE_CORRUPTION_PATTERNS = [
     "cache",
     "BatchKVCache",
 ]
-
-
-def _normalize_logits_processors(logits_processors):
-    """Normalize empty per-sequence processor slots to lists."""
-    if logits_processors is None:
-        return None
-    return [processors or [] for processors in logits_processors]
-
-
-def _sanitize_batch_generator_logits_processors(batch_generator) -> None:
-    """Sanitize stale BatchGenerator processor state before decode."""
-    active_batch = getattr(batch_generator, "active_batch", None)
-    if active_batch is not None and hasattr(active_batch, "logits_processors"):
-        active_batch.logits_processors = _normalize_logits_processors(
-            active_batch.logits_processors
-        )
-
-    partial = getattr(batch_generator, "_partial", None)
-    if isinstance(partial, dict) and "logits_processors" in partial:
-        partial["logits_processors"] = _normalize_logits_processors(
-            partial["logits_processors"]
-        )
 
 
 class SchedulingPolicy(Enum):
@@ -180,12 +168,7 @@ def _install_prompt_cache_save(batch_gen: "BatchGenerator", prompt_cache_save) -
     also installed, *it* takes over ``_process_prompts`` and invokes the
     callback itself, so call this **before** ``_install_chunked_prefill``.
     """
-    _orig_process_prompts = batch_gen._process_prompts
-
-    try:
-        from mlx_lm.generate import Batch as _batch_cls
-    except ImportError:
-        _batch_cls = None  # extract_cache fallback handled in patched fn
+    _orig_process_prompts = getattr(batch_gen, "_process_prompts")
 
     def _patched_process_prompts(prompts, _self=batch_gen):
         batch = _orig_process_prompts(prompts)
@@ -197,7 +180,7 @@ def _install_prompt_cache_save(batch_gen: "BatchGenerator", prompt_cache_save) -
                     pass
         return batch
 
-    batch_gen._process_prompts = _patched_process_prompts
+    setattr(batch_gen, "_process_prompts", _patched_process_prompts)
 
 
 def _install_chunked_prefill(
@@ -230,19 +213,19 @@ def _install_chunked_prefill(
         _right_pad_prompts,
     )
 
-    try:
-        from mlx_lm.generate import _lazy_extract_cache
-    except ImportError:
+    _mlx_generate = importlib.import_module("mlx_lm.generate")
+
+    _lazy_extract_cache = getattr(_mlx_generate, "_lazy_extract_cache", None)
+    if _lazy_extract_cache is None:
 
         def _lazy_extract_cache(cache, idx):
             return (c.extract(idx) for c in cache)
 
-    try:
-        from mlx_lm.generate import Batch as _batch_cls
-    except ImportError:
+    _batch_cls = getattr(_mlx_generate, "Batch", None)
+    if _batch_cls is None:
 
         @dataclass
-        class _batch_cls:
+        class _FallbackBatch:
             uids: List[int]
             y: Any
             logprobs: List[Any]
@@ -284,13 +267,15 @@ def _install_chunked_prefill(
             def extract_cache(self, idx):
                 return [c.extract(idx) for c in self.cache]
 
+        _batch_cls = _FallbackBatch
+
     # Keep references to originals
     _orig_next = batch_gen._next
     _orig_remove = batch_gen.remove
-    _orig_process_prompts = batch_gen._process_prompts
+    _orig_process_prompts = getattr(batch_gen, "_process_prompts")
 
     # Partial prefill state (None when no prefill in progress)
-    batch_gen._partial = None
+    setattr(batch_gen, "_partial", None)
 
     # Monkey-patch _process_prompts to capture prompt-only cache state.
     # At the point where _process_prompts returns, the Batch cache contains
@@ -310,7 +295,7 @@ def _install_chunked_prefill(
                         pass
             return batch
 
-        batch_gen._process_prompts = _patched_process_prompts
+        setattr(batch_gen, "_process_prompts", _patched_process_prompts)
 
     def _generation_step(self=batch_gen):
         """Run one generation step on the active batch. Returns responses."""
@@ -706,9 +691,9 @@ def _install_chunked_prefill(
                 mx.clear_cache()  # flush Metal encoders after dropping partial state
         _orig_remove(uids_to_remove)
 
-    batch_gen._next = _chunked_next
-    batch_gen._generation_step = _generation_step
-    batch_gen.remove = _patched_remove
+    setattr(batch_gen, "_next", _chunked_next)
+    setattr(batch_gen, "_generation_step", _generation_step)
+    setattr(batch_gen, "remove", _patched_remove)
 
     logger.info(f"[chunked_prefill] installed with budget={budget} tokens per step")
 
@@ -891,7 +876,7 @@ def _install_mtp(
             "bypass_counts_semantics": "per_condition_overlapping_not_total_steps",
         }
 
-    batch_gen.get_mtp_stats = _get_mtp_stats
+    setattr(batch_gen, "get_mtp_stats", _get_mtp_stats)
 
     def _drain_mtp_uid_deltas() -> Tuple[Dict[int, int], Dict[int, int]]:
         """Return and clear the per-UID attempt/accept deltas accumulated
@@ -903,7 +888,7 @@ def _install_mtp(
         _mtp_accepted_by_uid.clear()
         return drafts, accepted
 
-    batch_gen.drain_mtp_uid_deltas = _drain_mtp_uid_deltas
+    setattr(batch_gen, "drain_mtp_uid_deltas", _drain_mtp_uid_deltas)
 
     def _mtp_bypass_reasons(input_tokens, prompt_cache):
         reasons = []
@@ -1208,7 +1193,7 @@ def _install_mtp(
     # the current _next implementation, because it sits at the top level.
     # Store as attribute so it's always the correct reference, even after
     # BatchGenerator recreation.
-    batch_gen._inner_next = batch_gen._next
+    setattr(batch_gen, "_inner_next", batch_gen._next)
 
     def _mtp_next(self=batch_gen):
         """Wrapper around _next that emits deferred MTP draft tokens.
@@ -1317,8 +1302,8 @@ def _install_mtp(
 
         return augmented
 
-    batch_gen._step = _mtp_step
-    batch_gen._next = _mtp_next
+    setattr(batch_gen, "_step", _mtp_step)
+    setattr(batch_gen, "_next", _mtp_next)
 
     if num_draft_tokens != 1:
         logger.warning(
@@ -1481,7 +1466,8 @@ class Scheduler:
         """
         Decode token IDs to text, handling both tokenizers and processors.
         """
-        return self._actual_tokenizer.decode(token_ids)
+        decoded: str = self._actual_tokenizer.decode(token_ids)
+        return decoded
 
     def _get_detokenizer(self, request_id: str) -> Any:
         """Get or create a streaming detokenizer for a request."""
@@ -1538,7 +1524,10 @@ class Scheduler:
                     f"tokens={processed}/{total}"
                 )
 
-        bg = BatchGenerator(
+        # mlx-lm's trie accepts individual token IDs as well as sequences,
+        # although its constructor annotation only lists sequences.
+        batch_generator_factory: Callable[..., BatchGenerator] = BatchGenerator
+        bg = batch_generator_factory(
             model=self.model,
             max_tokens=sampling_params.max_tokens,
             stop_tokens=stop_tokens,
@@ -1555,7 +1544,7 @@ class Scheduler:
         )
         # Set callback as attribute — used by _install_chunked_prefill
         # monkey-patch. Not a BatchGenerator constructor parameter.
-        bg.prompt_progress_callback = _prefill_progress
+        setattr(bg, "prompt_progress_callback", _prefill_progress)
 
         # Install chunked prefill only when explicitly configured.
         # memory_aware_cache fetch/store works independently; the mid-prefill
@@ -2326,6 +2315,45 @@ class Scheduler:
         """Get number of running requests."""
         return len(self.running)
 
+    def _prepare_full_prompt_replay(self, request: Request) -> bool:
+        """Own and rewind a proven full-coverage cache before last-token replay."""
+        tokens = request.prompt_token_ids
+        cache = request.prompt_cache
+        if (
+            self.memory_aware_cache is None
+            or not cache
+            or not tokens
+            or len(tokens) < 2
+        ):
+            return False
+        try:
+            for layer in cache:
+                offset = getattr(layer, "offset", None)
+                if (
+                    not _is_cache_layer_trimmable(layer)
+                    or type(offset) is not int
+                    or offset != len(tokens)
+                ):
+                    return False
+                for name in ("keys", "values"):
+                    shape: Any = getattr(getattr(layer, name, None), "shape", ())
+                    if len(shape) < 3 or shape[-2] < len(tokens):
+                        return False
+            owned = self.memory_aware_cache.clone_for_replay(cache)
+            if not owned:
+                return False
+            rewound = _trim_cache_offset(owned, 1)
+            if any(layer.offset != len(tokens) - 1 for layer in rewound):
+                return False
+        except Exception:
+            logger.debug("Full prompt cache replay rejected", exc_info=True)
+            return False
+
+        request.prompt_cache = rewound
+        request.cached_tokens = len(tokens) - 1
+        request.remaining_tokens = tokens[-1:]
+        return True
+
     def _schedule_waiting(self) -> List[Request]:
         """
         Move requests from waiting queue to running.
@@ -2343,6 +2371,7 @@ class Scheduler:
 
         while self.waiting and len(self.running) < self.config.max_num_seqs:
             request = self.waiting.popleft()
+            assert request.prompt_token_ids is not None
 
             # Ensure we have a batch generator
             self._ensure_batch_generator(request.sampling_params)
@@ -2356,31 +2385,30 @@ class Scheduler:
             # Note: Don't use `remaining_tokens or prompt_token_ids` because empty list
             # is falsy in Python. For exact cache match, remaining_tokens=[] but we should
             # pass just the last token so BatchGenerator can start generation.
+            tokens_to_process: Optional[List[int]]
             if (
                 request.remaining_tokens is not None
                 and len(request.remaining_tokens) == 0
             ):
-                # Exact cache match. Re-feeding the last token is only correct
-                # when the cached state stops one token short of the key; for a
-                # state that already covers the whole key it duplicates that
-                # token in the KV cache and the model then answers from a
-                # corrupted context (measured: same prompt, different output).
-                # Entries stored post-prefill cover the full key, so drop the
-                # cache and prefill instead of guessing which kind this is.
+                # Full-coverage states must be rewound before replaying the
+                # last token. Leave stored snapshots untouched and fall back
+                # to cold prefill when safe rewind cannot be established.
                 if getattr(request, "cache_hit_type", None) in {
                     "exact",
                     "supersequence",
+                    "ssd_hit",
                 }:
-                    logger.debug(
-                        "[cache] %s match on a full-coverage entry; "
-                        "prefilling to avoid duplicating the last token",
-                        request.cache_hit_type,
-                    )
-                    cache_to_use = None
-                    request.prompt_cache = None
-                    request.cached_tokens = 0
-                    request.remaining_tokens = request.prompt_token_ids
-                    tokens_to_process = request.prompt_token_ids
+                    if self._prepare_full_prompt_replay(request):
+                        tokens_to_process = request.remaining_tokens
+                    else:
+                        logger.debug(
+                            "[cache] %s match cannot be safely rewound; prefilling",
+                            request.cache_hit_type,
+                        )
+                        request.prompt_cache = None
+                        request.cached_tokens = 0
+                        request.remaining_tokens = request.prompt_token_ids
+                        tokens_to_process = request.prompt_token_ids
                 else:
                     tokens_to_process = request.prompt_token_ids[-1:]
             elif request.remaining_tokens:
@@ -2437,11 +2465,12 @@ class Scheduler:
             # a no-op on those architectures (DeepSeek-V4 groups three caches
             # per layer). BatchGenerator still gets max_kv_size as a backstop
             # for any sequence inserted without a cache.
-            if cache_to_use is None and self._bounded_kv_size() is not None:
+            bounded_kv_size = self._bounded_kv_size()
+            if cache_to_use is None and bounded_kv_size is not None:
                 from mlx_lm.models.cache import make_prompt_cache
 
                 cache_to_use = self._bound_cache_layers(
-                    make_prompt_cache(self.model), self._bounded_kv_size()
+                    make_prompt_cache(self.model), bounded_kv_size
                 )
 
             # Build per-request logits_processors from repetition_penalty and
@@ -2470,11 +2499,21 @@ class Scheduler:
             # Wrap in try/except: if cache shapes are incompatible
             # (e.g. stale entry after BatchGenerator recreation),
             # fall back to no-cache insert instead of crashing.
-            insert_kwargs = {
+            prompt_tokens = request.prompt_token_ids or []
+            # all_tokens seeds only the cached prefix. BatchGenerator appends
+            # tokens_to_process itself before running logits processors.
+            cached_history = (
+                prompt_tokens[: len(prompt_tokens) - len(tokens_to_process or [])]
+                if cache_to_use is not None
+                else []
+            )
+            insert_kwargs: Dict[str, Any] = {
                 "max_tokens": [request.sampling_params.max_tokens],
                 "caches": [cache_to_use] if cache_to_use else None,
-                # Always pass logits_processors (even empty list) so that
-                # mlx_lm BatchGenerator never stores None per-sequence.
+                "all_tokens": [cached_history],
+                # Keep queued per-sequence state explicit. mlx-lm 0.31.3 can
+                # still turn this empty list into None while extending a
+                # prompt batch; batch_compat normalizes that transition.
                 "logits_processors": [lp] if lp else [[]],
             }
             try:
@@ -2494,6 +2533,7 @@ class Scheduler:
                     request.remaining_tokens = request.prompt_token_ids
                     tokens_to_process = request.prompt_token_ids
                     insert_kwargs["caches"] = None
+                    insert_kwargs["all_tokens"] = [[]]
                     uids = self.batch_generator.insert(
                         [tokens_to_process],
                         **insert_kwargs,
@@ -2522,6 +2562,7 @@ class Scheduler:
                     if request.cached_tokens > 0
                     else ""
                 )
+                assert tokens_to_process is not None
                 tokens_to_prefill = len(tokens_to_process)
                 rep_info = (
                     f" rep_penalty={rep_penalty}"
@@ -2561,7 +2602,9 @@ class Scheduler:
             return False
 
     def _extract_cache_for_uid(self, uid: int) -> Any:
-        """Pull one sequence's cache out of the live BatchGenerator batch."""
+        """Extract a sequence cache when a first-response snapshot may be needed."""
+        from mlx_lm.models.cache import BatchKVCache
+
         bg = self.batch_generator
         if bg is None:
             return None
@@ -2570,6 +2613,17 @@ class Scheduler:
             uids = getattr(batch, "uids", None)
             if not uids or uid not in uids:
                 continue
+            layers = getattr(batch, "prompt_cache", None)
+            if (
+                isinstance(layers, (list, tuple))
+                and layers
+                and all(type(layer) is BatchKVCache for layer in layers)
+            ):
+                # Plain KV snapshots are discarded by the caller. Inspect the
+                # batched topology first: extracting it reads GPU padding
+                # scalars for every layer before returning plain KVCache.
+                # Unknown, mixed and sliding-window stacks retain extraction.
+                return None
             extract = getattr(batch, "extract_cache", None)
             if extract is None:
                 continue
@@ -3428,7 +3482,7 @@ class Scheduler:
 
     def get_stats(self) -> Dict[str, Any]:
         """Get scheduler statistics."""
-        stats = {
+        stats: Dict[str, object] = {
             "num_waiting": len(self.waiting),
             "num_running": len(self.running),
             "num_requests_processed": self.num_requests_processed,
@@ -3618,6 +3672,7 @@ class Scheduler:
         Called from _schedule_waiting() before requests are moved to running.
         Reads SSD entries synchronously (disk I/O stays out of fetch() per spec).
         """
+        assert self._ssd_tier is not None
         for request in self.waiting:
             if getattr(request, "cache_hit_type", None) != "ssd_pending":
                 continue
@@ -3626,6 +3681,7 @@ class Scheduler:
             if candidate is None:
                 continue
 
+            assert request.prompt_token_ids is not None
             memory_bytes = candidate["memory_bytes"]
 
             # Check RAM budget availability
@@ -3755,6 +3811,7 @@ class Scheduler:
             return False
 
         # Store in RAM cache under the matched prefix tokens
+        assert self.memory_aware_cache is not None
         self.memory_aware_cache.store(
             list(matched_tokens), reconstructed, evict_prefixes=False
         )

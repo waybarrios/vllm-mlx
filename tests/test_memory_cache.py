@@ -751,12 +751,12 @@ class TestGetAvailableMemory:
             pass
 
 
-def test_load_rejects_v3_cache_after_rewind_semantics_change(tmp_path, caplog):
-    """Caches written before safe MLLM rewind must not survive an upgrade."""
+def test_load_rejects_v4_cache_after_media_isolation_change(tmp_path, caplog):
+    """Caches potentially contaminated with media must not survive an upgrade."""
     import json
 
     (tmp_path / "index.json").write_text(
-        json.dumps({"version": 3, "model_fingerprint": "", "entries": []})
+        json.dumps({"version": 4, "model_fingerprint": "", "entries": []})
     )
     cache = MemoryAwarePrefixCache(MagicMock(), MemoryCacheConfig(max_memory_mb=1))
 
@@ -769,7 +769,7 @@ def test_load_rejects_v3_cache_after_rewind_semantics_change(tmp_path, caplog):
         },
     ):
         assert cache.load_from_disk(str(tmp_path)) == 0
-    assert "version mismatch: disk=3 current=4" in caplog.text
+    assert "version mismatch: disk=4 current=5" in caplog.text
 
 
 def test_load_rejects_same_arch_different_snapshot_or_quant(tmp_path):
@@ -856,6 +856,7 @@ def test_save_load_roundtrip_through_provenance_subdir(tmp_path):
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
     fake_cache_mod.save_prompt_cache = _fake_save
     fake_cache_mod.load_prompt_cache = lambda path: [MockKVCache(500, 500)]
+    fake_mlx.__version__ = getattr(sys.modules.get("mlx_lm"), "__version__", "Unknown")
     fake_mlx.models = fake_models
     fake_models.cache = fake_cache_mod
 
@@ -1164,3 +1165,41 @@ def test_quant_signature_differs_on_threshold():
         "kv_min_quantize_tokens": 256,
     }
     assert _quant_signature_from_config(first) != _quant_signature_from_config(second)
+
+
+def test_detached_snapshot_is_freed_without_a_gc_pass():
+    """Dropping a detached snapshot must free its arrays immediately.
+
+    The detach helpers are nested closures that form a reference cycle; if
+    that cycle still reached the list of freshly detached arrays, every
+    evicted entry or dropped replay clone would stay allocated until the next
+    cyclic GC pass, which an idle server may not run for a long time.
+    """
+    import gc
+
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx.nn")
+    from mlx_lm.models.cache import KVCache
+
+    from vllm_mlx.memory_cache import _detach_cache_for_storage
+
+    cache = KVCache()
+    keys = mx.ones((1, 2, 2048, 64))
+    cache.update_and_fetch(keys, keys)
+    mx.eval(cache.keys, cache.values)
+
+    gc.collect()
+    gc.disable()
+    try:
+        # Command buffers release their arrays on completion, so synchronize
+        # before each reading.
+        mx.synchronize()
+        before = mx.get_active_memory()
+        snapshot = _detach_cache_for_storage([cache])
+        mx.synchronize()
+        assert mx.get_active_memory() > before
+        del snapshot
+        mx.synchronize()
+        assert mx.get_active_memory() <= before
+    finally:
+        gc.enable()
