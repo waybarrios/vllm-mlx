@@ -1468,7 +1468,7 @@ class TestReasoningStrippedFromToolCallContent:
         output = "to=selfCheck the weather.<|eom|>" + self._muse_glimmer_call(name)
         reasoning, content, calls = self._muse_glimmer_responses_path(output)
         assert reasoning == "Check the weather."
-        assert content is None
+        assert not content
         assert calls == [name]
 
     def test_muse_glimmer_multiple_tool_channels_leave_nothing_after_tool_parse(self):
@@ -1485,7 +1485,7 @@ class TestReasoningStrippedFromToolCallContent:
         )
         reasoning, content, calls = self._muse_glimmer_responses_path(output)
         assert reasoning == "Two cities."
-        assert content is None
+        assert not content
         assert calls == ["get_weather", "get_weather"]
 
     def test_muse_glimmer_plain_content_unaffected(self):
@@ -1799,6 +1799,17 @@ class TestMuseGlimmerParser:
         "</atem:function_calls>, but no call is needed.<|eom|>assistant to=user"
         "No action needed."
     )
+    # A direct tool frame cut off by max_tokens: the invoke never closed (cut
+    # inside a parameter) / the invoke closed but the block wrapper was cut.
+    TOOL_CUT_IN_INVOKE = (
+        "to=lookup<|message|><atem:function_calls>"
+        '<atem:invoke name="lookup"><atem:parameter name="city">Par'
+    )
+    TOOL_CLOSED_INVOKE = (
+        "to=lookup<|message|><atem:function_calls>"
+        '<atem:invoke name="lookup"><atem:parameter name="city">Paris</atem:parameter>'
+        "</atem:invoke>"
+    )
 
     @pytest.fixture
     def parser(self):
@@ -1870,6 +1881,13 @@ class TestMuseGlimmerParser:
             # ``to=self_check`` as the turn opener (bare header): the stream
             # begins on the ambiguous ``to=self`` prefix of the tool name.
             BARE_SELF_PREFIXED_TOOL_CALL,
+            # Tool frames cut off by max_tokens, bare and after a reasoning
+            # block: an invoke that never closed is dropped, one that closed
+            # is kept for the tool parser.
+            TOOL_CUT_IN_INVOKE,
+            TOOL_CLOSED_INVOKE,
+            " to=selfCheck.<|eom|>assistant " + TOOL_CUT_IN_INVOKE,
+            " to=selfCheck.<|eom|>assistant " + TOOL_CLOSED_INVOKE,
         ],
     )
     def test_streaming_matches_non_streaming(self, parser, text, chunk):
@@ -1879,7 +1897,10 @@ class TestMuseGlimmerParser:
         truncation.
         """
         expected = get_parser("muse_glimmer")().extract_reasoning(text)
-        assert self._stream(parser, text, chunk) == expected
+        # Non-streaming reports an empty string when it consumed the whole
+        # turn (so the server never falls back to the raw framing); streaming
+        # reports nothing at all.
+        assert self._stream(parser, text, chunk) == (expected[0], expected[1] or None)
 
     def test_user_prefixed_tool_is_not_the_user_channel(self, parser):
         """to=user_lookup<atem:...> is a tool channel, not to=user + "_lookup"."""
@@ -1994,6 +2015,32 @@ class TestMuseGlimmerParser:
 
     def test_non_streaming_bare_user_header(self, parser):
         assert parser.extract_reasoning("to=userGood morning") == (None, "Good morning")
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            TOOL_CUT_IN_INVOKE,
+            " to=selfCheck.<|eom|>assistant " + TOOL_CUT_IN_INVOKE,
+        ],
+    )
+    def test_tool_frame_cut_inside_invoke_is_dropped(self, parser, text):
+        """A frame cut before its invoke closes never leaks markup as content."""
+        reasoning, content = parser.extract_reasoning(text)
+        assert "<atem:" not in (reasoning or "")
+        assert "<atem:" not in (content or "")
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            TOOL_CLOSED_INVOKE,
+            " to=selfCheck.<|eom|>assistant " + TOOL_CLOSED_INVOKE,
+        ],
+    )
+    def test_tool_frame_with_closed_invoke_is_kept(self, parser, text):
+        """A closed invoke is recoverable even without its block wrapper."""
+        _, content = parser.extract_reasoning(text)
+        assert content.startswith("<atem:function_calls>")
+        assert "to=" not in content
 
     @pytest.mark.parametrize(
         "text,expected",

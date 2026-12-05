@@ -4602,6 +4602,24 @@ class TestReasoningAndToolCallsNonStreaming:
         assert reasoning is None
         assert content == "Hello there"
 
+    def test_muse_truncated_tool_frame_never_leaks_markup(self, monkeypatch):
+        """A direct tool frame cut inside its invoke must not reach content."""
+        import vllm_mlx.server as server
+        from vllm_mlx.reasoning import get_parser as get_reasoning_parser
+
+        monkeypatch.setattr(
+            server, "_reasoning_parser", get_reasoning_parser("muse_glimmer")()
+        )
+        request = SimpleNamespace(tools=None)
+
+        _, content, tool_calls = server._extract_reasoning_and_tool_calls(
+            " to=lookup<|message|><atem:function_calls>"
+            '<atem:invoke name="lookup"><atem:parameter name="city">Par',
+            request,
+        )
+        assert "<atem:" not in (content or "")
+        assert tool_calls is None
+
     def test_chat_completion_preserves_reasoning_with_tool_calls(
         self, client, monkeypatch
     ):

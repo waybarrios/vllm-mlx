@@ -64,7 +64,8 @@ _CHANNEL_HEADER_AT_START_RE = re.compile(r"(?:assistant\s+)?to=[\w.\-]+")
 # Where an unfinished tool-call block starts: the whole tail from the block
 # marker on is dropped (non-streaming) or withheld (streaming) whenever no
 # ``</atem:function_calls>`` follows, so a max_tokens cut inside a block can
-# never leak markup as visible content.
+# never leak markup as visible content. A block whose invoke already closed
+# is recoverable and is released for the tool parser instead.
 _CALLS_OPEN_RE = re.compile(
     r"<atem:function_calls>(?!.*</atem:function_calls>)", re.DOTALL
 )
@@ -87,9 +88,15 @@ def _split_at_unfinished_call(text: str) -> tuple[str, str]:
     ``<atem:function_calls>`` with no later ``</atem:function_calls>``
     (empty when every opened block is closed). Any channel header directly
     in front of the unfinished block stays with the tail.
+
+    A block whose ``</atem:invoke>`` closed is not unfinished: the call is
+    already extractable, so it stays visible for the tool parser, matching
+    streaming, which releases it.
     """
     match = _CALLS_OPEN_RE.search(text)
     if not match:
+        return text, ""
+    if _INVOKE_END in text[match.start() :]:
         return text, ""
     start = match.start()
     header = _PRE_HEADER_RE.search(text, 0, start)
@@ -211,6 +218,20 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
         self,
         model_output: str,
     ) -> tuple[str | None, str | None]:
+        """Split complete output into ``(reasoning, content)``.
+
+        Content is a string, never ``None``: the server falls back to the raw
+        output when a parser reports no content at all, which would hand back
+        the ATEM framing this parser just removed -- a tool frame cut off
+        inside its invoke, say.
+        """
+        reasoning, content = self._extract_channels(model_output)
+        return reasoning, content or ""
+
+    def _extract_channels(
+        self,
+        model_output: str,
+    ) -> tuple[str | None, str | None]:
         text = _FRAMING_RE.sub("", model_output)
         if self.end_token not in text:
             # No reasoning close tag. Genuine truncated reasoning starts with
@@ -221,7 +242,11 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
             stripped = text.lstrip()
             state = _self_channel_state(stripped)
             if state is False:
-                return None, _strip_header(stripped, _BARE_HEADER).strip() or None
+                content = _strip_header(stripped, _BARE_HEADER)
+                # Same guard as after <|eom|>: a direct tool frame cut off
+                # inside its invoke must not reach content either.
+                visible, _ = _split_at_unfinished_call(content)
+                return None, visible.strip() or None
             # state True (truncated reasoning) or None (ambiguous prefix such
             # as ``to=self`` that a complete output can no longer grow into a
             # tool channel): leave to the base class.
@@ -231,7 +256,9 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
         if state is False:
             # Output skipped the reasoning channel (bare tool/user header):
             # nothing is reasoning; the tool parser strips call markup later.
-            return None, _strip_header(text.lstrip(), _BARE_HEADER).strip() or None
+            content = _strip_header(text.lstrip(), _BARE_HEADER)
+            visible, _ = _split_at_unfinished_call(content)
+            return None, visible.strip() or None
         reasoning, _, content = text.partition(self.end_token)
         reasoning = reasoning.strip().removeprefix(self.start_token).strip()
         visible, tail = _split_at_unfinished_call(content)
