@@ -2881,6 +2881,42 @@ class TestMuseGlimmerToolParser:
         [call] = result.tool_calls
         assert call["name"] == "self_check"
 
+    @pytest.mark.parametrize(
+        "header,is_reasoning_channel",
+        [
+            ("to=self<|message|>", True),
+            ("to=self<|message|>I could call ", True),
+            ("to=self_check<|message|>", False),
+            ("to=user_lookup<|message|>", False),
+            ("to=user<|message|>", False),
+        ],
+    )
+    def test_tool_and_reasoning_parsers_agree_on_the_channel(
+        self, header, is_reasoning_channel
+    ):
+        """Both parsers must read a channel header the same way.
+
+        Which one runs first depends on the endpoint, so a header one of them
+        takes for a tool channel while the other takes it for reasoning turns
+        an example into a call -- or loses a real call.
+        """
+        from vllm_mlx.reasoning import get_parser as get_reasoning_parser
+
+        text = (
+            header + '<atem:function_calls><atem:invoke name="f"></atem:invoke>'
+            "</atem:function_calls>"
+        )
+        tool_result = MuseGlimmerToolParser().extract_tool_calls(text)
+        reasoning, content = get_reasoning_parser("muse_glimmer")().extract_reasoning(
+            text
+        )
+        if is_reasoning_channel:
+            assert tool_result.tools_called is False
+            assert reasoning is not None
+        else:
+            assert [call["name"] for call in tool_result.tool_calls] == ["f"]
+            assert content.startswith("<atem:function_calls>")
+
     def test_bare_invoke_outside_a_block_is_not_a_call(self):
         """An ``<atem:invoke>`` outside ``<atem:function_calls>`` is prose.
 

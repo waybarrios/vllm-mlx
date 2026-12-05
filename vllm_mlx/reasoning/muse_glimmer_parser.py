@@ -25,146 +25,26 @@ follows it is the reply. ``self`` and ``user`` are themselves reserved
 recipients per the ATEM protocol and cannot be tool names; the server rejects
 those names at request-validation time (``_validate_muse_glimmer_tool_names``
 in ``server.py``) rather than relying on this lookahead to resolve every case.
+
+The channel-framing rules shared with the ``muse_glimmer`` tool parser live in
+``vllm_mlx.atem``.
 """
 
-import re
-
+from ..atem import (
+    BARE_HEADER as _BARE_HEADER,
+    CHANNEL_HEADER_AT_START_RE as _CHANNEL_HEADER_AT_START_RE,
+    FRAMING_RE as _FRAMING_RE,
+    HEADER as _HEADER,
+    INVOKE_END as _INVOKE_END,
+    TOOL_CALLS_END as _CALLS_END,
+    TOOL_CALLS_START as _TOOL_CALLS,
+    classify_self_channel as _self_channel_state,
+    header_incomplete as _header_incomplete,
+    split_at_unfinished_call as _split_at_unfinished_call,
+    strip_header as _strip_header,
+)
 from .base import DeltaMessage
 from .think_parser import BaseThinkingReasoningParser
-
-_FRAMING_RE = re.compile(r"<\|start\|>|<\|message\|>")
-_TOOL_CALLS = "<atem:function_calls>"
-_HEADER = "assistant to="
-# A turn's first channel has no ``<|start|>assistant`` prefix (the generation
-# prompt already ended in it), so a header opening straight into content or a
-# tool call -- skipping ``to=self`` -- is bare, not ``assistant``-prefixed.
-_BARE_HEADER = "to="
-_RECIPIENT_RE = re.compile(r"[\w.\-]*")
-_RECIPIENT_WORD_CHARS = set(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
-)
-
-
-def _header_pattern(prefix: str) -> re.Pattern[str]:
-    # Tool recipient first, so ``to=user_lookup<atem:...>`` is not read as
-    # the user channel followed by ``_lookup``.
-    return re.compile(
-        re.escape(prefix) + r"(?:[\w.\-]+(?=\s*<atem:function_calls>)|user)"
-    )
-
-
-_HEADER_PATTERNS = {
-    _HEADER: _header_pattern(_HEADER),
-    _BARE_HEADER: _header_pattern(_BARE_HEADER),
-}
-
-# Any channel header at the start of a turn, whatever the recipient.
-_CHANNEL_HEADER_AT_START_RE = re.compile(r"(?:assistant\s+)?to=[\w.\-]+")
-
-# Where an unfinished tool-call block starts: the whole tail from the block
-# marker on is dropped (non-streaming) or withheld (streaming) whenever no
-# ``</atem:function_calls>`` follows, so a max_tokens cut inside a block can
-# never leak markup as visible content. A block whose invoke already closed
-# is recoverable and is released for the tool parser instead.
-_CALLS_OPEN_RE = re.compile(
-    r"<atem:function_calls>(?!.*</atem:function_calls>)", re.DOTALL
-)
-
-_CALLS_END = "</atem:function_calls>"
-_INVOKE_END = "</atem:invoke>"
-
-# A channel header directly in front of an unfinished block belongs to the
-# tool channel, so it is held/dropped with the block instead of leaking as
-# reply text.
-_PRE_HEADER_RE = re.compile(
-    r"(?:<\|message\|>\s*)?(?:assistant\s+)?to=[\w.\-]+\s*(?:<\|message\|>\s*)?$"
-)
-
-
-def _split_at_unfinished_call(text: str) -> tuple[str, str]:
-    """Split ``text`` at the start of an unfinished tool-call block.
-
-    Returns ``(visible, tail)`` where ``tail`` starts at an
-    ``<atem:function_calls>`` with no later ``</atem:function_calls>``
-    (empty when every opened block is closed). Any channel header directly
-    in front of the unfinished block stays with the tail.
-
-    A block whose ``</atem:invoke>`` closed is not unfinished: the call is
-    already extractable, so it stays visible for the tool parser, matching
-    streaming, which releases it.
-    """
-    match = _CALLS_OPEN_RE.search(text)
-    if not match:
-        return text, ""
-    if _INVOKE_END in text[match.start() :]:
-        return text, ""
-    start = match.start()
-    header = _PRE_HEADER_RE.search(text, 0, start)
-    if header and header.group().strip():
-        start = header.start()
-    return text[:start], text[start:]
-
-
-def _strip_header(content: str, prefix: str = _HEADER) -> str:
-    return _HEADER_PATTERNS[prefix].sub("", content.lstrip(), count=1)
-
-
-def _header_incomplete(text: str, prefix: str = _HEADER) -> bool:
-    """True while ``text`` could still grow into a channel header."""
-    if prefix.startswith(text):
-        return True
-    if not text.startswith(prefix):
-        return False
-    recipient = text[len(prefix) :]
-    # Until the text after the name rules out <atem:function_calls>, a
-    # ``user``-prefixed name may still be a tool (``user_lookup``).
-    rest = recipient[_RECIPIENT_RE.match(recipient).end() :].lstrip()
-    return _TOOL_CALLS.startswith(rest) and rest != _TOOL_CALLS
-
-
-def _self_channel_state(text: str, *, final: bool = True) -> bool | None:
-    """Classify whether ``text`` opens the reasoning channel.
-
-    Returns True (genuine ``to=self``), False (a tool/user channel header), or
-    None while the text can still grow into a tool channel -- withhold, don't
-    commit.
-
-    ``to=self`` is a prefix of the legal tool recipient ``self_check``, so a
-    substring test cannot distinguish them; this routes through the same
-    complete-marker machinery used for every other recipient. Once ``to=self``
-    is complete it commits to the reasoning channel even if a call marker
-    follows -- that marker is then an example inside reasoning. A markerless
-    ``to=self_check`` resolves True too; per ATEM a tool channel's body is its
-    marker, so such a channel is malformed either way and misreading it as
-    reasoning is harmless.
-
-    ``final=False`` (streaming) also treats a text that ends exactly on
-    ``to=self`` as still ambiguous: the next delta may continue the name into
-    ``to=self_check``.
-    """
-    stripped = text.lstrip()
-    if not stripped.startswith(_BARE_HEADER):
-        return False
-    after = stripped[len(_BARE_HEADER) :]
-    if after == "":
-        return None
-    m = _RECIPIENT_RE.match(after)
-    name = after[: m.end()] if m else ""
-    tail = after[m.end() :].lstrip() if m else after
-    if name == "self":
-        # ``self_check`` continues the name, so ``to=self`` is still ambiguous.
-        if tail and tail[:1] in _RECIPIENT_WORD_CHARS:
-            return None
-        if not tail and not final:
-            return None
-        return True
-    if _header_incomplete(stripped, _BARE_HEADER):
-        return None
-    if _HEADER_PATTERNS[_BARE_HEADER].match(stripped):
-        return False
-    # No marker followed: ``to=self`` with content run straight onto it
-    # (``to=selfThe plan…``) is still the reasoning channel.
-    return stripped.startswith("to=self")
 
 
 class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
