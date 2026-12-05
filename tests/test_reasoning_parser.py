@@ -1783,6 +1783,14 @@ class TestMuseGlimmerParser:
     # A ``self``-prefixed tool recipient (``to=self_check``) must not be
     # swallowed by the ``to=self`` reasoning-channel prefix.
     SELF_PREFIXED_TOOL_CALL = TOOL.replace("weather.get", "self_check")
+    # The same call as the turn opener: no reasoning block in front of it, so
+    # the stream starts on the ambiguous ``to=self`` prefix of the tool name.
+    BARE_SELF_PREFIXED_TOOL_CALL = (
+        "to=self_check<|message|><atem:function_calls>\n"
+        '<atem:invoke name="self_check">\n'
+        '<atem:parameter name="x">1</atem:parameter>\n</atem:invoke>\n'
+        "</atem:function_calls>"
+    )
     # Call markup quoted in reasoning prose stays reasoning; the reply follows.
     CALL_EXAMPLE_IN_REASONING = (
         "to=selfI could call <atem:function_calls>\n"
@@ -1797,13 +1805,11 @@ class TestMuseGlimmerParser:
         return get_parser("muse_glimmer")()
 
     @staticmethod
-    def _stream(parser, text, chunk):
-        """Stream ``text`` in chunks of ``chunk`` tokens; special tokens stay whole."""
-        tokens = re.findall(r"<\|[a-z]+\|>|.", text, re.DOTALL)
+    def _stream_deltas(parser, deltas):
+        """Feed explicit deltas through the parser and collect its output."""
         parser.reset_state()
         accumulated, reasoning, content = "", [], []
-        for i in range(0, len(tokens), chunk):
-            delta = "".join(tokens[i : i + chunk])
+        for delta in deltas:
             previous, accumulated = accumulated, accumulated + delta
             message = parser.extract_reasoning_streaming(previous, accumulated, delta)
             if message is not None:
@@ -1814,6 +1820,13 @@ class TestMuseGlimmerParser:
             reasoning.append(message.reasoning or "")
             content.append(message.content or "")
         return "".join(reasoning).strip() or None, "".join(content).strip() or None
+
+    @staticmethod
+    def _stream(parser, text, chunk):
+        """Stream ``text`` in chunks of ``chunk`` tokens; special tokens stay whole."""
+        tokens = re.findall(r"<\|[a-z]+\|>|.", text, re.DOTALL)
+        deltas = ["".join(tokens[i : i + chunk]) for i in range(0, len(tokens), chunk)]
+        return TestMuseGlimmerParser._stream_deltas(parser, deltas)
 
     def test_registry_includes_muse_glimmer(self):
         assert "muse_glimmer" in list_parsers()
@@ -1852,8 +1865,11 @@ class TestMuseGlimmerParser:
             " to=selfR<|eom|>assistant to=use",
             " to=selfR<|eom|>assistant to=get_weather",
             CALL_EXAMPLE_IN_REASONING,
-            # ``to=self_check`` tool call as a turn opener (bare header).
+            # ``to=self_check`` after a complete reasoning block.
             SELF_PREFIXED_TOOL_CALL.lstrip(),
+            # ``to=self_check`` as the turn opener (bare header): the stream
+            # begins on the ambiguous ``to=self`` prefix of the tool name.
+            BARE_SELF_PREFIXED_TOOL_CALL,
         ],
     )
     def test_streaming_matches_non_streaming(self, parser, text, chunk):
@@ -1896,6 +1912,26 @@ class TestMuseGlimmerParser:
         reasoning, content = self._stream(parser, " to=self", 1)
         assert reasoning is None
         assert content is None
+
+    def test_streaming_bare_self_prefixed_tool_split_after_self(self, parser):
+        """A delta ending on ``to=self`` must not commit to the reasoning channel."""
+        reasoning, content = self._stream_deltas(
+            parser,
+            [
+                " to=self",
+                "_check",
+                "<|message|>",
+                "<atem:function_calls>",
+                '<atem:invoke name="self_check">',
+                '<atem:parameter name="x">1</atem:parameter>',
+                "</atem:invoke>",
+                "</atem:function_calls>",
+            ],
+        )
+        assert reasoning is None
+        assert content is not None
+        assert content.startswith("<atem:function_calls>")
+        assert "to=" not in content
 
     def test_tool_example_inside_reasoning_channel_is_kept(self, parser):
         """A call example immediately after ``to=self`` is reasoning prose."""

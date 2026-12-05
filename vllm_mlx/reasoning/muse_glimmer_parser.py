@@ -112,7 +112,7 @@ def _header_incomplete(text: str, prefix: str = _HEADER) -> bool:
     return _TOOL_CALLS.startswith(rest) and rest != _TOOL_CALLS
 
 
-def _self_channel_state(text: str) -> bool | None:
+def _self_channel_state(text: str, *, final: bool = True) -> bool | None:
     """Classify whether ``text`` opens the reasoning channel.
 
     Returns True (genuine ``to=self``), False (a tool/user channel header), or
@@ -127,6 +127,10 @@ def _self_channel_state(text: str) -> bool | None:
     ``to=self_check`` resolves True too; per ATEM a tool channel's body is its
     marker, so such a channel is malformed either way and misreading it as
     reasoning is harmless.
+
+    ``final=False`` (streaming) also treats a text that ends exactly on
+    ``to=self`` as still ambiguous: the next delta may continue the name into
+    ``to=self_check``.
     """
     stripped = text.lstrip()
     if not stripped.startswith(_BARE_HEADER):
@@ -140,6 +144,8 @@ def _self_channel_state(text: str) -> bool | None:
     if name == "self":
         # ``self_check`` continues the name, so ``to=self`` is still ambiguous.
         if tail and tail[:1] in _RECIPIENT_WORD_CHARS:
+            return None
+        if not tail and not final:
             return None
         return True
     if _header_incomplete(stripped, _BARE_HEADER):
@@ -225,7 +231,7 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
 
         if self._phase == "pre_think":
             head = (self._content_buffer + delta_text).lstrip()
-            state = _self_channel_state(head)
+            state = _self_channel_state(head, final=False)
             if state is None:
                 # Ambiguous: ``to=self`` might still resolve into
                 # ``to=self_check``; hold until the header resolves.
@@ -260,7 +266,7 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
         buffer = (self._content_buffer + delta_text).lstrip()
         self._content_buffer = ""
         if _header_incomplete(buffer, _BARE_HEADER) or (
-            _self_channel_state(buffer) is None
+            _self_channel_state(buffer, final=False) is None
         ):
             self._content_buffer = buffer
             return None
@@ -321,6 +327,11 @@ class MuseGlimmerReasoningParser(BaseThinkingReasoningParser):
     def finalize_stream(self) -> DeltaMessage | None:
         if not self._content_started and self._content_buffer:
             leftover, self._content_buffer = self._content_buffer, ""
+            if self._phase == "pre_think" and _self_channel_state(leftover):
+                # The stream ended on ``to=self`` itself: an empty, truncated
+                # reasoning channel, which non-streaming reports as neither
+                # reasoning nor content.
+                return None
             # A held ``to=user<word>`` reply still loses its header here.
             # Whichever phase held it decides which header shape to strip:
             # a bare header if the stream ended before a ``to=self`` block
