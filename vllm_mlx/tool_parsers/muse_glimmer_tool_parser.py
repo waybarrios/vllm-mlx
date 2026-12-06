@@ -42,6 +42,7 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 from ..atem import (
+    CHANNEL_HEADER_AT_START_RE as _CHANNEL_HEADER_AT_START_RE,
     EOM as _EOM,
     FRAMING_RE as _FRAMING_RE,
     TOOL_CALLS_END as _TOOL_CALLS_END,
@@ -54,7 +55,6 @@ from .abstract_tool_parser import (
     ToolParserManager,
 )
 
-_CHANNEL_HEADER_RE = re.compile(r"(?:assistant\s+)?to=[\w.\-]+")
 _INVOKE_RE = re.compile(
     r'<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)">(?P<body>.*?)</atem:invoke>',
     re.DOTALL,
@@ -235,7 +235,11 @@ class MuseGlimmerToolParser(ToolParser):
                 )
         if tool_calls:
             content = text[:marker].strip()
-            if not content or _CHANNEL_HEADER_RE.fullmatch(content) or _EOM in content:
+            if (
+                not content
+                or _CHANNEL_HEADER_AT_START_RE.fullmatch(content)
+                or _EOM in content
+            ):
                 content = ""
         else:
             # Unfinished block (generation cut inside it): suppress entirely,
