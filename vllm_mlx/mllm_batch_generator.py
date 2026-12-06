@@ -1574,11 +1574,11 @@ class MLLMBatchGenerator:
         """
         if self.prefix_cache is None:
             return None, None
-        token_ids = cast(List[int], input_ids.reshape(-1).tolist())
         if not self._needs_prefill_checkpoint(
-            cache_list, pending_tokens=len(token_ids) - start
+            cache_list, pending_tokens=int(input_ids.size) - start
         ):
             return None, None
+        token_ids = cast(List[int], input_ids.reshape(-1).tolist())
         boundary = self._conversation_boundary(token_ids)
         if boundary is None or boundary <= start:
             return None, None
