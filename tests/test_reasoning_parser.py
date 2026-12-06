@@ -1791,6 +1791,11 @@ class TestMuseGlimmerParser:
         '<atem:parameter name="x">1</atem:parameter>\n</atem:invoke>\n'
         "</atem:function_calls>"
     )
+    # A bare ``to=user`` with the reply run straight onto the header:
+    # ``<|message|>`` is stripped before classification, so this reads as
+    # ``to=userHi`` -- a complete output that can no longer grow into a
+    # tool channel.
+    BARE_USER_NO_SEPARATOR = "to=user<|message|>Hi"
     # Call markup quoted in reasoning prose stays reasoning; the reply follows.
     CALL_EXAMPLE_IN_REASONING = (
         "to=selfI could call <atem:function_calls>\n"
@@ -1881,6 +1886,8 @@ class TestMuseGlimmerParser:
             # ``to=self_check`` as the turn opener (bare header): the stream
             # begins on the ambiguous ``to=self`` prefix of the tool name.
             BARE_SELF_PREFIXED_TOOL_CALL,
+            # A bare ``to=user`` with the reply run straight onto the header.
+            BARE_USER_NO_SEPARATOR,
             # Tool frames cut off by max_tokens, bare and after a reasoning
             # block: an invoke that never closed is dropped, one that closed
             # is kept for the tool parser.
@@ -2015,6 +2022,16 @@ class TestMuseGlimmerParser:
 
     def test_non_streaming_bare_user_header(self, parser):
         assert parser.extract_reasoning("to=userGood morning") == (None, "Good morning")
+
+    def test_non_streaming_bare_user_header_without_separator(self, parser):
+        """A complete ``to=user`` with content run onto it is still stripped.
+
+        ``<|message|>`` is stripped before classification, so the text reads
+        as ``to=userHi``; in a complete output no call marker can still
+        arrive, so this is the user channel, not an ambiguous prefix.
+        """
+        assert parser.extract_reasoning("to=user<|message|>Hi") == (None, "Hi")
+        assert parser.extract_reasoning(" to=user<|message|>") == (None, "")
 
     @pytest.mark.parametrize(
         "text",

@@ -118,20 +118,23 @@ def classify_self_channel(text: str, *, final: bool = True) -> bool | None:
 
     Returns True (genuine ``to=self``), False (a tool/user channel header), or
     None while the text can still grow into a tool channel -- withhold, don't
-    commit.
+    commit. In a complete output (``final=True``) nothing can grow anymore, so
+    None is only returned for a bare ``to=`` prefix.
 
     ``to=self`` is a prefix of the legal tool recipient ``self_check``, so a
     substring test cannot distinguish them; this routes through the same
     complete-marker machinery used for every other recipient. Once ``to=self``
     is complete it commits to the reasoning channel even if a call marker
-    follows -- that marker is then an example inside reasoning. A markerless
-    ``to=self_check`` resolves True too; per ATEM a tool channel's body is its
-    marker, so such a channel is malformed either way and misreading it as
-    reasoning is harmless.
+    follows -- that marker is then an example inside reasoning. In a complete
+    output a markerless ``to=self_check`` resolves True too; per ATEM a tool
+    channel's body is its marker, so such a channel is malformed either way and
+    misreading it as reasoning is harmless.
 
     ``final=False`` (streaming) also treats a text that ends exactly on
     ``to=self`` as still ambiguous: the next delta may continue the name into
-    ``to=self_check``.
+    ``to=self_check``. The same holds for any header whose call marker has not
+    arrived yet, including a markerless ``to=self_check`` -- it stays None
+    until the stream ends.
     """
     stripped = text.lstrip()
     if not stripped.startswith(BARE_HEADER):
@@ -149,7 +152,10 @@ def classify_self_channel(text: str, *, final: bool = True) -> bool | None:
         if not tail and not final:
             return None
         return True
-    if header_incomplete(stripped, BARE_HEADER):
+    # Only a growing (streaming) text can still turn into a tool channel; a
+    # complete output that didn't get the marker is no tool channel, so let
+    # the header patterns decide (``to=userHi`` is the user channel + "Hi").
+    if not final and header_incomplete(stripped, BARE_HEADER):
         return None
     if HEADER_PATTERNS[BARE_HEADER].match(stripped):
         return False

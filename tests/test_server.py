@@ -4592,6 +4592,13 @@ class TestReasoningAndToolCallsNonStreaming:
         )
         assert (reasoning, content, tool_calls) == (None, "Hello there", None)
 
+        # No separator between header and reply: a complete output can no
+        # longer grow into a tool channel, so the header still resolves.
+        reasoning, content, tool_calls = server._extract_reasoning_and_tool_calls(
+            " to=user<|message|>Hi", request, allow_reasoning=False
+        )
+        assert (reasoning, content, tool_calls) == (None, "Hi", None)
+
         # A reasoning block emitted anyway: framing is stripped, the thoughts
         # themselves stay suppressed.
         reasoning, content, _ = server._extract_reasoning_and_tool_calls(
