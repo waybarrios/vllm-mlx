@@ -632,6 +632,101 @@ def test_sliding_window_thinking_enabled_stores_full_prompt(sliding_generator):
     assert sliding_generator.prefix_cache.fetch_exact_auxiliary(prompt) is not None
 
 
+class _TrimmableLeaf:
+    """Ordinary KV leaf: always rewindable, no sliding window."""
+
+    def is_trimmable(self):
+        return True
+
+
+def _counting_input_ids(tokens, ndim):
+    """Return ``(input_ids, calls)``; ``calls`` grows on each ``.tolist()``."""
+    calls = []
+
+    class _Ids(np.ndarray):
+        def tolist(self):
+            calls.append(None)
+            return np.asarray(self).tolist()
+
+    rows = tokens if ndim == 1 else [tokens]
+    return np.array(rows).view(_Ids), calls
+
+
+PLAN_PROMPT = [10, 11, 12, 13, *GEMMA_OFF_SUFFIX]  # 8 tokens, boundary at 4
+PLAN_AT_BOUNDARY = (4, PLAN_PROMPT[:4])
+NO_PLAN = (None, None)
+
+
+@pytest.mark.parametrize("ndim", [1, 2])
+@pytest.mark.parametrize(
+    "make_leaf, start, expected, tolist_calls",
+    [
+        # Cold prefill: the pending tokens exactly fill the window.
+        pytest.param(
+            lambda: _RotatingLeaf(max_size=8), 0, PLAN_AT_BOUNDARY, 1, id="fills"
+        ),
+        # Cold prefill: one token short of the window.
+        pytest.param(lambda: _RotatingLeaf(max_size=9), 0, NO_PLAN, 0, id="short"),
+        # Prefix hit: offset plus the remaining tokens exactly fill the window.
+        pytest.param(
+            lambda: _RotatingLeaf(position=2, max_size=8),
+            2,
+            PLAN_AT_BOUNDARY,
+            1,
+            id="hit-fills",
+        ),
+        # Prefix hit: offset plus the remaining tokens stay one short.
+        pytest.param(
+            lambda: _RotatingLeaf(position=2, max_size=9),
+            2,
+            NO_PLAN,
+            0,
+            id="hit-short",
+        ),
+        # Exact hit on a window that has not wrapped: nothing left to prefill.
+        pytest.param(
+            lambda: _RotatingLeaf(position=8, max_size=16),
+            8,
+            NO_PLAN,
+            0,
+            id="hit-exact",
+        ),
+        # Exact hit on a wrapped window: needs the IDs, but the boundary is
+        # already behind ``start``.
+        pytest.param(
+            lambda: _RotatingLeaf(position=8, max_size=8),
+            8,
+            NO_PLAN,
+            1,
+            id="hit-exact-wrapped",
+        ),
+        pytest.param(_RecurrentLeaf, 0, PLAN_AT_BOUNDARY, 1, id="recurrent"),
+        pytest.param(_TrimmableLeaf, 0, NO_PLAN, 0, id="trimmable"),
+    ],
+)
+def test_checkpoint_plan_reads_token_ids_only_when_needed(
+    sliding_generator, make_leaf, start, expected, tolist_calls, ndim
+):
+    # The eligibility check counts the pending tokens without converting
+    # ``input_ids`` to a list; the conversion runs only for a plan.
+    input_ids, calls = _counting_input_ids(PLAN_PROMPT, ndim)
+
+    plan = sliding_generator._prefill_checkpoint_plan(input_ids, [make_leaf()], start)
+
+    assert plan == expected
+    assert len(calls) == tolist_calls
+
+
+def test_checkpoint_plan_without_prefix_cache_reads_no_token_ids(sliding_generator):
+    sliding_generator.prefix_cache = None
+    input_ids, calls = _counting_input_ids(PLAN_PROMPT, 2)
+
+    assert sliding_generator._prefill_checkpoint_plan(
+        input_ids, [_RecurrentLeaf()]
+    ) == (None, None)
+    assert calls == []
+
+
 def test_disabled_block_recorded_without_enabled_think_tag():
     # Gemma 4: thinking enabled adds a marker to the system turn and ends with
     # the bare assistant header; disabled appends an empty thought block.
