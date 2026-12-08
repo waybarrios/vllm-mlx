@@ -1608,6 +1608,76 @@ class TestSimpleEngineConcurrency:
             finally:
                 await engine.stop()
 
+    @staticmethod
+    def _mllm_text_route_patches(text_model, cache_factory):
+        tokenizer = MagicMock()
+        tokenizer.convert_tokens_to_ids.return_value = 42
+        mock_mllm = MagicMock()
+        mock_mllm.model = MagicMock()
+        mock_mllm.get_tokenizer.return_value = tokenizer
+        return (
+            patch("vllm_mlx.models.mllm.MLXMultimodalLM", return_value=mock_mllm),
+            patch(
+                "vllm_mlx.text_model_from_vlm.build_text_model", return_value=text_model
+            ),
+            patch("vllm_mlx.utils.tokenizer.collect_eos_token_ids", return_value={1}),
+            patch("mlx_lm.models.cache.make_prompt_cache", side_effect=cache_factory),
+        )
+
+    @pytest.mark.anyio
+    async def test_mllm_text_route_keeps_system_kv_cache_for_hybrid_models(self):
+        """Hybrid TextModels (ArraysCache + KVCache, e.g. Qwen3.5/3.6) keep the
+        system KV cache on the MLLM text route, as they do on the LLM route.
+        A KVCache-only re-probe used to override the shared probe here and
+        send every text request down the uncached path."""
+        from mlx_lm.models.cache import ArraysCache, KVCache
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        text_model = MagicMock()
+        text_model.mtp = None
+        patches = self._mllm_text_route_patches(
+            text_model, lambda *_a, **_k: [ArraysCache(size=2), KVCache()]
+        )
+        with patches[0], patches[1], patches[2], patches[3]:
+            engine = SimpleEngine("qwen3.6-test", force_mllm=True, mtp=False)
+            try:
+                await engine.start()
+                assert engine._text_model is text_model
+                assert engine._supports_system_kv_cache is True
+            finally:
+                await engine.stop()
+
+    @pytest.mark.anyio
+    async def test_mllm_text_route_rejects_rotating_cache_under_bounded_kv(self):
+        """Under --max-kv-size the probe builds the cache the route will use
+        (RotatingKVCache) and disables the snapshot path."""
+        from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        seen: list = []
+
+        def cache_factory(*_args, max_kv_size=None, **_kwargs):
+            seen.append(max_kv_size)
+            if max_kv_size:
+                return [ArraysCache(size=2), RotatingKVCache(max_size=max_kv_size)]
+            return [ArraysCache(size=2), KVCache()]
+
+        text_model = MagicMock()
+        text_model.mtp = None
+        patches = self._mllm_text_route_patches(text_model, cache_factory)
+        with patches[0], patches[1], patches[2], patches[3]:
+            engine = SimpleEngine(
+                "qwen3.6-test", force_mllm=True, mtp=False, max_kv_size=4096
+            )
+            try:
+                await engine.start()
+                assert 4096 in seen
+                assert engine._supports_system_kv_cache is False
+            finally:
+                await engine.stop()
+
     @pytest.mark.anyio
     async def test_mllm_media_stream_stays_on_owner_thread_with_text_route(self):
         """Media requests must not move mlx_vlm generation to a worker thread."""

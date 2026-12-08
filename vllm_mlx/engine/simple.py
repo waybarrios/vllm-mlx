@@ -529,11 +529,16 @@ class SimpleEngine(BaseEngine):
             return cache_type in {"KVCache", "ArraysCache"}
 
     @classmethod
-    def _probe_system_kv_cache_support(cls, model: Any, route: str) -> bool:
+    def _probe_system_kv_cache_support(
+        cls, model: Any, route: str, max_kv_size: int | None = None
+    ) -> bool:
+        # max_kv_size must match the route's runtime cache constructor: under
+        # bounded-KV serving make_prompt_cache returns RotatingKVCache, which is
+        # not snapshot-safe and must be rejected here.
         try:
             from mlx_lm.models.cache import make_prompt_cache
 
-            probe_cache = make_prompt_cache(model)
+            probe_cache = make_prompt_cache(model, max_kv_size=max_kv_size)
             supported = bool(probe_cache) and all(
                 cls._cache_class_is_system_snapshot_safe(c) for c in probe_cache
             )
@@ -1037,6 +1042,7 @@ class SimpleEngine(BaseEngine):
             self._supports_system_kv_cache = self._probe_system_kv_cache_support(
                 self._text_model,
                 "mllm_text",
+                self._max_kv_size or None,
             )
 
             # Apply Qwen3.5 eos_token fix (matches MLXLanguageModel.load).
@@ -1065,36 +1071,6 @@ class SimpleEngine(BaseEngine):
                 eos_token_ids=eos_ids or None,
             )
             logger.info("Text route stop tokens: %s", sorted(eos_ids))
-
-            # Probe the derived TextModel's prompt cache for snapshot-safety.
-            # Probe args match _stream_generate_text's cache construction so a
-            # bounded-KV route cannot be misclassified as snapshot-safe.
-            try:
-                from mlx_lm.models.cache import KVCache, make_prompt_cache
-
-                probe_cache = make_prompt_cache(
-                    self._text_model, max_kv_size=self._max_kv_size or None
-                )
-                self._supports_system_kv_cache = bool(probe_cache) and all(
-                    isinstance(cache, KVCache) for cache in probe_cache
-                )
-                if not self._supports_system_kv_cache:
-                    cache_types = sorted(
-                        {type(cache).__name__ for cache in probe_cache}
-                    )
-                    logger.info(
-                        "System KV cache snapshot disabled for MLLM text routing: "
-                        "TextModel returned non-KVCache entries (%s); "
-                        "_stream_generate_text will use the uncached path",
-                        cache_types,
-                    )
-            except Exception as e:
-                logger.debug(
-                    "MLLM TextModel KV cache support probe failed (%s); "
-                    "disabling snapshot path",
-                    e,
-                )
-                self._supports_system_kv_cache = False
 
             has_mtp = (
                 hasattr(self._text_model, "mtp") and self._text_model.mtp is not None
