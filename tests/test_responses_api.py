@@ -115,6 +115,30 @@ def _parse_sse_events(body: str) -> list[tuple[str, dict]]:
     return events
 
 
+def _use_muse_glimmer_parsers(monkeypatch):
+    import vllm_mlx.server as srv
+    from vllm_mlx.reasoning import get_parser as get_reasoning_parser
+
+    monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+    monkeypatch.setattr(srv, "_tool_call_parser", "muse_glimmer")
+    monkeypatch.setattr(srv, "_tool_parser_instance", None)
+    monkeypatch.setattr(srv, "_reasoning_parser_name", "muse_glimmer")
+    monkeypatch.setattr(
+        srv, "_reasoning_parser", get_reasoning_parser("muse_glimmer")()
+    )
+
+
+def _weather_tool():
+    return {
+        "type": "function",
+        "name": "get_weather",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+        },
+    }
+
+
 class TestResponsesEndpoint:
     def test_basic_response(self, client):
         import vllm_mlx.server as srv
@@ -570,30 +594,6 @@ class TestResponsesEndpoint:
         assert body["output"][0]["name"] == "shell"
         assert body["output_text"] == ""
 
-    @staticmethod
-    def _use_muse_glimmer_parsers(monkeypatch):
-        import vllm_mlx.server as srv
-        from vllm_mlx.reasoning import get_parser as get_reasoning_parser
-
-        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
-        monkeypatch.setattr(srv, "_tool_call_parser", "muse_glimmer")
-        monkeypatch.setattr(srv, "_tool_parser_instance", None)
-        monkeypatch.setattr(srv, "_reasoning_parser_name", "muse_glimmer")
-        monkeypatch.setattr(
-            srv, "_reasoning_parser", get_reasoning_parser("muse_glimmer")()
-        )
-
-    @staticmethod
-    def _weather_tool():
-        return {
-            "type": "function",
-            "name": "get_weather",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-            },
-        }
-
     def test_muse_glimmer_reasoning_example_is_not_a_function_call(
         self, client, monkeypatch
     ):
@@ -615,14 +615,14 @@ class TestResponsesEndpoint:
                 "<|eom|>assistant to=userNo action needed."
             )
         )
-        self._use_muse_glimmer_parsers(monkeypatch)
+        _use_muse_glimmer_parsers(monkeypatch)
 
         resp = client.post(
             "/v1/responses",
             json={
                 "model": "test-model",
                 "input": "Weather in Paris?",
-                "tools": [self._weather_tool()],
+                "tools": [_weather_tool()],
             },
         )
 
@@ -647,14 +647,14 @@ class TestResponsesEndpoint:
                 "</atem:function_calls>"
             )
         )
-        self._use_muse_glimmer_parsers(monkeypatch)
+        _use_muse_glimmer_parsers(monkeypatch)
 
         resp = client.post(
             "/v1/responses",
             json={
                 "model": "test-model",
                 "input": "Weather in Paris?",
-                "tools": [self._weather_tool()],
+                "tools": [_weather_tool()],
             },
         )
 

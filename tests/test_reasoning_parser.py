@@ -2044,7 +2044,9 @@ class TestMuseGlimmerParser:
         """A frame cut before its invoke closes never leaks markup as content."""
         reasoning, content = parser.extract_reasoning(text)
         assert "<atem:" not in (reasoning or "")
-        assert "<atem:" not in (content or "")
+        # Exactly "" (never None): the server falls back to the raw output when
+        # a parser reports no content at all.
+        assert content == ""
 
     @pytest.mark.parametrize(
         "text",

@@ -4625,6 +4625,8 @@ class TestReasoningAndToolCallsNonStreaming:
             request,
         )
         assert "<atem:" not in (content or "")
+        # Exactly "": None would trigger the server's raw-output fallback.
+        assert content == ""
         assert tool_calls is None
 
     def test_chat_completion_preserves_reasoning_with_tool_calls(
