@@ -11,7 +11,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, cast
 
 import asyncio
 
@@ -50,7 +50,8 @@ class RerankAdapter(ABC):
             max_length: Truncation length (from the model's context window).
 
         Returns:
-            Dict with 'input_ids' and 'attention_mask' as numpy arrays.
+            Dict with 'input_ids', 'attention_mask', and, for BERT-family
+            tokenizers, 'token_type_ids' as numpy arrays.
         """
         ...
 
@@ -135,6 +136,16 @@ def get_adapter(model_name: str) -> RerankAdapter:
     return _ADAPTER_REGISTRY["default"]()
 
 
+def _pair_token_type_row(enc: dict[str, Any]) -> list[int] | None:
+    """One pair's token_type_ids as a list, or None when the tokenizer
+    omits them (RoBERTa/XLM-R families do)."""
+    raw = enc.get("token_type_ids")
+    if raw is None:
+        return None
+    row = raw[0]
+    return row.tolist() if hasattr(row, "tolist") else list(row)
+
+
 class RerankEngine:
     """
     Reranker engine for cross-encoder sequence classification models.
@@ -193,7 +204,6 @@ class RerankEngine:
         """
         try:
             from huggingface_hub import snapshot_download
-            from safetensors import safe_open
 
             model_path = snapshot_download(model_name)
 
@@ -211,11 +221,11 @@ class RerankEngine:
             if not weight_files:
                 raise FileNotFoundError(f"No safetensors files found in {model_path}")
 
-            weights = {}
+            # mx.load preserves bfloat16 tensors, which numpy cannot
+            # represent (#880).
+            weights: dict[str, mx.array] = {}
             for wf in weight_files:
-                with safe_open(wf, framework="numpy") as f:
-                    for key in f.keys():
-                        weights[key] = mx.array(f.get_tensor(key))
+                weights.update(cast("dict[str, mx.array]", mx.load(wf)))
 
             # Build model based on architecture
             model_type = config.get("model_type", "")
@@ -294,6 +304,8 @@ class RerankEngine:
                 idx, enc = batch[0]
                 input_ids = mx.array(enc["input_ids"])
                 attention_mask = mx.array(enc["attention_mask"])
+                type_row = _pair_token_type_row(enc)
+                token_type_ids = mx.array([type_row]) if type_row is not None else None
             else:
                 # Pad and stack multiple pairs
                 max_len = max(
@@ -324,8 +336,24 @@ class RerankEngine:
                     padded_mask.append(mask + [0] * pad_len)
                 input_ids = mx.array(padded_ids)
                 attention_mask = mx.array(padded_mask)
+                # Pad segment IDs alongside ids and mask. If any encoding
+                # omits them, pass None so the forward pass uses zeros.
+                type_rows = [_pair_token_type_row(enc) for _, enc in batch]
+                token_type_ids = None
+                if all(row is not None for row in type_rows):
+                    token_type_ids = mx.array(
+                        [
+                            row + [0] * (max_len - len(row))
+                            for row in type_rows
+                            if row is not None
+                        ]
+                    )
 
-            output = self._model(input_ids, attention_mask=attention_mask)
+            output = self._model(
+                input_ids,
+                attention_mask=attention_mask,
+                token_type_ids=token_type_ids,
+            )
             logits_list = output.logits.tolist()
 
             for j, (idx, _enc) in enumerate(batch):
@@ -370,7 +398,12 @@ class _MLXClassifierWrapper:
         """Return model parameters for mx.eval."""
         return self._params
 
-    def __call__(self, input_ids: mx.array, attention_mask: mx.array | None = None):
+    def __call__(
+        self,
+        input_ids: mx.array,
+        attention_mask: mx.array | None = None,
+        token_type_ids: mx.array | None = None,
+    ):
         """
         Forward pass through the classifier.
 
@@ -388,7 +421,11 @@ class _MLXClassifierWrapper:
         from vllm_mlx.rerank_forward import classifier_forward
 
         logits = classifier_forward(
-            input_ids, attention_mask, self.weights, self.config
+            input_ids,
+            attention_mask,
+            self.weights,
+            self.config,
+            token_type_ids=token_type_ids,
         )
         return _ClassifierOutput(logits=logits)
 
