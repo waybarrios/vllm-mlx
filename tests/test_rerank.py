@@ -344,6 +344,125 @@ class TestRerankEngine:
         # 2 docs * 7 tokens each = 14
         assert total_tokens == 14
 
+    def test_score_pairs_forwards_token_type_ids(self):
+        """score_pairs forwards the tokenizer's token_type_ids to the model (#880)."""
+        import numpy as np
+
+        from vllm_mlx.rerank import RerankEngine, SigmoidAdapter
+
+        engine = RerankEngine("test-model")
+
+        mock_model = MagicMock()
+        mock_logits = MagicMock()
+        mock_logits.tolist.return_value = [[0.5]]
+        mock_model.return_value = MagicMock(logits=mock_logits)
+
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.return_value = {
+            "input_ids": np.array([[101, 2054, 102, 3793, 102]]),
+            "attention_mask": np.array([[1, 1, 1, 1, 1]]),
+            "token_type_ids": np.array([[0, 0, 0, 1, 1]]),
+        }
+
+        engine._model = mock_model
+        engine._tokenizer = mock_tokenizer
+        engine._adapter = SigmoidAdapter()
+
+        engine.score_pairs("query", ["doc"])
+        type_ids = mock_model.call_args.kwargs["token_type_ids"]
+        assert type_ids.tolist() == [[0, 0, 0, 1, 1]]
+
+    def test_score_pairs_pads_token_type_ids_in_batches(self):
+        """Batched pairs get their token_type_ids padded with 0 like ids/mask."""
+        import numpy as np
+
+        from vllm_mlx.rerank import RerankEngine, SigmoidAdapter
+
+        engine = RerankEngine("test-model")
+
+        mock_model = MagicMock()
+        mock_logits = MagicMock()
+        mock_logits.tolist.return_value = [[0.5], [0.3]]
+        mock_model.return_value = MagicMock(logits=mock_logits)
+
+        encodings = {
+            "short": {
+                "input_ids": np.array([[1, 2, 3]]),
+                "attention_mask": np.array([[1, 1, 1]]),
+                "token_type_ids": np.array([[0, 0, 1]]),
+            },
+            "long": {
+                "input_ids": np.array([[1, 2, 3, 4, 5]]),
+                "attention_mask": np.array([[1, 1, 1, 1, 1]]),
+                "token_type_ids": np.array([[0, 0, 0, 1, 1]]),
+            },
+        }
+        mock_tokenizer = MagicMock(side_effect=lambda q, d, **kw: encodings[d])
+
+        engine._model = mock_model
+        engine._tokenizer = mock_tokenizer
+        engine._adapter = SigmoidAdapter()
+
+        engine.score_pairs("query", ["short", "long"])
+        type_ids = mock_model.call_args.kwargs["token_type_ids"]
+        # "short" is padded to the batch max length with type 0.
+        assert type_ids.tolist() == [[0, 0, 1, 0, 0], [0, 0, 0, 1, 1]]
+
+    def test_score_pairs_without_token_type_ids_passes_none(self):
+        """RoBERTa/XLM-R tokenizers omit token_type_ids; the model gets None."""
+        import numpy as np
+
+        from vllm_mlx.rerank import RerankEngine, SigmoidAdapter
+
+        engine = RerankEngine("test-model")
+
+        mock_model = MagicMock()
+        mock_logits = MagicMock()
+        mock_logits.tolist.return_value = [[0.5]]
+        mock_model.return_value = MagicMock(logits=mock_logits)
+
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.return_value = {
+            "input_ids": np.array([[1, 2, 3]]),
+            "attention_mask": np.array([[1, 1, 1]]),
+        }
+
+        engine._model = mock_model
+        engine._tokenizer = mock_tokenizer
+        engine._adapter = SigmoidAdapter()
+
+        engine.score_pairs("query", ["doc"])
+        assert mock_model.call_args.kwargs["token_type_ids"] is None
+
+    def test_load_mlx_model_supports_bf16_safetensors(self, tmp_path, monkeypatch):
+        """Test that _load_mlx_model reads bf16 safetensors via mx.load (#880)."""
+        import json
+
+        import mlx.core as mx
+
+        import huggingface_hub
+        from vllm_mlx.rerank import RerankEngine
+
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "bert", "num_labels": 1})
+        )
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"),
+            {
+                "classifier.weight": mx.array(
+                    [[1.5, -2.25, 0.375, 3.0]], dtype=mx.bfloat16
+                )
+            },
+        )
+        monkeypatch.setattr(
+            huggingface_hub, "snapshot_download", lambda name: str(tmp_path)
+        )
+
+        model = RerankEngine._load_mlx_model("fake/bf16-reranker")
+        loaded = model.weights["classifier.weight"]
+        assert loaded.dtype == mx.bfloat16
+        assert loaded.tolist() == [[1.5, -2.25, 0.375, 3.0]]
+
 
 # =============================================================================
 # Unit Tests - Classifier Forward Pass
@@ -532,6 +651,72 @@ class TestClassifierForward:
         mx.eval(position_ids)
 
         assert position_ids.tolist() == [[2, 3, 1, 1], [2, 3, 4, 1]]
+
+    def test_classifier_forward_uses_provided_token_type_ids(self):
+        """Test that provided token_type_ids reach the token-type embeddings (#880).
+
+        Zeroed segment IDs made BERT cross-encoders score documents as queries.
+        """
+        import mlx.core as mx
+
+        from vllm_mlx.rerank_forward import classifier_forward
+
+        config = {
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_labels": 1,
+            "vocab_size": 20,
+            "max_position_embeddings": 32,
+            "type_vocab_size": 2,
+            "layer_norm_eps": 1e-12,
+            "hidden_act": "gelu",
+        }
+        weights = _make_bert_weights(config)
+        # Distinct token-type rows make segment IDs visible in the logits.
+        # Drop the pooler and use a fixed classifier direction so the
+        # assertion does not depend on random encoder weights.
+        weights["bert.embeddings.token_type_embeddings.weight"] = mx.array(
+            [[0.0] * 8, [1.0] + [0.0] * 7]
+        )
+        weights.pop("bert.pooler.dense.weight")
+        weights.pop("bert.pooler.dense.bias")
+        weights["classifier.weight"] = mx.array([[0.5] + [0.0] * 7])
+        weights["classifier.bias"] = mx.zeros((1,))
+
+        input_ids = mx.array([[1, 2, 3, 4]])
+        attention_mask = mx.array([[1, 1, 1, 1]])
+
+        # Segment the CLS position so the difference reaches the head
+        # directly instead of through weak attention weights.
+        logits_segmented = classifier_forward(
+            input_ids,
+            attention_mask,
+            weights,
+            config,
+            token_type_ids=mx.array([[1, 0, 0, 0]]),
+        )
+        logits_none = classifier_forward(
+            input_ids, attention_mask, weights, config, token_type_ids=None
+        )
+        logits_zeros = classifier_forward(
+            input_ids,
+            attention_mask,
+            weights,
+            config,
+            token_type_ids=mx.zeros_like(input_ids),
+        )
+        mx.eval(logits_segmented, logits_none, logits_zeros)
+
+        # None falls back to zeros.
+        assert logits_none.tolist()[0] == pytest.approx(
+            logits_zeros.tolist()[0], abs=1e-6
+        )
+        # Segment IDs change the output.
+        delta = mx.abs(logits_segmented - logits_none)
+        mx.eval(delta)
+        assert float(delta[0][0]) > 1e-3
 
 
 def _make_bert_weights(config: dict) -> dict:
@@ -1046,3 +1231,41 @@ class TestRerankIntegration:
         ]
         assert len(reranker_models) == 1
         assert reranker_models[0]["id"] == "test-reranker"
+
+
+# =============================================================================
+# Slow Integration Test - Real Model
+# =============================================================================
+
+
+@pytest.mark.slow
+class TestRerankRealModel:
+    """Regression coverage for issue #880 against the real checkpoint."""
+
+    @pytest.fixture(scope="class")
+    def engine(self):
+        pytest.importorskip("mlx")
+        from vllm_mlx.rerank import RerankEngine
+
+        eng = RerankEngine("cross-encoder/ms-marco-MiniLM-L6-v2")
+        eng.load()
+        return eng
+
+    def test_document_segment_ranks_relevant_document_first(self, engine):
+        """Test that pair-segmented scoring matches HF transformers (#880).
+
+        HF reference (sigmoid): 0.000150 / 0.000011 / 0.010027. Zeroed
+        token_type_ids produced 0.000108 / 0.000881 / 0.000513 and ranked
+        the irrelevant "Paris" document first.
+        """
+        scores, _ = engine.score_pairs(
+            "How do I cap MLX memory use?",
+            [
+                "Use mx.set_memory_limit to bound the allocator.",
+                "Paris is the capital of France.",
+                "mx.set_cache_limit limits the buffer cache size in MLX.",
+            ],
+        )
+        assert scores[2] > scores[0] > scores[1]
+        assert abs(scores[2] - 0.010027) < 5e-4
+        assert abs(scores[1] - 0.000011) < 5e-4
