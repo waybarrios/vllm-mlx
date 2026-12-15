@@ -596,6 +596,29 @@ class TestAutoDetectionParsing:
         assert result["cache_misses"] == 8
         assert result["tokens_saved"] == 1024
 
+    def test_parse_metrics_text_with_mlx_cache_gauges(self):
+        text = (
+            "vllm_mlx_cache_hits 42.0\n"
+            "vllm_mlx_cache_misses 8.0\n"
+            "vllm_mlx_cache_tokens_saved 1.234567e+06\n"
+        )
+        result = parse_metrics_text(text)
+        assert result["cache_hits"] == 42
+        assert result["cache_misses"] == 8
+        assert result["tokens_saved"] == 1234567
+
+    def test_parse_metrics_text_falls_back_per_counter(self):
+        text = (
+            "vllm_prefix_cache_hits_total 0\n"
+            "vllm_mlx_cache_hits 42.0\n"
+            "vllm_mlx_cache_misses 8.0\n"
+            'vllm_mlx_cache_tokens_saved{model="other"} 1024.0\n'
+        )
+        result = parse_metrics_text(text)
+        assert result["cache_hits"] == 0
+        assert result["cache_misses"] == 8
+        assert result["tokens_saved"] == 0
+
     def test_parse_metrics_empty(self):
         result = parse_metrics_text("")
         assert result["cache_hits"] == 0

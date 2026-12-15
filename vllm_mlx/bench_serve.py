@@ -838,13 +838,7 @@ def parse_metrics_text(text: str) -> dict:
         — each value defaults to ``0`` when the metric line is absent.
     """
 
-    def _extract(metric_name: str) -> int:
-        pattern = rf"^{re.escape(metric_name)}\s+(\d+)"
-        m = re.search(pattern, text, re.MULTILINE)
-        return int(m.group(1)) if m else 0
-
-    # Keep the historical counters above stable, while also retaining
-    # optional telemetry relevant to a capacity envelope.  Labels are part
+    # Keep optional telemetry for the capacity envelope. Labels are part
     # of the key so reason-specific MTP/speculative counters are not merged.
     telemetry: dict[str, float] = {}
     metric_pattern = re.compile(
@@ -870,10 +864,19 @@ def parse_metrics_text(text: str) -> dict:
             except ValueError:
                 continue
 
+    def _cache_count(name: str) -> int:
+        # Prefer the historical counter when present, including an explicit
+        # zero. Our own MetricsCollector exports unlabelled gauges instead.
+        value = telemetry.get(
+            f"vllm_prefix_cache_{name}_total",
+            telemetry.get(f"vllm_mlx_cache_{name}", 0),
+        )
+        return int(value) if math.isfinite(value) else 0
+
     return {
-        "cache_hits": _extract("vllm_prefix_cache_hits_total"),
-        "cache_misses": _extract("vllm_prefix_cache_misses_total"),
-        "tokens_saved": _extract("vllm_prefix_cache_tokens_saved_total"),
+        "cache_hits": _cache_count("hits"),
+        "cache_misses": _cache_count("misses"),
+        "tokens_saved": _cache_count("tokens_saved"),
         "telemetry": telemetry,
     }
 
