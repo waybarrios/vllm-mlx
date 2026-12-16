@@ -1190,6 +1190,49 @@ class TestAutoToolParser:
         assert result.tools_called
         assert result.tool_calls[0]["name"] == "search"
 
+    def test_nemotron_parameters_keep_json_types(self, parser):
+        """Qwen3-Coder/Nemotron parameter values parse as JSON, as in the nemotron parser."""
+        text = (
+            "<tool_call>\n<function=search>\n"
+            "<parameter=query>\nمرحبا\n</parameter>\n"
+            "<parameter=limit>\n5\n</parameter>\n"
+            "<parameter=exact>\ntrue\n</parameter>\n"
+            '<parameter=filters>\n{"lang": "ar"}\n</parameter>\n'
+            "</function>\n</tool_call>"
+        )
+
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert json.loads(result.tool_calls[0]["arguments"]) == {
+            "query": "مرحبا",
+            "limit": 5,
+            "exact": True,
+            "filters": {"lang": "ar"},
+        }
+
+    def test_streaming_nemotron_parameters_keep_json_types(self, parser):
+        """The streaming fallback parser must not turn typed values into strings."""
+        chunks = [
+            "<tool_call>\n",
+            "<function=search>\n",
+            "<parameter=limit>\n5\n</parameter>\n",
+            '<parameter=filters>\n{"lang": "ar"}\n</parameter>\n',
+            "</function>\n",
+            "</tool_call>",
+        ]
+        accumulated = ""
+        arguments = None
+        for chunk in chunks:
+            previous = accumulated
+            accumulated += chunk
+            result = parser.extract_tool_calls_streaming(previous, accumulated, chunk)
+            if result and "tool_calls" in result:
+                arguments = result["tool_calls"][0]["function"]["arguments"]
+
+        assert arguments is not None
+        assert json.loads(arguments) == {"limit": 5, "filters": {"lang": "ar"}}
+
     def test_detects_raw_json(self, parser):
         """Test auto detection of raw JSON format."""
         text = '{"name": "test_func", "arguments": {"key": "value"}}'

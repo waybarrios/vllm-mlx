@@ -244,7 +244,13 @@ class AutoToolParser(ToolParser):
         nemotron_matches = self.NEMOTRON_PATTERN.findall(cleaned_text)
         for name, params_block in nemotron_matches:
             params = self.NEMOTRON_PARAM_PATTERN.findall(params_block)
-            arguments = {p_name.strip(): p_value.strip() for p_name, p_value in params}
+            arguments = {}
+            for p_name, p_value in params:
+                value = p_value.strip()
+                try:
+                    arguments[p_name.strip()] = json.loads(value)
+                except json.JSONDecodeError:
+                    arguments[p_name.strip()] = value
             tool_calls.append(
                 {
                     "id": generate_tool_id(),
