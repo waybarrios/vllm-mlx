@@ -1190,6 +1190,35 @@ class TestAutoToolParser:
         assert result.tools_called
         assert result.tool_calls[0]["name"] == "search"
 
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["[TOOL_CALLS]", "get_weather", "[ARGS]", '{"city": ', '"النجف"}'],
+            [
+                "[TOOL_CALLS]",
+                '[{"name": "get_weather", ',
+                '"arguments": {"city": "النجف"}}]',
+            ],
+        ],
+    )
+    def test_streaming_mistral_call_emitted_at_finalize(self, parser, chunks):
+        """Mistral calls have no closing marker, so finalize_streaming must emit them."""
+        accumulated = ""
+        tool_calls = []
+        for chunk in chunks:
+            previous = accumulated
+            accumulated += chunk
+            result = parser.extract_tool_calls_streaming(previous, accumulated, chunk)
+            if result and "tool_calls" in result:
+                tool_calls.extend(result["tool_calls"])
+        final = parser.finalize_streaming(accumulated)
+        if final and "tool_calls" in final:
+            tool_calls.extend(final["tool_calls"])
+
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"city": "النجف"}
+
     def test_detects_raw_json(self, parser):
         """Test auto detection of raw JSON format."""
         text = '{"name": "test_func", "arguments": {"key": "value"}}'

@@ -499,13 +499,30 @@ class AutoToolParser(ToolParser):
     def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
         """Flush DSML prefixes or truncated blocks at end of generation."""
         result = self._dsml_parser.finalize_streaming(current_text)
-        if result is None or "tool_calls" in result:
+        if result is not None and "tool_calls" in result:
             return result
 
-        safe_delta = result.get("content", "")
-        safe_previous = self._legacy_stream_text
-        self._legacy_stream_text += safe_delta
-        legacy = self._extract_legacy_tool_calls_streaming(
-            safe_previous, self._legacy_stream_text, safe_delta
-        )
+        legacy = None
+        safe_delta = ""
+        if result is not None:
+            safe_delta = result.get("content", "")
+            safe_previous = self._legacy_stream_text
+            self._legacy_stream_text += safe_delta
+            legacy = self._extract_legacy_tool_calls_streaming(
+                safe_previous, self._legacy_stream_text, safe_delta
+            )
+
+        # [TOOL_CALLS]name[ARGS]{...} has no closing marker, so the streaming
+        # path above never sees the call complete; parse it once generation ends.
+        if (
+            legacy is None or "tool_calls" not in legacy
+        ) and self.MISTRAL_TOKEN in self._legacy_stream_text:
+            final = self.extract_tool_calls(self._legacy_stream_text)
+            if final.tools_called:
+                new_calls = self._new_streaming_tool_calls(final.tool_calls)
+                if new_calls is not None:
+                    return new_calls
+
+        if result is None:
+            return None
         return legacy if legacy is not None else {"content": safe_delta}
