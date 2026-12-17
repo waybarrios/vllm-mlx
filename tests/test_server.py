@@ -220,12 +220,11 @@ class TestPromptCanonicalization:
         )
 
         engine = SimpleNamespace(is_mllm=False, preserve_native_tool_format=False)
-        processor = object()
         calls = []
 
         def fake_make_logits_processors(**kwargs):
             calls.append(kwargs)
-            return [processor]
+            return [lambda tokens, logits: "biased"]
 
         request = ChatCompletionRequest(
             model="test-model",
@@ -238,9 +237,10 @@ class TestPromptCanonicalization:
             side_effect=fake_make_logits_processors,
         ):
             prepared = _prepare_chat_completion_invocation(engine, request, 128)
+            (processor,) = prepared.chat_kwargs["logits_processors"]
+            assert processor([], SimpleNamespace(shape=(1, 1000))) == "biased"
 
         assert calls == [{"logit_bias": {123: -100.0, 456: 2.5}}]
-        assert prepared.chat_kwargs["logits_processors"] == [processor]
 
 
 class TestCompletionRequest:
