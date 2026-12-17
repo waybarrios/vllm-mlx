@@ -3496,8 +3496,37 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         raw_accumulated_text, chat_request
     )
     final_text = accumulated_text
-    if cleaned_text is not None and not final_text and not tool_calls:
-        final_text = clean_output_text(cleaned_text)
+    if cleaned_text and not final_text and not tool_calls:
+        if reasoning_parser and (not thinking_off or disabled_reasoning_latched):
+            # Nothing was streamed as text. Split the full output the way a
+            # non-streaming response does, so reasoning cut short by the token
+            # limit is not returned as the reply.
+            _, visible = reasoning_parser.extract_reasoning(raw_accumulated_text)
+            visible = visible or ""
+            start_token = getattr(reasoning_parser, "start_token", None)
+            if visible.strip() == raw_accumulated_text.strip() and (
+                (start_token and visible.lstrip().startswith(start_token))
+                or (not thinking_off and _detect_implicit_thinking(engine, chat_kwargs))
+            ):
+                # The block opened here or in the prompt, and never closed.
+                visible = ""
+            if "<|channel|>" in raw_accumulated_text:
+                # Harmony calls have their own channel, read above. The final
+                # channel is a reply, even when it shows a call.
+                cleaned_text, tool_calls = visible, None
+            else:
+                cleaned_text, tool_calls = _parse_tool_calls_with_parser(
+                    visible, chat_request
+                )
+            declared = {tool.function.get("name") for tool in chat_request.tools or ()}
+            bare_json = visible.lstrip().startswith(("[", "{"))
+            if any(call.function.name not in declared for call in tool_calls or ()) or (
+                bare_json and not _JSON_CALL_ARGUMENTS_RE.search(visible)
+            ):
+                # The reply only looks like a call, so return it as text.
+                cleaned_text, tool_calls = visible, None
+        if cleaned_text:
+            final_text = clean_output_text(cleaned_text)
 
     reasoning_item = None
     if reasoning_item_id is not None:
@@ -3701,6 +3730,9 @@ _HARMONY_ANALYSIS_BLOCK_RE = re.compile(
 )
 
 
+_JSON_CALL_ARGUMENTS_RE = re.compile(r'"(?:arguments|parameters)"\s*:')
+
+
 def _strip_harmony_analysis_blocks(text: str) -> str:
     """Remove harmony analysis-channel blocks (and their content) so reasoning
     text is never handed to the tool parser, while commentary/final text is
@@ -3724,6 +3756,7 @@ def _extract_reasoning_and_tool_calls(
     reasoning segment because the usual response path skips reasoning parsing
     once tool_calls is truthy.
     """
+    only_reasoning = False
     reasoning_text = None
     text_for_tool_parse = output_text
 
@@ -3749,6 +3782,7 @@ def _extract_reasoning_and_tool_calls(
             # reaching the generic fallback.
             if request is not None and getattr(request, "tools", None):
                 text_for_tool_parse = _strip_harmony_analysis_blocks(output_text)
+                only_reasoning = text_for_tool_parse == output_text
             else:
                 text_for_tool_parse = ""
         if suppress_reasoning:
@@ -3775,6 +3809,9 @@ def _extract_reasoning_and_tool_calls(
     else:
         cleaned_text, tool_calls = text_for_tool_parse, None
 
+    if only_reasoning:
+        # A call can still be recovered, but the text is all reasoning.
+        cleaned_text = ""
     return reasoning_text, cleaned_text, tool_calls
 
 

@@ -125,6 +125,12 @@ def _sample_with_processors(
     return tok, logprobs
 
 
+def _thinking_enabled_by_env() -> bool:
+    """Default of the text route of multimodal models."""
+    value = os.environ.get("VLLM_MLX_ENABLE_THINKING", "true")
+    return value.lower() in ("true", "1", "yes")
+
+
 def _processors_can_retire(processors: list[Any] | None) -> bool:
     """True when any processor advertises a retire-to-content transition."""
     if os.getenv("VLLM_MLX_ENABLE_THINKING_RETIREMENT_RESUME") != "1":
@@ -1028,7 +1034,6 @@ class SimpleEngine(BaseEngine):
 
     def _initialize_text_model(self) -> None:
         """Build the optional text-only MLLM route from already-loaded weights."""
-        self._text_model_initialization_attempted = True
         assert self._model is not None
         try:
             from ..text_model_from_vlm import build_text_model
@@ -1090,6 +1095,10 @@ class SimpleEngine(BaseEngine):
             logger.error("MLLM text routing setup failed: %s", e)
             self._text_model = None
             self._text_tokenizer = None
+        finally:
+            # Set last, so the reasoning probe reads a pending build as the
+            # text route, where the request that started it will go.
+            self._text_model_initialization_attempted = True
 
     async def _ensure_text_model_for_request(
         self, *, mllm_draft_requested: bool
@@ -1679,13 +1688,32 @@ class SimpleEngine(BaseEngine):
     ) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]] | None]:
         """Return the prompt, template kwargs and normalized messages."""
         assert self._model is not None
-        tokenizer = getattr(self._model, "tokenizer")
+        # Multimodal models keep the tokenizer inside their processor.
+        tokenizer = (
+            self.tokenizer if self._is_mllm else getattr(self._model, "tokenizer")
+        )
         template_kwargs: dict[str, Any] | None = None
         safe_messages = None
         if hasattr(tokenizer, "apply_chat_template"):
             # Per-request enable_thinking override; default: True unless coder model.
             if enable_thinking is None:
-                enable_thinking = "coder" not in self._model_name.lower()
+                text_route = (
+                    self._is_mllm
+                    and self._should_route_text_through_text_model(
+                        mllm_draft_requested=self._default_mllm_draft
+                    )
+                    # With a draft model, the first request builds the text model.
+                    # Read the flag first: the build sets it after the model.
+                    and (
+                        not self._text_model_initialization_attempted
+                        or self._text_model is not None
+                    )
+                )
+                enable_thinking = (
+                    _thinking_enabled_by_env()
+                    if text_route
+                    else "coder" not in self._model_name.lower()
+                )
             template_kwargs = {
                 "tokenize": False,
                 "add_generation_prompt": True,
@@ -2666,7 +2694,6 @@ class SimpleEngine(BaseEngine):
         system prompt restore the snapshot and only prefill the suffix tokens.
         """
         import hashlib
-        import os
 
         import mlx.core as mx
         from mlx_lm import stream_generate as mlx_stream_generate
@@ -2690,8 +2717,7 @@ class SimpleEngine(BaseEngine):
         # Per-request enable_thinking override; fall back to env var / default True.
         enable_thinking = kwargs.pop("enable_thinking", None)
         if enable_thinking is None:
-            enable_thinking_env = os.environ.get("VLLM_MLX_ENABLE_THINKING", "true")
-            enable_thinking = enable_thinking_env.lower() in ("true", "1", "yes")
+            enable_thinking = _thinking_enabled_by_env()
 
         # Apply chat template for full prompt
         assert self._text_tokenizer is not None

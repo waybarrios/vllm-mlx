@@ -691,6 +691,287 @@ class TestResponsesEndpoint:
             "response.completed"
         )
 
+    @pytest.mark.parametrize("with_tools", [False, True], ids=["plain", "tools"])
+    @pytest.mark.parametrize(
+        "parser_name, chunks",
+        [
+            ("qwen3", ["<think>", "Private thought"]),
+            ("deepseek_r1", ["<think>", "Private thought"]),
+            ("gemma4", ["<|channel>thought\n", "Private thought"]),
+        ],
+    )
+    def test_streaming_reasoning_cut_by_token_limit_is_not_the_reply(
+        self, client, monkeypatch, parser_name, chunks, with_tools
+    ):
+        """Reasoning that never finished stays out of the output text."""
+        import vllm_mlx.server as srv
+        from vllm_mlx.reasoning import get_parser
+
+        monkeypatch.setattr(srv, "_reasoning_parser", get_parser(parser_name)())
+        engine = _mock_engine(_output("unused"))
+        engine._stream_outputs = [
+            _stream_output(chunks[0], completion_tokens=1),
+            _stream_output(chunks[1], completion_tokens=2, finish_reason="length"),
+        ]
+        srv._engine = engine
+        request = {"model": "test-model", "input": "Hello", "stream": True}
+        if with_tools:
+            request["tools"] = [
+                {"type": "function", "name": "f", "parameters": {"type": "object"}}
+            ]
+
+        with client.stream("POST", "/v1/responses", json=request) as resp:
+            events = _parse_sse_events("".join(resp.iter_text()))
+
+        reasoning = "".join(
+            payload["delta"]
+            for event_type, payload in events
+            if event_type == "response.reasoning_text.delta"
+        )
+        completed = next(
+            payload["response"]
+            for event_type, payload in events
+            if event_type == "response.completed"
+        )
+        assert "Private thought" in reasoning
+        assert completed["output_text"] == ""
+
+    @staticmethod
+    def _stream_cut_response(client, monkeypatch, parser_name, chunks, tools=None):
+        """Stream ``chunks``, cut by the token limit, and return the response."""
+        import vllm_mlx.server as srv
+        from vllm_mlx.reasoning import get_parser
+
+        monkeypatch.setattr(srv, "_reasoning_parser", get_parser(parser_name)())
+        engine = _mock_engine(_output("unused"))
+        engine._stream_outputs = [
+            _stream_output(chunk, completion_tokens=index)
+            for index, chunk in enumerate(chunks[:-1], start=1)
+        ] + [
+            _stream_output(
+                chunks[-1], completion_tokens=len(chunks), finish_reason="length"
+            )
+        ]
+        srv._engine = engine
+        request = {"model": "test-model", "input": "Hello", "stream": True}
+        if tools:
+            request["tools"] = tools
+        with client.stream("POST", "/v1/responses", json=request) as resp:
+            events = _parse_sse_events("".join(resp.iter_text()))
+        return next(
+            payload["response"]
+            for event_type, payload in events
+            if event_type == "response.completed"
+        )
+
+    def test_streaming_reasoning_opened_by_the_template_is_not_the_reply(
+        self, client, monkeypatch
+    ):
+        """The template can open <think>, so a cut thought has no tag at all."""
+        import vllm_mlx.server as srv
+
+        monkeypatch.setattr(srv, "_detect_implicit_thinking", lambda *_args: True)
+        completed = self._stream_cut_response(
+            client, monkeypatch, "qwen3", ["Private ", "thought"]
+        )
+
+        assert completed["output_text"] == ""
+
+    @pytest.mark.parametrize("header", ["final", "final <|constrain|>JSON"])
+    def test_streaming_harmony_reply_without_terminator_is_kept(
+        self, client, monkeypatch, header
+    ):
+        completed = self._stream_cut_response(
+            client,
+            monkeypatch,
+            "harmony",
+            [
+                "<|channel|>analysis<|message|>Private thought<|end|>",
+                f'<|start|>assistant<|channel|>{header}<|message|>{{"answer": 4}}',
+            ],
+        )
+
+        assert completed["output_text"] == '{"answer": 4}'
+
+    @pytest.mark.parametrize("parser_name", ["harmony", "gpt_oss"])
+    def test_streaming_harmony_reply_that_shows_a_call_is_text(
+        self, client, monkeypatch, parser_name
+    ):
+        import vllm_mlx.server as srv
+
+        reply = '[{"name":"f","arguments":{"text":"<div>{"}}]'
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(srv, "_tool_call_parser", "harmony")
+        monkeypatch.setattr(srv, "_tool_parser_instance", None)
+        completed = self._stream_cut_response(
+            client,
+            monkeypatch,
+            parser_name,
+            [
+                "<|channel|>analysis<|message|>Private thought<|end|>",
+                f"<|start|>assistant<|channel|>final<|message|>{reply}<|return|>",
+            ],
+            tools=[{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        )
+
+        assert completed["output_text"] == reply
+        assert "function_call" not in [item["type"] for item in completed["output"]]
+
+    def test_streaming_reply_can_mention_the_reasoning_tag(self, client, monkeypatch):
+        import vllm_mlx.server as srv
+
+        monkeypatch.setattr(srv, "_detect_implicit_thinking", lambda *_args: False)
+        reply = "Use the <think> tag please"
+        completed = self._stream_cut_response(client, monkeypatch, "qwen3", [reply])
+
+        assert completed["output_text"] == reply
+
+    def test_streaming_step3p5_reasoning_opened_by_the_template_is_not_the_reply(
+        self, client, monkeypatch
+    ):
+        import vllm_mlx.server as srv
+
+        monkeypatch.setattr(srv, "_detect_implicit_thinking", lambda *_args: True)
+        completed = self._stream_cut_response(
+            client, monkeypatch, "step3p5", ["\nPrivate ", "thought"]
+        )
+
+        assert completed["output_text"] == ""
+
+    def test_streaming_gemma4_unfinished_tool_call_is_returned_as_text(
+        self, client, monkeypatch
+    ):
+        import vllm_mlx.server as srv
+
+        monkeypatch.setattr(srv, "_detect_implicit_thinking", lambda *_args: False)
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(srv, "_tool_call_parser", "auto")
+        completed = self._stream_cut_response(
+            client,
+            monkeypatch,
+            "gemma4",
+            ["<|tool_call>", "call:f{a:"],
+            tools=[{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        )
+
+        assert "call:f{a:" in completed["output_text"]
+
+    @pytest.mark.parametrize("name", ["Alice", "f"])
+    def test_streaming_json_reply_is_not_a_tool_call(self, client, monkeypatch, name):
+        """Not even when a value matches a declared tool."""
+        import vllm_mlx.server as srv
+
+        reply = '[{"name":"%s","template":"<div>{"}]' % name
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(srv, "_tool_call_parser", "auto")
+        completed = self._stream_cut_response(
+            client,
+            monkeypatch,
+            "qwen3",
+            ["<think>Private thought</think>", reply],
+            tools=[{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        )
+
+        assert completed["output_text"] == reply
+        assert [item["type"] for item in completed["output"]] == [
+            "reasoning",
+            "message",
+        ]
+
+    def test_streaming_tool_call_found_after_reasoning_is_returned(
+        self, client, monkeypatch
+    ):
+        """A call found once the reasoning is removed must not be dropped."""
+        import vllm_mlx.server as srv
+
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(srv, "_tool_call_parser", "auto")
+        completed = self._stream_cut_response(
+            client,
+            monkeypatch,
+            "qwen3",
+            [
+                "<think>Private thought</think>",
+                '[{"name":"f","arguments":{"template":"<div>{"}}]',
+            ],
+            tools=[{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        )
+
+        assert completed["output_text"] == ""
+        assert [item["type"] for item in completed["output"]] == [
+            "reasoning",
+            "function_call",
+        ]
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "deepseek_r1", "gpt_oss"])
+    def test_streaming_answer_without_reasoning_tags_is_still_the_reply(
+        self, client, monkeypatch, parser_name
+    ):
+        """A model may answer directly, as in a non-streaming response."""
+        import vllm_mlx.server as srv
+        from vllm_mlx.reasoning import get_parser
+
+        monkeypatch.setattr(srv, "_reasoning_parser", get_parser(parser_name)())
+        monkeypatch.setattr(srv, "_detect_implicit_thinking", lambda *_args: False)
+        engine = _mock_engine(_output("unused"))
+        engine._stream_outputs = [
+            _stream_output("The answer ", completion_tokens=1),
+            _stream_output("is 4", completion_tokens=2, finish_reason="stop"),
+        ]
+        srv._engine = engine
+
+        with client.stream(
+            "POST",
+            "/v1/responses",
+            json={"model": "test-model", "input": "2+2?", "stream": True},
+        ) as resp:
+            events = _parse_sse_events("".join(resp.iter_text()))
+
+        completed = next(
+            payload["response"]
+            for event_type, payload in events
+            if event_type == "response.completed"
+        )
+        assert completed["output_text"] == "The answer is 4"
+
+    def test_streaming_unfinished_tool_markup_keeps_text_without_reasoning(
+        self, client, monkeypatch
+    ):
+        """Text a tool parser withheld is still returned, minus the reasoning."""
+        import vllm_mlx.server as srv
+        from vllm_mlx.reasoning import get_parser
+
+        monkeypatch.setattr(srv, "_reasoning_parser", get_parser("qwen3")())
+        engine = _mock_engine(_output("unused"))
+        engine._stream_outputs = [
+            _stream_output("<think>Private thought</think>", completion_tokens=1),
+            _stream_output(
+                "[Calling tool: f(", completion_tokens=2, finish_reason="length"
+            ),
+        ]
+        srv._engine = engine
+
+        with client.stream(
+            "POST",
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Hello",
+                "stream": True,
+                "tools": [
+                    {"type": "function", "name": "f", "parameters": {"type": "object"}}
+                ],
+            },
+        ) as resp:
+            events = _parse_sse_events("".join(resp.iter_text()))
+
+        completed = next(
+            payload["response"]
+            for event_type, payload in events
+            if event_type == "response.completed"
+        )
+        assert completed["output_text"] == "[Calling tool: f("
+
     def test_streaming_response_sequence_metadata_is_monotonic(self, client):
         import vllm_mlx.server as srv
 
