@@ -6647,6 +6647,7 @@ async def count_anthropic_tokens(request: Request):
         return Response(status_code=499)
 
     tokenizer = engine.tokenizer
+    is_mllm = bool(getattr(engine, "is_mllm", False))
 
     total_tokens = 0
 
@@ -6674,9 +6675,16 @@ async def count_anthropic_tokens(request: Request):
                         text = block.get("text", "")
                         if text:
                             total_tokens += len(tokenizer.encode(text))
-                        # Replayed thinking reaches the prompt as reasoning_content.
+                        # Replayed assistant thinking reaches the prompt as
+                        # reasoning_content only on the MLLM path; the text-only
+                        # path in _prepare_chat_messages drops it.
                         thinking = block.get("thinking", "")
-                        if isinstance(thinking, str) and thinking:
+                        if (
+                            is_mllm
+                            and msg.get("role") == "assistant"
+                            and isinstance(thinking, str)
+                            and thinking
+                        ):
                             total_tokens += len(tokenizer.encode(thinking))
                         # tool_use input
                         if block.get("input"):

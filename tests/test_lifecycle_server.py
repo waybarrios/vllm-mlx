@@ -3060,8 +3060,15 @@ class TestLifecycleFailureHandling:
         assert status["state"] == "unloaded"
 
     @pytest.mark.anyio
-    async def test_count_tokens_counts_replayed_thinking(self, monkeypatch):
-        """Thinking blocks reach the prompt, so count_tokens must count them."""
+    @pytest.mark.parametrize(
+        ("engine_is_mllm", "thinking_role", "expected_tokens"),
+        [(True, "assistant", 8), (False, "assistant", 4), (True, "user", 4)],
+        ids=["mllm", "text-only", "mllm-user-role"],
+    )
+    async def test_count_tokens_counts_replayed_thinking(
+        self, monkeypatch, engine_is_mllm, thinking_role, expected_tokens
+    ):
+        """count_tokens counts thinking only when it reaches the prompt."""
         import vllm_mlx.server as srv
 
         class FakeTokenizer:
@@ -3070,6 +3077,7 @@ class TestLifecycleFailureHandling:
 
         class FakeEngine:
             preserve_native_tool_format = False
+            is_mllm = engine_is_mllm
 
             async def start(self):
                 return None
@@ -3087,7 +3095,7 @@ class TestLifecycleFailureHandling:
                     "messages": [
                         {"role": "user", "content": "hi"},
                         {
-                            "role": "assistant",
+                            "role": thinking_role,
                             "content": [
                                 {
                                     "type": "thinking",
@@ -3117,7 +3125,7 @@ class TestLifecycleFailureHandling:
         srv.load_model("mlx-community/Qwen3-0.6B-8bit", lazy_load_model=True)
 
         response = await srv.count_anthropic_tokens(FakeRequest())
-        assert response == {"input_tokens": 8}
+        assert response == {"input_tokens": expected_tokens}
 
     @pytest.mark.anyio
     async def test_count_tokens_validates_model_before_resident_acquire(
