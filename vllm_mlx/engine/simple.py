@@ -532,13 +532,19 @@ class SimpleEngine(BaseEngine):
     def _probe_system_kv_cache_support(
         cls, model: Any, route: str, max_kv_size: int | None = None
     ) -> bool:
-        # max_kv_size must match the route's runtime cache constructor: under
-        # bounded-KV serving make_prompt_cache returns RotatingKVCache, which is
-        # not snapshot-safe and must be rejected here.
+        if max_kv_size:
+            # Models with their own make_cache ignore max_kv_size, so their
+            # snapshots would keep a whole prefix beyond the configured bound.
+            logger.info(
+                "System KV cache snapshot disabled (%s): max_kv_size=%d is set",
+                route,
+                max_kv_size,
+            )
+            return False
         try:
             from mlx_lm.models.cache import make_prompt_cache
 
-            probe_cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+            probe_cache = make_prompt_cache(model)
             supported = bool(probe_cache) and all(
                 cls._cache_class_is_system_snapshot_safe(c) for c in probe_cache
             )
@@ -3044,14 +3050,10 @@ class SimpleEngine(BaseEngine):
                     prompt_to_send = full_prompt
 
             # --- Normal path (mlx_lm stream_generate) ---
-            prompt_cache = None
-            if backbone_cache is not None:
-                # Add MTP cache on top of backbone
-                if use_mtp and hasattr(model, "make_mtp_cache"):
-                    mtp_cache = model.make_mtp_cache()
-                    prompt_cache = backbone_cache + mtp_cache
-                else:
-                    prompt_cache = backbone_cache
+            # Backbone cache only. mlx_lm's decode never runs the MTP head, and its
+            # prefill reads the state of every cache here, which raises on an
+            # empty MTP cache when the prompt has more than one token.
+            prompt_cache = backbone_cache
 
             gen_kwargs = dict(
                 max_tokens=max_tokens,
