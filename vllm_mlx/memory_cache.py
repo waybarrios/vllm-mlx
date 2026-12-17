@@ -1691,7 +1691,16 @@ class MemoryAwarePrefixCache:
         """Return independently owned backing for a mutating model replay."""
         try:
             with self._copy_lock:
-                return _detach_cache_for_storage(cache)
+                detached = _detach_cache_for_storage(cache)
+                # A model cannot run on quantized storage layers.
+                return [
+                    (
+                        _dequantize_cache([layer])[0]
+                        if isinstance(layer, _QuantizedCacheWrapper)
+                        else layer
+                    )
+                    for layer in detached
+                ]
         except Exception as exc:
             logger.warning(
                 "[cache_fetch] replay clone rejected: %s: %s",
