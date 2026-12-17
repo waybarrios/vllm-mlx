@@ -277,6 +277,7 @@ jobs:
             tests/test_harmony_render.py \
             tests/test_embeddings.py \
             tests/test_rerank.py \
+            tests/test_bench_serve.py \
             -v --tb=short \
             -m "not slow" \
             -k "not Integration"

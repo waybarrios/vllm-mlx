@@ -835,7 +835,8 @@ def parse_metrics_text(text: str) -> dict:
 
     Returns:
         ``{"cache_hits": int, "cache_misses": int, "tokens_saved": int}``
-        — each value defaults to ``0`` when the metric line is absent.
+        — each value defaults to ``0`` when the metric line is absent, and
+        ``"missing_counters"`` lists the ones that were.
     """
 
     # Keep optional telemetry for the capacity envelope. Labels are part
@@ -864,21 +865,49 @@ def parse_metrics_text(text: str) -> dict:
             except ValueError:
                 continue
 
-    def _cache_count(name: str) -> int:
+    def _cache_count(name: str) -> Optional[int]:
         # Prefer the historical counter when present, including an explicit
         # zero. Our own MetricsCollector exports unlabelled gauges instead.
         value = telemetry.get(
             f"vllm_prefix_cache_{name}_total",
-            telemetry.get(f"vllm_mlx_cache_{name}", 0),
+            telemetry.get(f"vllm_mlx_cache_{name}"),
         )
-        return int(value) if math.isfinite(value) else 0
+        return int(value) if value is not None and math.isfinite(value) else None
 
-    return {
+    counts = {
         "cache_hits": _cache_count("hits"),
         "cache_misses": _cache_count("misses"),
         "tokens_saved": _cache_count("tokens_saved"),
+    }
+    return {
+        **{name: count or 0 for name, count in counts.items()},
+        "missing_counters": [name for name, count in counts.items() if count is None],
         "telemetry": telemetry,
     }
+
+
+def _cache_counter_deltas(before: dict, after: dict) -> tuple[int, int, int]:
+    """Return the (hits, misses, tokens_saved) change between two scrapes.
+
+    A counter that either scrape lacks reports no change. Hits and misses need
+    each other, since one alone would give a false hit rate. If any counter goes
+    backwards, the scrapes describe different engines or a cache reset, so
+    none of them is comparable and all report no change.
+    """
+
+    def _delta(name: str, *required: str) -> int:
+        for scrape in (before, after):
+            for key in (name, *required):
+                if key not in scrape or key in scrape.get("missing_counters", ()):
+                    return 0
+        return int(after[name] - before[name])
+
+    deltas = (
+        _delta("cache_hits", "cache_misses"),
+        _delta("cache_misses", "cache_hits"),
+        _delta("tokens_saved"),
+    )
+    return deltas if min(deltas) >= 0 else (0, 0, 0)
 
 
 def detect_hardware_fingerprint() -> dict:
@@ -1997,14 +2026,8 @@ async def run_workload_case(
     metrics_after = await scrape_metrics(client, base_url) if scrape else {}
     status_after = await _fetch_post_run_status(client, base_url)
 
-    cache_hits_delta = metrics_after.get("cache_hits", 0) - metrics_before.get(
-        "cache_hits", 0
-    )
-    cache_misses_delta = metrics_after.get("cache_misses", 0) - metrics_before.get(
-        "cache_misses", 0
-    )
-    tokens_saved_delta = metrics_after.get("tokens_saved", 0) - metrics_before.get(
-        "tokens_saved", 0
+    cache_hits_delta, cache_misses_delta, tokens_saved_delta = _cache_counter_deltas(
+        metrics_before, metrics_after
     )
 
     content = str(result.get("content") or "")
@@ -2888,15 +2911,9 @@ async def run_bench_serve(
             if scrape:
                 metrics_after = await scrape_metrics(client, url)
 
-            cache_hits_delta = metrics_after.get("cache_hits", 0) - metrics_before.get(
-                "cache_hits", 0
+            cache_hits_delta, cache_misses_delta, tokens_saved_delta = (
+                _cache_counter_deltas(metrics_before, metrics_after)
             )
-            cache_misses_delta = metrics_after.get(
-                "cache_misses", 0
-            ) - metrics_before.get("cache_misses", 0)
-            tokens_saved_delta = metrics_after.get(
-                "tokens_saved", 0
-            ) - metrics_before.get("tokens_saved", 0)
             total_events = cache_hits_delta + cache_misses_delta
             cache_hit_rate = (
                 cache_hits_delta / total_events if total_events > 0 else 0.0
