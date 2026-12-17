@@ -955,7 +955,10 @@ class TestCloneForReplayCacheClasses:
     def test_disk_loaded_arrays_cache_regains_update_window(self, tmp_path):
         mx = pytest.importorskip("mlx.core")
         mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+        if not hasattr(mlx_vlm_cache.ArraysCache, "update_window"):
+            pytest.skip("this mlx-vlm has no ArraysCache.update_window")
 
+        from vllm_mlx.memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
         from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
 
         arrays = mlx_vlm_cache.ArraysCache(2)
@@ -967,14 +970,88 @@ class TestCloneForReplayCacheClasses:
         assert not hasattr(loaded[0], "update_window")
 
         gen = MLLMBatchGenerator.__new__(MLLMBatchGenerator)
-        gen.prefix_cache = SimpleNamespace(clone_for_replay=lambda cache: cache)
+        gen.prefix_cache = MemoryAwarePrefixCache(
+            MagicMock(), MemoryCacheConfig(max_memory_mb=1)
+        )
         replay = gen._clone_prefix_for_replay(loaded)
 
         assert type(replay[0]) is mlx_vlm_cache.ArraysCache
         assert hasattr(replay[0], "update_window")
         assert mx.array_equal(replay[0][0], arrays[0])
         assert mx.array_equal(replay[0][1], arrays[1])
-        assert replay[1] is loaded[1]
+        assert type(replay[1]) is type(loaded[1])
+        assert replay[1] is not loaded[1]
+        assert mx.array_equal(replay[1].state[0], kv.state[0])
+        assert mx.array_equal(replay[1].state[1], kv.state[1])
+
+    def test_quantized_checkpoint_replays_as_a_usable_cache(self):
+        """A disk-restored prefix holds mlx-lm KV layers, which storage quantizes."""
+        mx = pytest.importorskip("mlx.core")
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+        mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+
+        from vllm_mlx.memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
+        from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+
+        arrays = mlx_vlm_cache.ArraysCache(2)
+        arrays[0] = mx.ones((1, 4))
+        arrays[1] = mx.ones((1, 4))
+        kv = mlx_lm_cache.KVCache()
+        keys = mx.broadcast_to(mx.arange(64) / 64, (1, 2, 300, 64))
+        kv.update_and_fetch(keys, keys)
+
+        gen = MLLMBatchGenerator.__new__(MLLMBatchGenerator)
+        gen.prefix_cache = MemoryAwarePrefixCache(
+            MagicMock(),
+            MemoryCacheConfig(
+                max_memory_mb=64, kv_quantize=True, kv_min_quantize_tokens=1
+            ),
+        )
+        entry = gen.prefix_cache.prepare_store(list(range(300)), [arrays, kv])
+        assert not hasattr(entry.cache[1], "update_and_fetch")
+
+        replay = gen._clone_prefix_for_replay(entry.cache)
+        token = mx.ones((1, 2, 1, 64))
+        replayed_keys, _ = replay[1].update_and_fetch(token, token)
+
+        assert replayed_keys.shape == (1, 2, 301, 64)
+        assert mx.allclose(replayed_keys[..., :300, :], keys, atol=0.02)
+        assert mx.array_equal(replayed_keys[..., 300:, :], token)
+
+    def test_nested_wrapper_keeps_its_type_and_attributes(self):
+        pytest.importorskip("mlx.core")
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+        mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+
+        from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+
+        class LayoutCacheList(mlx_lm_cache.CacheList):
+            def __init__(self, *caches, layout):
+                super().__init__(*caches)
+                self.layout = layout
+
+        wrapper = LayoutCacheList(
+            mlx_lm_cache.ArraysCache(2), mlx_lm_cache.KVCache(), layout="hybrid"
+        )
+        (converted,) = MLLMBatchGenerator._to_mlx_vlm_cache_classes([wrapper])
+
+        assert type(converted) is LayoutCacheList
+        assert converted.layout == "hybrid"
+        assert type(converted.caches[0]) is mlx_vlm_cache.ArraysCache
+        assert type(converted.caches[1]) is mlx_lm_cache.KVCache
+
+    def test_plain_kv_cache_does_not_need_mlx_vlm(self, monkeypatch):
+        import sys
+
+        pytest.importorskip("mlx.core")
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+
+        from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+
+        monkeypatch.setitem(sys.modules, "mlx_vlm.models", None)
+        kv = mlx_lm_cache.KVCache()
+
+        assert MLLMBatchGenerator._to_mlx_vlm_cache_classes([kv]) == [kv]
 
     def test_nested_arrays_cache_is_converted(self, tmp_path):
         mx = pytest.importorskip("mlx.core")
@@ -989,10 +1066,33 @@ class TestCloneForReplayCacheClasses:
 
         converted = MLLMBatchGenerator._to_mlx_vlm_cache_classes(nested)
 
+        assert type(converted[0]) is mlx_vlm_cache.CacheList
         assert type(converted[0].caches[0]) is mlx_vlm_cache.ArraysCache
 
+    def test_rotating_cache_keeps_its_contents_when_converted(self):
+        mx = pytest.importorskip("mlx.core")
+        mlx_lm_cache = pytest.importorskip("mlx_lm.models.cache")
+        mlx_vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+
+        from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+
+        rotating = mlx_lm_cache.RotatingKVCache(max_size=4, keep=1)
+        for step in range(6):
+            token = mx.full((1, 1, 1, 2), float(step))
+            rotating.update_and_fetch(token, token)
+        (converted,) = MLLMBatchGenerator._to_mlx_vlm_cache_classes([rotating])
+        empty = mlx_lm_cache.RotatingKVCache(max_size=4)
+
+        assert type(converted) is mlx_vlm_cache.RotatingKVCache
+        assert converted.meta_state == rotating.meta_state
+        token = mx.full((1, 1, 1, 2), 9.0)
+        expected, _ = rotating.update_and_fetch(token, token)
+        assert mx.array_equal(converted.update_and_fetch(token, token)[0], expected)
+        assert MLLMBatchGenerator._to_mlx_vlm_cache_classes([empty]) == [empty]
+
     def test_failed_clone_stays_none(self):
-        pytest.importorskip("mlx.core")
+        # Other test files stub mlx.core, so check for the real package.
+        pytest.importorskip("mlx_lm.models.cache")
 
         from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
 

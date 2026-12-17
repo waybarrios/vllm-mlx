@@ -1335,24 +1335,33 @@ class MLLMBatchGenerator:
 
     @classmethod
     def _to_mlx_vlm_cache_classes(cls, cache_list):
-        """Rebuild mlx-lm ``ArraysCache`` leaves as mlx-vlm ``ArraysCache``.
+        """Rebuild mlx-lm caches as the mlx-vlm classes that models check for.
 
         Entries loaded from disk go through ``mlx_lm.load_prompt_cache``, which
         rebuilds mlx-lm classes. mlx-vlm hybrid models such as Qwen3.5 call
-        ``ArraysCache.update_window``, which only the mlx-vlm class has.
+        ``ArraysCache.update_window``, which only the mlx-vlm class has, and
+        others check for mlx-vlm's own ``CacheList`` and ``RotatingKVCache``.
         """
         from mlx_lm.models import cache as mlx_lm_cache
-        from mlx_vlm.models import cache as mlx_vlm_cache
-
-        cache_lists, _, _ = cls._cache_class_families()
 
         def convert(cache):
-            if isinstance(cache, cache_lists):
-                return type(cache)(*(convert(c) for c in cache.caches))
-            if type(cache) is mlx_lm_cache.ArraysCache:
-                return mlx_vlm_cache.ArraysCache.from_state(
-                    cache.state, cache.meta_state
-                )
+            children = getattr(cache, "caches", None)
+            if isinstance(children, (list, tuple)):
+                # The wrapper is already a private clone, so keep it and its
+                # attributes and replace only its children.
+                cache.caches = type(children)(convert(c) for c in children)
+                if type(cache) is mlx_lm_cache.CacheList:
+                    from mlx_vlm.models import cache as mlx_vlm_cache
+
+                    return mlx_vlm_cache.CacheList(*cache.caches)
+                return cache
+            if type(cache) is mlx_lm_cache.ArraysCache or (
+                type(cache) is mlx_lm_cache.RotatingKVCache and cache.keys is not None
+            ):
+                from mlx_vlm.models import cache as mlx_vlm_cache
+
+                target = getattr(mlx_vlm_cache, type(cache).__name__)
+                return target.from_state(cache.state, cache.meta_state)
             return cache
 
         return [convert(c) for c in cache_list]
