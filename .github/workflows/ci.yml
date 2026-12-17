@@ -100,6 +100,7 @@ jobs:
             tests/test_mllm_stream_usage.py \
             tests/test_constrained_cache.py \
             tests/test_dependency_floors.py \
+            tests/test_manual_script_imports.py \
             tests/test_ssd_cache_shutdown.py \
             tests/test_chat_template_safety.py \
             tests/test_simple_engine_thread_pinning.py \
@@ -125,6 +126,7 @@ jobs:
             tests/test_streaming_think_router.py \
             tests/test_streaming_tool_filter.py \
             tests/test_tool_call_promotion.py \
+            tests/test_text_model_quantization_mode.py \
             -v --tb=short \
             -k "not Integration and not InjectJson and not TestMLXMultimodalLMCache" \
             --cov=vllm_mlx \
@@ -194,7 +196,7 @@ jobs:
           pytest tests/test_engine_base.py -v --tb=short
 
   test-apple-silicon:
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       matrix:
         python-version: ["3.11", "3.13"]
@@ -236,6 +238,7 @@ jobs:
             tests/test_prefix_cache_untrimmable.py \
             tests/test_scheduler_exact_cache_replay.py \
             tests/test_scheduler_max_kv_size.py \
+            tests/test_scheduler_sampling_controls.py \
             tests/test_qwen35_mtp_patch.py \
             tests/test_llm_mtp_per_request_counters.py \
             tests/test_batched_engine_mllm_config.py \
@@ -249,8 +252,11 @@ jobs:
             tests/test_optimizations.py \
             tests/test_batched_engine.py \
             tests/test_simple_engine.py \
+            tests/test_simple_engine_stop_release.py \
             tests/test_simple_engine_prefix_trie_cache.py \
+            tests/test_specprefill_query_dispatch.py \
             tests/test_text_model_dispatch.py \
+            tests/test_text_model_quantization_mode_numerical.py \
             tests/test_cli.py \
             tests/test_model_registry.py \
             tests/test_chat_template_kwargs.py \
@@ -267,6 +273,7 @@ jobs:
             tests/test_lifecycle_server.py \
             tests/test_outlines_backend_admission.py \
             tests/test_generation_error_response.py \
+            tests/test_logit_bias.py \
             tests/test_normalize_messages.py \
             tests/test_responses_api.py \
             tests/test_thinking_aware_processor.py \
@@ -276,13 +283,23 @@ jobs:
             tests/test_harmony_render.py \
             tests/test_embeddings.py \
             tests/test_rerank.py \
+            tests/test_bench_serve.py \
             -v --tb=short \
             -m "not slow" \
             -k "not Integration"
 
+      - name: Run ordered CLI and cache replay regressions
+        run: |
+          # Exercise CLI teardown before API requests in the same process.
+          pytest tests/test_cli.py tests/test_gpt_oss_tool_parsing.py tests/test_prefix_cache_scheduler_parity.py -v --tb=short
+
       - name: Run detached snapshot release regression
         run: |
           pytest tests/test_memory_cache.py::test_detached_snapshot_is_freed_without_a_gc_pass -v --tb=short
+
+      - name: Run prefix cache clear release regressions
+        run: |
+          pytest tests/test_prefix_cache_clear_release.py -v --tb=short
 
       - name: Run hybrid boundary checkpoint regressions
         run: |

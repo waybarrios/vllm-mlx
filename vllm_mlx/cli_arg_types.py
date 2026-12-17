@@ -74,6 +74,42 @@ def parse_positive_finite_float(value: Any, value_name: str) -> float:
     return parsed
 
 
+SAMPLING_LIMITS: dict[str, tuple[Callable[[float], bool], str]] = {
+    "temperature": (lambda value: value >= 0, "a finite number of at least 0"),
+    # mlx-lm treats any top_p outside (0, 1) as "no nucleus filter".
+    "top_p": (lambda value: True, "a finite number"),
+    "min_p": (lambda value: 0 <= value <= 1, "a number between 0 and 1"),
+    "presence_penalty": (lambda value: True, "a finite number"),
+    # 0 means "off", as in mlx-lm.
+    "repetition_penalty": (lambda value: value >= 0, "a finite number of at least 0"),
+}
+
+
+def check_sampling_value(name: str, value: float, label: str | None = None) -> float:
+    """Return a sampling value, or raise ``ValueError`` if mlx-lm cannot use it."""
+    in_range, expected = SAMPLING_LIMITS[name]
+    if not math.isfinite(value) or not in_range(value):
+        raise ValueError(f"{label or name} must be {expected}, got {value}")
+    return value
+
+
+def make_sampling_default_arg_parser(name: str) -> Callable[[str], float]:
+    """Create an argparse type parser for a ``--default-<sampling value>`` option."""
+    option_name = f"--default-{name.replace('_', '-')}"
+
+    def _parser(value: str) -> float:
+        try:
+            parsed = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"{option_name} must be a number") from exc
+        try:
+            return check_sampling_value(name, parsed, option_name)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _parser
+
+
 def memory_budget_gb_arg(value: str) -> float:
     """Parse a registry memory budget that can be represented in bytes."""
     option_name = "--memory-budget-gb"

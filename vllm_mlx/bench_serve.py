@@ -835,16 +835,11 @@ def parse_metrics_text(text: str) -> dict:
 
     Returns:
         ``{"cache_hits": int, "cache_misses": int, "tokens_saved": int}``
-        — each value defaults to ``0`` when the metric line is absent.
+        — each value defaults to ``0`` when the metric line is absent, and
+        ``"missing_counters"`` lists the ones that were.
     """
 
-    def _extract(metric_name: str) -> int:
-        pattern = rf"^{re.escape(metric_name)}\s+(\d+)"
-        m = re.search(pattern, text, re.MULTILINE)
-        return int(m.group(1)) if m else 0
-
-    # Keep the historical counters above stable, while also retaining
-    # optional telemetry relevant to a capacity envelope.  Labels are part
+    # Keep optional telemetry for the capacity envelope. Labels are part
     # of the key so reason-specific MTP/speculative counters are not merged.
     telemetry: dict[str, float] = {}
     metric_pattern = re.compile(
@@ -870,12 +865,49 @@ def parse_metrics_text(text: str) -> dict:
             except ValueError:
                 continue
 
+    def _cache_count(name: str) -> Optional[int]:
+        # Prefer the historical counter when present, including an explicit
+        # zero. Our own MetricsCollector exports unlabelled gauges instead.
+        value = telemetry.get(
+            f"vllm_prefix_cache_{name}_total",
+            telemetry.get(f"vllm_mlx_cache_{name}"),
+        )
+        return int(value) if value is not None and math.isfinite(value) else None
+
+    counts = {
+        "cache_hits": _cache_count("hits"),
+        "cache_misses": _cache_count("misses"),
+        "tokens_saved": _cache_count("tokens_saved"),
+    }
     return {
-        "cache_hits": _extract("vllm_prefix_cache_hits_total"),
-        "cache_misses": _extract("vllm_prefix_cache_misses_total"),
-        "tokens_saved": _extract("vllm_prefix_cache_tokens_saved_total"),
+        **{name: count or 0 for name, count in counts.items()},
+        "missing_counters": [name for name, count in counts.items() if count is None],
         "telemetry": telemetry,
     }
+
+
+def _cache_counter_deltas(before: dict, after: dict) -> tuple[int, int, int]:
+    """Return the (hits, misses, tokens_saved) change between two scrapes.
+
+    A counter that either scrape lacks reports no change. Hits and misses need
+    each other, since one alone would give a false hit rate. If any counter goes
+    backwards, the scrapes describe different engines or a cache reset, so
+    none of them is comparable and all report no change.
+    """
+
+    def _delta(name: str, *required: str) -> int:
+        for scrape in (before, after):
+            for key in (name, *required):
+                if key not in scrape or key in scrape.get("missing_counters", ()):
+                    return 0
+        return int(after[name] - before[name])
+
+    deltas = (
+        _delta("cache_hits", "cache_misses"),
+        _delta("cache_misses", "cache_hits"),
+        _delta("tokens_saved"),
+    )
+    return deltas if min(deltas) >= 0 else (0, 0, 0)
 
 
 def detect_hardware_fingerprint() -> dict:
@@ -1411,11 +1443,14 @@ async def stream_chat_completion(
 
     try:
         if timeout_s and timeout_s > 0:
-            async with asyncio.timeout(timeout_s):
-                await _consume_stream()
+            if sys.version_info >= (3, 11):
+                async with asyncio.timeout(timeout_s):
+                    await _consume_stream()
+            else:
+                await asyncio.wait_for(_consume_stream(), timeout=timeout_s)
         else:
             await _consume_stream()
-    except TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):
         await _cancel_server_request(client, base_url, request_id)
         raise TimeoutError(
             f"stream_chat_completion timed out after {timeout_s:.3f}s"
@@ -1839,7 +1874,8 @@ async def _fetch_post_run_status(client: httpx.AsyncClient, base_url: str) -> di
     try:
         resp = await client.get(f"{base_url}/v1/status")
         resp.raise_for_status()
-        return resp.json()
+        status: dict = resp.json()
+        return status
     except Exception:
         return {}
 
@@ -1902,7 +1938,7 @@ def _build_workload_record(
     """Assemble the JSON-serializable workload-case record from the raw
     inputs and the completion result. Pure function: no I/O, deterministic
     given its arguments."""
-    record = {
+    record: dict[str, Any] = {
         "run_id": run_id,
         "timestamp": timestamp,
         "started_at": started_wall,
@@ -1990,14 +2026,8 @@ async def run_workload_case(
     metrics_after = await scrape_metrics(client, base_url) if scrape else {}
     status_after = await _fetch_post_run_status(client, base_url)
 
-    cache_hits_delta = metrics_after.get("cache_hits", 0) - metrics_before.get(
-        "cache_hits", 0
-    )
-    cache_misses_delta = metrics_after.get("cache_misses", 0) - metrics_before.get(
-        "cache_misses", 0
-    )
-    tokens_saved_delta = metrics_after.get("tokens_saved", 0) - metrics_before.get(
-        "tokens_saved", 0
+    cache_hits_delta, cache_misses_delta, tokens_saved_delta = _cache_counter_deltas(
+        metrics_before, metrics_after
     )
 
     content = str(result.get("content") or "")
@@ -2169,7 +2199,7 @@ async def run_bench_serve_workload(
             raise ValueError("could not determine model ID; pass --model")
 
         records = []
-        cache_events = []
+        cache_events: list[dict[str, Any]] = []
         if resolved_cache_policy == "before-run":
             cache_events.append(
                 {
@@ -2310,7 +2340,8 @@ def format_table(results: list[BenchServeResult]) -> str:
                 val = round(val, 1)
             row.append(val)
         rows.append(row)
-    return _tabulate(rows, headers=_TABLE_COLUMNS, tablefmt="simple")
+    formatted: str = _tabulate(rows, headers=_TABLE_COLUMNS, tablefmt="simple")
+    return formatted
 
 
 def format_json(results: list[BenchServeResult]) -> str:
@@ -2569,7 +2600,8 @@ def format_workload_table(payload: dict) -> str:
                 for value in (row[col] for col in _WORKLOAD_TABLE_COLUMNS)
             ]
         )
-    return _tabulate(rows, headers=_WORKLOAD_TABLE_COLUMNS, tablefmt="simple")
+    formatted: str = _tabulate(rows, headers=_WORKLOAD_TABLE_COLUMNS, tablefmt="simple")
+    return formatted
 
 
 def format_workload_json(payload: dict) -> str:
@@ -2645,14 +2677,14 @@ logger = logging.getLogger(__name__)
 async def run_bench_serve(
     url: str = "http://127.0.0.1:8080",
     model: Optional[str] = None,
-    prompt_sets: list[str] = None,
+    prompt_sets: list[str] | None = None,
     prompt_file: Optional[str] = None,
-    concurrencies: list[int] = None,
+    concurrencies: list[int] | None = None,
     max_tokens: int = 256,
     repetitions: int = 3,
     warmup: int = 1,
-    thinking_values: list[Optional[bool]] = None,
-    extra_bodies: list[str] = None,
+    thinking_values: list[Optional[bool]] | None = None,
+    extra_bodies: list[str] | None = None,
     output_path: Optional[str] = None,
     fmt: str = "table",
     do_validate: bool = True,
@@ -2879,15 +2911,9 @@ async def run_bench_serve(
             if scrape:
                 metrics_after = await scrape_metrics(client, url)
 
-            cache_hits_delta = metrics_after.get("cache_hits", 0) - metrics_before.get(
-                "cache_hits", 0
+            cache_hits_delta, cache_misses_delta, tokens_saved_delta = (
+                _cache_counter_deltas(metrics_before, metrics_after)
             )
-            cache_misses_delta = metrics_after.get(
-                "cache_misses", 0
-            ) - metrics_before.get("cache_misses", 0)
-            tokens_saved_delta = metrics_after.get(
-                "tokens_saved", 0
-            ) - metrics_before.get("tokens_saved", 0)
             total_events = cache_hits_delta + cache_misses_delta
             cache_hit_rate = (
                 cache_hits_delta / total_events if total_events > 0 else 0.0
@@ -3613,6 +3639,7 @@ async def run_capacity_envelope(
                                     }
                                 )
                             if baseline_url and batch:
+                                assert baseline_identity is not None
                                 baseline_batch = await asyncio.gather(
                                     *[
                                         _run_capacity_request(

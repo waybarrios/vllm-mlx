@@ -165,6 +165,151 @@ def test_responses_non_stream_returns_500(client):
     assert response.status_code == 500
 
 
+class _RecordingEngine(FailingEngine):
+    """Engine that succeeds and records what each request asked for."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def chat(self, messages=None, **kwargs):
+        self.calls.append(kwargs)
+        return GenerationOutput(
+            text="ok",
+            new_text="ok",
+            finished=True,
+            finish_reason="stop",
+            prompt_tokens=1,
+            completion_tokens=1,
+        )
+
+    generate = chat
+
+    async def stream_chat(self, messages=None, **kwargs):
+        yield await self.chat(**kwargs)
+
+    stream_generate = stream_chat
+
+
+_MESSAGES = [{"role": "user", "content": "hi"}]
+_FULL_SAMPLING_PAYLOADS = {
+    "/v1/chat/completions": {"messages": _MESSAGES},
+    "/v1/completions": {"prompt": "hi"},
+}
+_SAMPLING_PAYLOADS = {
+    **_FULL_SAMPLING_PAYLOADS,
+    "/v1/responses": {"input": "hi"},
+    "/v1/messages": {"messages": _MESSAGES, "max_tokens": 16},
+}
+
+
+def _post_sampling(client, endpoint, stream, **sampling):
+    # httpx refuses NaN and infinity in ``json=``, but clients can send them.
+    body = {
+        "model": "test-model",
+        "stream": stream,
+        **_SAMPLING_PAYLOADS[endpoint],
+        **sampling,
+    }
+    return client.post(
+        endpoint,
+        content=json.dumps(body),
+        headers={"content-type": "application/json"},
+    )
+
+
+def _assert_rejected_before_admission(client, monkeypatch, endpoint, stream, name, bad):
+    engine = _RecordingEngine()
+    acquired = []
+    acquire = srv._acquire_default_engine_for_request
+
+    async def record_acquire(*args, **kwargs):
+        acquired.append(endpoint)
+        return await acquire(*args, **kwargs)
+
+    monkeypatch.setattr(srv, "_engine", engine)
+    monkeypatch.setattr(srv, "_acquire_default_engine_for_request", record_acquire)
+
+    response = _post_sampling(client, endpoint, stream, **{name: bad})
+
+    assert response.status_code == 400, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["detail"].startswith(f"{name} must be ")
+    assert acquired == []
+    assert engine.calls == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+@pytest.mark.parametrize("endpoint", _SAMPLING_PAYLOADS)
+@pytest.mark.parametrize(
+    "name, bad",
+    [
+        ("temperature", -0.1),
+        ("temperature", float("nan")),
+        ("temperature", float("inf")),
+        ("top_p", float("nan")),
+        ("top_p", float("-inf")),
+    ],
+)
+def test_invalid_temperature_and_top_p_return_400(
+    client, monkeypatch, endpoint, stream, name, bad
+):
+    _assert_rejected_before_admission(client, monkeypatch, endpoint, stream, name, bad)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+@pytest.mark.parametrize("endpoint", _FULL_SAMPLING_PAYLOADS)
+@pytest.mark.parametrize(
+    "name, bad",
+    [
+        ("min_p", -0.01),
+        ("min_p", 2.0),
+        ("min_p", float("nan")),
+        ("presence_penalty", float("nan")),
+        ("presence_penalty", float("-inf")),
+        ("repetition_penalty", -1.0),
+        ("repetition_penalty", float("nan")),
+        ("repetition_penalty", float("inf")),
+    ],
+)
+def test_invalid_min_p_and_penalties_return_400(
+    client, monkeypatch, endpoint, stream, name, bad
+):
+    _assert_rejected_before_admission(client, monkeypatch, endpoint, stream, name, bad)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+@pytest.mark.parametrize(
+    "endpoint, name, value",
+    [
+        (endpoint, name, value)
+        for endpoint in _SAMPLING_PAYLOADS
+        for name, value in [("temperature", 0), ("top_p", 0), ("top_p", 1.5)]
+    ]
+    + [
+        (endpoint, name, value)
+        for endpoint in _FULL_SAMPLING_PAYLOADS
+        for name, value in [
+            ("min_p", 0),
+            ("min_p", 1),
+            ("repetition_penalty", 0),
+            ("repetition_penalty", 1e-6),
+            ("presence_penalty", -100),
+            ("top_k", -1),
+        ]
+    ],
+)
+def test_boundary_sampling_values_reach_the_engine(
+    client, monkeypatch, endpoint, stream, name, value
+):
+    engine = _RecordingEngine()
+    monkeypatch.setattr(srv, "_engine", engine)
+
+    response = _post_sampling(client, endpoint, stream, **{name: value})
+
+    assert response.status_code == 200, response.text
+    assert [call[name] for call in engine.calls] == [value]
+
+
 @pytest.mark.anyio
 async def test_ensure_sse_terminal_reports_unexpected_exceptions_generically():
     """Any mid-stream exception becomes an error event; internals stay in the log."""
