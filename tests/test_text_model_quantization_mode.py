@@ -18,10 +18,11 @@ def _stub_module(name, *, package=False):
 
 
 @pytest.mark.parametrize(
-    "global_mode, expected_mode", [("mxfp8", "mxfp8"), (None, "affine")]
+    "mode_config, expected_mode",
+    [({"mode": "mxfp8"}, "mxfp8"), ({"mode": None}, "affine"), ({}, "affine")],
 )
 def test_build_text_model_forwards_global_mode_without_overriding_layer_dicts(
-    tmp_path, monkeypatch, global_mode, expected_mode
+    tmp_path, monkeypatch, mode_config, expected_mode
 ):
     """Global mode reaches quantize while explicit layer dicts stay authoritative."""
 
@@ -92,9 +93,8 @@ def test_build_text_model_forwards_global_mode_without_overriding_layer_dicts(
         "group_size": 32,
         "bits": 8,
         "language_model.override": {"group_size": 64, "bits": 8},
+        **mode_config,
     }
-    if global_mode is not None:
-        quantization["mode"] = global_mode
     (model_path / "config.json").write_text(
         json.dumps({"model_type": "qwen3_5", "quantization": quantization})
     )
@@ -113,8 +113,11 @@ def test_build_text_model_forwards_global_mode_without_overriding_layer_dicts(
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    module.build_text_model(FakeVLM(), model_path, enable_mtp=False)
+    built = module.build_text_model(FakeVLM(), model_path, enable_mtp=False)
 
+    # The builder returns None when anything inside it fails, including the
+    # predicate checks above.
+    assert isinstance(built, FakeTextModel)
     assert len(quantize_calls) == 1
     assert quantize_calls[0]["group_size"] == 32
     assert quantize_calls[0]["bits"] == 8
