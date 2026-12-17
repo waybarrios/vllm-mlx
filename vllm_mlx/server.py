@@ -53,8 +53,15 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
-from contextlib import suppress
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Sequence,
+)
+from contextlib import aclosing, suppress
 from typing import TYPE_CHECKING, Any, NoReturn, TypedDict, TypeVar, overload
 
 import uvicorn
@@ -117,6 +124,8 @@ from .api.responses_models import (
     ResponseContentPartAddedEvent,
     ResponseContentPartDoneEvent,
     ResponseCreatedEvent,
+    ResponseError,
+    ResponseFailedEvent,
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionCallItem,
     ResponseFunctionCallOutputItem,
@@ -3294,7 +3303,49 @@ async def _run_responses_request(
     return response_object, persisted_messages
 
 
-async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[str]:
+async def _ensure_responses_terminal(request: ResponsesRequest) -> AsyncIterator[str]:
+    """Stream a response, and end it with ``response.failed`` if it fails.
+
+    The HTTP status is already 200 by then, so the event is the only way to tell
+    the client. ``_stream_responses_request`` numbers one event per chunk.
+    """
+    response_id = _new_response_item_id("resp")
+    sequence = 1
+    error = None
+    async with aclosing(_stream_responses_request(request, response_id)) as events:
+        try:
+            async for event in events:
+                sequence += 1
+                yield event
+        except Exception as exc:
+            logger.error("Responses stream failed: %s", _sanitize_log_text(exc))
+            error = _stream_error_payload(exc)
+    if error is None:
+        return
+
+    response = _build_response_object(
+        request=request,
+        output_items=[],
+        prompt_tokens=0,
+        completion_tokens=0,
+        finish_reason=None,
+        response_id=response_id,
+    )
+    response.status = "failed"
+    response.usage = None
+    response.error = ResponseError(
+        code="server_error" if error["code"] >= 500 else "invalid_prompt",
+        message=error["message"],
+    )
+    yield _responses_sse_event(
+        "response.failed",
+        ResponseFailedEvent(sequence_number=sequence, response=response),
+    )
+
+
+async def _stream_responses_request(
+    request: ResponsesRequest, response_id: str | None = None
+) -> AsyncGenerator[str, None]:
     """Execute a Responses API request and stream SSE events incrementally."""
     engine, chat_request, messages, chat_kwargs = _prepare_streaming_responses_request(
         request
@@ -3303,7 +3354,7 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
     # Read now: the previous response can be evicted during generation.
     persisted_messages = _responses_request_to_persisted_messages(request)
 
-    response_id = _new_response_item_id("resp")
+    response_id = response_id or _new_response_item_id("resp")
     sequence = 1
     base_response = _build_response_object(
         request=request,
@@ -3455,6 +3506,7 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         return content
 
     async for output in engine.stream_chat(messages=messages, **chat_kwargs):
+        _raise_if_generation_error(output)
         last_output = output
         finish_reason = output.finish_reason
         if hasattr(output, "prompt_tokens") and output.prompt_tokens:
@@ -6464,7 +6516,7 @@ async def create_response(request: ResponsesRequest, raw_request: Request):
             chat_request = _responses_request_to_chat_request(request)
             _validate_responses_media(chat_request.messages)
             return StreamingResponse(
-                _disconnect_guard(_stream_responses_request(request), raw_request),
+                _disconnect_guard(_ensure_responses_terminal(request), raw_request),
                 media_type="text/event-stream",
             )
 

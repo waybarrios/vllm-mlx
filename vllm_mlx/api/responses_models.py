@@ -247,6 +247,11 @@ class ResponseCompletedEvent(ResponsesEventBase):
     response: ResponseObject
 
 
+class ResponseFailedEvent(ResponsesEventBase):
+    type: Literal["response.failed"] = "response.failed"
+    response: ResponseObject
+
+
 class ResponseOutputItemAddedEvent(ResponsesEventBase):
     type: Literal["response.output_item.added"] = "response.output_item.added"
     output_index: int
