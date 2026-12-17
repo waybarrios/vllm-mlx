@@ -499,13 +499,35 @@ class AutoToolParser(ToolParser):
     def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
         """Flush DSML prefixes or truncated blocks at end of generation."""
         result = self._dsml_parser.finalize_streaming(current_text)
-        if result is None or "tool_calls" in result:
+        if result is not None and "tool_calls" in result:
             return result
 
-        safe_delta = result.get("content", "")
-        safe_previous = self._legacy_stream_text
-        self._legacy_stream_text += safe_delta
-        legacy = self._extract_legacy_tool_calls_streaming(
-            safe_previous, self._legacy_stream_text, safe_delta
-        )
+        legacy = None
+        safe_delta = ""
+        if result is not None:
+            safe_delta = result.get("content", "")
+            safe_previous = self._legacy_stream_text
+            self._legacy_stream_text += safe_delta
+            legacy = self._extract_legacy_tool_calls_streaming(
+                safe_previous, self._legacy_stream_text, safe_delta
+            )
+
+        # Mistral calls have no closing marker, so the streaming path above may
+        # never see them complete. If no call was emitted yet, leave them to the
+        # server's end-of-stream fallback, which also applies the schema types.
+        # That fallback does not run once a call was emitted (for example when an
+        # argument contained an end marker), so recover the later calls here.
+        if (
+            self.prev_tool_call_arr
+            and (legacy is None or "tool_calls" not in legacy)
+            and self.MISTRAL_TOKEN in self._legacy_stream_text
+        ):
+            final = self.extract_tool_calls(self._legacy_stream_text)
+            if final.tools_called:
+                new_calls = self._new_streaming_tool_calls(final.tool_calls)
+                if new_calls is not None:
+                    return new_calls
+
+        if result is None:
+            return None
         return legacy if legacy is not None else {"content": safe_delta}

@@ -529,7 +529,18 @@ class SimpleEngine(BaseEngine):
             return cache_type in {"KVCache", "ArraysCache"}
 
     @classmethod
-    def _probe_system_kv_cache_support(cls, model: Any, route: str) -> bool:
+    def _probe_system_kv_cache_support(
+        cls, model: Any, route: str, max_kv_size: int | None = None
+    ) -> bool:
+        if max_kv_size:
+            # Models with their own make_cache ignore max_kv_size, so their
+            # snapshots would keep a whole prefix beyond the configured bound.
+            logger.info(
+                "System KV cache snapshot disabled (%s): max_kv_size=%d is set",
+                route,
+                max_kv_size,
+            )
+            return False
         try:
             from mlx_lm.models.cache import make_prompt_cache
 
@@ -1037,6 +1048,7 @@ class SimpleEngine(BaseEngine):
             self._supports_system_kv_cache = self._probe_system_kv_cache_support(
                 self._text_model,
                 "mllm_text",
+                self._max_kv_size or None,
             )
 
             # Apply Qwen3.5 eos_token fix (matches MLXLanguageModel.load).
@@ -1065,36 +1077,6 @@ class SimpleEngine(BaseEngine):
                 eos_token_ids=eos_ids or None,
             )
             logger.info("Text route stop tokens: %s", sorted(eos_ids))
-
-            # Probe the derived TextModel's prompt cache for snapshot-safety.
-            # Probe args match _stream_generate_text's cache construction so a
-            # bounded-KV route cannot be misclassified as snapshot-safe.
-            try:
-                from mlx_lm.models.cache import KVCache, make_prompt_cache
-
-                probe_cache = make_prompt_cache(
-                    self._text_model, max_kv_size=self._max_kv_size or None
-                )
-                self._supports_system_kv_cache = bool(probe_cache) and all(
-                    isinstance(cache, KVCache) for cache in probe_cache
-                )
-                if not self._supports_system_kv_cache:
-                    cache_types = sorted(
-                        {type(cache).__name__ for cache in probe_cache}
-                    )
-                    logger.info(
-                        "System KV cache snapshot disabled for MLLM text routing: "
-                        "TextModel returned non-KVCache entries (%s); "
-                        "_stream_generate_text will use the uncached path",
-                        cache_types,
-                    )
-            except Exception as e:
-                logger.debug(
-                    "MLLM TextModel KV cache support probe failed (%s); "
-                    "disabling snapshot path",
-                    e,
-                )
-                self._supports_system_kv_cache = False
 
             has_mtp = (
                 hasattr(self._text_model, "mtp") and self._text_model.mtp is not None
@@ -3068,14 +3050,10 @@ class SimpleEngine(BaseEngine):
                     prompt_to_send = full_prompt
 
             # --- Normal path (mlx_lm stream_generate) ---
-            prompt_cache = None
-            if backbone_cache is not None:
-                # Add MTP cache on top of backbone
-                if use_mtp and hasattr(model, "make_mtp_cache"):
-                    mtp_cache = model.make_mtp_cache()
-                    prompt_cache = backbone_cache + mtp_cache
-                else:
-                    prompt_cache = backbone_cache
+            # Backbone cache only. mlx_lm's decode never runs the MTP head, and its
+            # prefill reads the state of every cache here, which raises on an
+            # empty MTP cache when the prompt has more than one token.
+            prompt_cache = backbone_cache
 
             gen_kwargs = dict(
                 max_tokens=max_tokens,
@@ -3291,7 +3269,6 @@ class SimpleEngine(BaseEngine):
                     prefill_step_size=self._prefill_step_size,
                     logits_processors=seeded_processors,
                     prompt_cache=prompt_cache,
-                    mtp=use_mtp,
                 ):
                     if abort_event.is_set():
                         logger.info(

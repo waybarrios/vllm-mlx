@@ -38,6 +38,7 @@ from .mllm_batch_generator import (
 from .mlx_streams import bind_generation_streams
 from .multimodal_processor import MultimodalProcessor
 from .request import RequestOutput, RequestStatus, SamplingParams
+from .scheduler import _release_freed_metal_buffers
 
 if TYPE_CHECKING:
     from .mllm_specprefill import SpecPrefillOutcome, SpecPrefillRequestConfig
@@ -1366,6 +1367,8 @@ class MLLMScheduler:
         ):
             self.batch_generator.prefix_cache.clear()
             cleared["prefix_cache"] = True
+        if any(cleared.values()):
+            _release_freed_metal_buffers()
         return cleared
 
     def reset(self) -> None:

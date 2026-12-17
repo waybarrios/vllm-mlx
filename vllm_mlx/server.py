@@ -53,7 +53,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, NoReturn, TypedDict, TypeVar, overload
 
@@ -162,9 +162,12 @@ from .audio_limits import (
     validate_tts_input_length,
 )
 from .cli_arg_types import (
+    SAMPLING_LIMITS,
+    check_sampling_value,
     make_auto_or_positive_int_arg_parser,
     make_json_object_arg_parser,
     make_positive_int_arg_parser,
+    make_sampling_default_arg_parser,
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, SimpleEngine
 from .endpoint_model_policies import (
@@ -243,10 +246,30 @@ _FALLBACK_PRESENCE_PENALTY = 0.0
 _FALLBACK_REPETITION_PENALTY = 1.0
 
 
+def _check_request_sampling_value(name: str, value: float) -> float:
+    """Return a client-supplied sampling value, or raise a 400 naming it."""
+    try:
+        return check_sampling_value(name, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_request_sampling(request: BaseModel) -> None:
+    """Reject unusable sampling values before acquiring an engine or streaming.
+
+    Text requests share one batch step, so a value that makes mlx-lm raise there
+    would fail every other request in the batch.
+    """
+    for name in SAMPLING_LIMITS:
+        value = getattr(request, name, None)
+        if value is not None:
+            _check_request_sampling_value(name, value)
+
+
 def _resolve_temperature(request_value: float | None) -> float:
     """Resolve temperature: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("temperature", request_value)
     if _default_temperature is not None:
         return _default_temperature
     return _FALLBACK_TEMPERATURE
@@ -255,7 +278,7 @@ def _resolve_temperature(request_value: float | None) -> float:
 def _resolve_top_p(request_value: float | None) -> float:
     """Resolve top_p: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("top_p", request_value)
     if _default_top_p is not None:
         return _default_top_p
     return _FALLBACK_TOP_P
@@ -273,7 +296,7 @@ def _resolve_top_k(request_value: int | None) -> int:
 def _resolve_min_p(request_value: float | None) -> float:
     """Resolve min_p: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("min_p", request_value)
     if _default_min_p is not None:
         return _default_min_p
     return _FALLBACK_MIN_P
@@ -282,7 +305,7 @@ def _resolve_min_p(request_value: float | None) -> float:
 def _resolve_presence_penalty(request_value: float | None) -> float:
     """Resolve presence_penalty: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("presence_penalty", request_value)
     if _default_presence_penalty is not None:
         return _default_presence_penalty
     return _FALLBACK_PRESENCE_PENALTY
@@ -291,7 +314,7 @@ def _resolve_presence_penalty(request_value: float | None) -> float:
 def _resolve_repetition_penalty(request_value: float | None) -> float:
     """Resolve repetition_penalty: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("repetition_penalty", request_value)
     if _default_repetition_penalty is not None:
         return _default_repetition_penalty
     return _FALLBACK_REPETITION_PENALTY
@@ -899,18 +922,65 @@ def _coerce_logit_bias(logit_bias: dict[str, float]) -> dict[int, float]:
     return coerced
 
 
+def _validate_logit_bias_token_ids(tokenizer: Any, token_ids: Iterable[int]) -> None:
+    """Raise a 400 for token ids that the tokenizer does not have."""
+    id_to_token = getattr(tokenizer, "convert_ids_to_tokens", None)
+    for token_id in token_ids:
+        known = token_id >= 0
+        if known and callable(id_to_token):
+            try:
+                known = id_to_token(token_id) is not None
+            except (IndexError, KeyError, OverflowError, ValueError):
+                known = False
+        if not known:
+            raise HTTPException(
+                status_code=400,
+                detail=f"logit_bias token id is not in the vocabulary: {token_id}",
+            )
+
+
+def _make_logit_bias_processor(
+    logit_bias: dict[int, float],
+) -> Callable[[Any, Any], Any]:
+    """Build a logit bias processor that never indexes past the logits.
+
+    MLX does not check bounds, so an id past the end can crash the process. A
+    tokenizer may have more tokens than the model has logits, so the real width
+    is only known here.
+    """
+    from mlx_lm.sample_utils import make_logits_processors
+
+    processors: list[Callable[[Any, Any], Any]] | None = None
+
+    def process(tokens: Any, logits: Any) -> Any:
+        nonlocal processors
+        if processors is None:
+            width = logits.shape[-1]
+            processors = make_logits_processors(
+                logit_bias={i: bias for i, bias in logit_bias.items() if i < width}
+            )
+        for processor in processors:
+            logits = processor(tokens, logits)
+        return logits
+
+    return process
+
+
 def _attach_logit_bias_processor(
-    chat_kwargs: ChatGenerationKwargs, logit_bias: dict[str, float] | None
+    chat_kwargs: ChatGenerationKwargs,
+    logit_bias: dict[str, float] | None,
+    tokenizer: Any = None,
 ):
     if not logit_bias:
         return
 
-    from mlx_lm.sample_utils import make_logits_processors
-
-    processors = make_logits_processors(logit_bias=_coerce_logit_bias(logit_bias))
-    if processors:
-        existing = chat_kwargs.get("logits_processors") or []
-        chat_kwargs["logits_processors"] = list(existing) + list(processors)
+    coerced = _coerce_logit_bias(logit_bias)
+    _validate_logit_bias_token_ids(tokenizer, coerced)
+    existing = chat_kwargs.get("logits_processors") or []
+    chat_kwargs["logits_processors"] = [
+        *existing,
+        _make_logit_bias_processor(coerced),
+    ]
 
 
 def _prepare_chat_completion_invocation(
@@ -941,7 +1011,11 @@ def _prepare_chat_completion_invocation(
         "presence_penalty": _resolve_presence_penalty(request.presence_penalty),
         "repetition_penalty": _resolve_repetition_penalty(request.repetition_penalty),
     }
-    _attach_logit_bias_processor(chat_kwargs, getattr(request, "logit_bias", None))
+    _attach_logit_bias_processor(
+        chat_kwargs,
+        getattr(request, "logit_bias", None),
+        _get_engine_tokenizer(engine),
+    )
 
     if has_media:
         chat_kwargs["images"] = images if images else None
@@ -5865,6 +5939,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     """Create a text completion."""
     _validate_model_name(request.model)
     effective_max_tokens = _resolve_request_max_tokens(request.max_tokens)
+    _validate_request_sampling(request)
     tracker = _metrics.track_inference("completions", stream=request.stream)
 
     # Handle single prompt or list of prompts
@@ -6063,6 +6138,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     _validate_model_name(request.model)
     _validate_muse_glimmer_tool_names(request.tools)
     effective_max_tokens = _resolve_request_max_tokens(request.max_tokens)
+    _validate_request_sampling(request)
     _raise_if_outlines_response_format_requested(request.response_format)
     await _preflight_response_format_backend(raw_request)
     tracker = _metrics.track_inference("chat_completions", stream=request.stream)
@@ -6305,6 +6381,7 @@ async def create_response(request: ResponsesRequest, raw_request: Request):
             status_code=422,
             detail=_OUTLINES_BACKEND_UNAVAILABLE_DETAIL,
         )
+    _validate_request_sampling(request)
     await _preflight_response_format_backend(raw_request)
     try:
         if request.stream:
@@ -6499,6 +6576,7 @@ async def create_anthropic_message(
     _validate_model_name(anthropic_request.model)
     _validate_muse_glimmer_tool_names(anthropic_request.tools)
     effective_max_tokens = _resolve_request_max_tokens(anthropic_request.max_tokens)
+    _validate_request_sampling(anthropic_request)
 
     # --- Detailed request logging ---
     n_msgs = len(anthropic_request.messages)
@@ -6732,6 +6810,7 @@ async def count_anthropic_tokens(request: Request):
         return Response(status_code=499)
 
     tokenizer = engine.tokenizer
+    is_mllm = bool(getattr(engine, "is_mllm", False))
 
     total_tokens = 0
 
@@ -6759,6 +6838,17 @@ async def count_anthropic_tokens(request: Request):
                         text = block.get("text", "")
                         if text:
                             total_tokens += len(tokenizer.encode(text))
+                        # Replayed assistant thinking reaches the prompt as
+                        # reasoning_content only on the MLLM path; the text-only
+                        # path in _prepare_chat_messages drops it.
+                        thinking = block.get("thinking", "")
+                        if (
+                            is_mllm
+                            and msg.get("role") == "assistant"
+                            and isinstance(thinking, str)
+                            and thinking
+                        ):
+                            total_tokens += len(tokenizer.encode(thinking))
                         # tool_use input
                         if block.get("input"):
                             total_tokens += len(
@@ -8344,13 +8434,13 @@ Examples:
     )
     parser.add_argument(
         "--default-temperature",
-        type=float,
+        type=make_sampling_default_arg_parser("temperature"),
         default=None,
         help="Default temperature for generation when not specified in request",
     )
     parser.add_argument(
         "--default-top-p",
-        type=float,
+        type=make_sampling_default_arg_parser("top_p"),
         default=None,
         help="Default top_p for generation when not specified in request",
     )
@@ -8372,19 +8462,19 @@ Examples:
     )
     parser.add_argument(
         "--default-min-p",
-        type=float,
+        type=make_sampling_default_arg_parser("min_p"),
         default=None,
         help="Default min_p for generation when not specified in request",
     )
     parser.add_argument(
         "--default-presence-penalty",
-        type=float,
+        type=make_sampling_default_arg_parser("presence_penalty"),
         default=None,
         help="Default presence_penalty for generation when not specified in request",
     )
     parser.add_argument(
         "--default-repetition-penalty",
-        type=float,
+        type=make_sampling_default_arg_parser("repetition_penalty"),
         default=None,
         help=(
             "Default repetition_penalty for generation when not specified in request"
