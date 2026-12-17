@@ -160,9 +160,12 @@ from .audio_limits import (
     validate_tts_input_length,
 )
 from .cli_arg_types import (
+    SAMPLING_LIMITS,
+    check_sampling_value,
     make_auto_or_positive_int_arg_parser,
     make_json_object_arg_parser,
     make_positive_int_arg_parser,
+    make_sampling_default_arg_parser,
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, SimpleEngine
 from .endpoint_model_policies import (
@@ -239,10 +242,30 @@ _FALLBACK_PRESENCE_PENALTY = 0.0
 _FALLBACK_REPETITION_PENALTY = 1.0
 
 
+def _check_request_sampling_value(name: str, value: float) -> float:
+    """Return a client-supplied sampling value, or raise a 400 naming it."""
+    try:
+        return check_sampling_value(name, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_request_sampling(request: BaseModel) -> None:
+    """Reject unusable sampling values before acquiring an engine or streaming.
+
+    Text requests share one batch step, so a value that makes mlx-lm raise there
+    would fail every other request in the batch.
+    """
+    for name in SAMPLING_LIMITS:
+        value = getattr(request, name, None)
+        if value is not None:
+            _check_request_sampling_value(name, value)
+
+
 def _resolve_temperature(request_value: float | None) -> float:
     """Resolve temperature: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("temperature", request_value)
     if _default_temperature is not None:
         return _default_temperature
     return _FALLBACK_TEMPERATURE
@@ -251,7 +274,7 @@ def _resolve_temperature(request_value: float | None) -> float:
 def _resolve_top_p(request_value: float | None) -> float:
     """Resolve top_p: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("top_p", request_value)
     if _default_top_p is not None:
         return _default_top_p
     return _FALLBACK_TOP_P
@@ -269,7 +292,7 @@ def _resolve_top_k(request_value: int | None) -> int:
 def _resolve_min_p(request_value: float | None) -> float:
     """Resolve min_p: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("min_p", request_value)
     if _default_min_p is not None:
         return _default_min_p
     return _FALLBACK_MIN_P
@@ -278,7 +301,7 @@ def _resolve_min_p(request_value: float | None) -> float:
 def _resolve_presence_penalty(request_value: float | None) -> float:
     """Resolve presence_penalty: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("presence_penalty", request_value)
     if _default_presence_penalty is not None:
         return _default_presence_penalty
     return _FALLBACK_PRESENCE_PENALTY
@@ -287,7 +310,7 @@ def _resolve_presence_penalty(request_value: float | None) -> float:
 def _resolve_repetition_penalty(request_value: float | None) -> float:
     """Resolve repetition_penalty: request > CLI default > fallback."""
     if request_value is not None:
-        return request_value
+        return _check_request_sampling_value("repetition_penalty", request_value)
     if _default_repetition_penalty is not None:
         return _default_repetition_penalty
     return _FALLBACK_REPETITION_PENALTY
@@ -5783,6 +5806,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     """Create a text completion."""
     _validate_model_name(request.model)
     effective_max_tokens = _resolve_request_max_tokens(request.max_tokens)
+    _validate_request_sampling(request)
     tracker = _metrics.track_inference("completions", stream=request.stream)
 
     # Handle single prompt or list of prompts
@@ -5980,6 +6004,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     """
     _validate_model_name(request.model)
     effective_max_tokens = _resolve_request_max_tokens(request.max_tokens)
+    _validate_request_sampling(request)
     _raise_if_outlines_response_format_requested(request.response_format)
     await _preflight_response_format_backend(raw_request)
     tracker = _metrics.track_inference("chat_completions", stream=request.stream)
@@ -6222,6 +6247,7 @@ async def create_response(request: ResponsesRequest, raw_request: Request):
             status_code=422,
             detail=_OUTLINES_BACKEND_UNAVAILABLE_DETAIL,
         )
+    _validate_request_sampling(request)
     await _preflight_response_format_backend(raw_request)
     try:
         if request.stream:
@@ -6414,6 +6440,7 @@ async def create_anthropic_message(
 
     _validate_model_name(anthropic_request.model)
     effective_max_tokens = _resolve_request_max_tokens(anthropic_request.max_tokens)
+    _validate_request_sampling(anthropic_request)
 
     # --- Detailed request logging ---
     n_msgs = len(anthropic_request.messages)
@@ -8243,13 +8270,13 @@ Examples:
     )
     parser.add_argument(
         "--default-temperature",
-        type=float,
+        type=make_sampling_default_arg_parser("temperature"),
         default=None,
         help="Default temperature for generation when not specified in request",
     )
     parser.add_argument(
         "--default-top-p",
-        type=float,
+        type=make_sampling_default_arg_parser("top_p"),
         default=None,
         help="Default top_p for generation when not specified in request",
     )
@@ -8271,19 +8298,19 @@ Examples:
     )
     parser.add_argument(
         "--default-min-p",
-        type=float,
+        type=make_sampling_default_arg_parser("min_p"),
         default=None,
         help="Default min_p for generation when not specified in request",
     )
     parser.add_argument(
         "--default-presence-penalty",
-        type=float,
+        type=make_sampling_default_arg_parser("presence_penalty"),
         default=None,
         help="Default presence_penalty for generation when not specified in request",
     )
     parser.add_argument(
         "--default-repetition-penalty",
-        type=float,
+        type=make_sampling_default_arg_parser("repetition_penalty"),
         default=None,
         help=(
             "Default repetition_penalty for generation when not specified in request"
