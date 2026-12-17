@@ -10,6 +10,7 @@ import json
 
 import pytest
 
+import vllm_mlx.api.utils as api_utils
 from vllm_mlx.api.models import ContentPart, ImageUrl, Message
 from vllm_mlx.api.utils import (
     MLLM_PATTERNS,
@@ -267,7 +268,12 @@ class TestIsMllmModelConfigPriority:
         )
         assert is_mllm_model(str(model_dir)) is True
 
-    def test_empty_vision_config_on_causal_lm_is_text_only(self, tmp_path):
+    @pytest.mark.parametrize("supported", [True, False])
+    def test_empty_vision_config_needs_mlx_lm_support_to_be_text_only(
+        self, tmp_path, monkeypatch, supported
+    ):
+        """A model that mlx-lm cannot load keeps going through mlx-vlm."""
+        monkeypatch.setattr(api_utils, "_mlx_lm_supports", lambda _type: supported)
         model_dir = self._write_config(
             tmp_path,
             "lfm3-text",
@@ -277,7 +283,55 @@ class TestIsMllmModelConfigPriority:
                 "vision_config": {},
             },
         )
+        assert is_mllm_model(str(model_dir)) is not supported
+
+    def test_mlx_lm_supports_only_known_model_types(self):
+        pytest.importorskip("mlx_lm.models.cache")
+
+        assert api_utils._mlx_lm_supports("llama") is True
+        assert api_utils._mlx_lm_supports("not_a_model") is False
+        assert api_utils._mlx_lm_supports("../llama") is False
+        assert api_utils._mlx_lm_supports(None) is False
+
+    @pytest.mark.parametrize("video_key", ["video_token_id", "video_token_index"])
+    def test_empty_vision_config_with_video_token_indicates_vlm(
+        self, tmp_path, monkeypatch, video_key
+    ):
+        monkeypatch.setattr(api_utils, "_mlx_lm_supports", lambda _type: True)
+        model_dir = self._write_config(
+            tmp_path,
+            "video-vlm",
+            {
+                "architectures": ["CustomForCausalLM"],
+                "vision_config": {},
+                video_key: 91,
+            },
+        )
+        assert is_mllm_model(str(model_dir)) is True
+
+    @pytest.mark.parametrize("video_key", ["video_token_id", "video_token_index"])
+    def test_null_video_token_is_not_a_vlm_marker(
+        self, tmp_path, monkeypatch, video_key
+    ):
+        monkeypatch.setattr(api_utils, "_mlx_lm_supports", lambda _type: True)
+        model_dir = self._write_config(
+            tmp_path,
+            "text-null-video",
+            {
+                "architectures": ["CustomForCausalLM"],
+                "vision_config": {},
+                video_key: None,
+            },
+        )
         assert is_mllm_model(str(model_dir)) is False
+
+    def test_empty_audio_config_still_indicates_vlm(self, tmp_path):
+        model_dir = self._write_config(
+            tmp_path,
+            "audio",
+            {"architectures": ["CustomForCausalLM"], "audio_config": {}},
+        )
+        assert is_mllm_model(str(model_dir)) is True
 
     def test_empty_vision_config_without_architecture_indicates_vlm(self, tmp_path):
         model_dir = self._write_config(tmp_path, "bare", {"vision_config": {}})
@@ -297,6 +351,14 @@ class TestIsMllmModelConfigPriority:
         model_dir = tmp_path / "Qwen3-VL-7B"
         model_dir.mkdir()
         assert is_mllm_model(str(model_dir)) is True
+
+    def test_unreachable_directory_has_no_config(self, tmp_path, monkeypatch):
+        def deny(_path):
+            raise PermissionError("no access")
+
+        monkeypatch.setattr(api_utils.Path, "is_dir", deny)
+
+        assert _try_read_config_json(str(tmp_path)) is None
 
     def test_malformed_config_falls_back_gracefully(self, tmp_path):
         model_dir = tmp_path / "broken-vl-model"

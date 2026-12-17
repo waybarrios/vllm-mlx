@@ -147,6 +147,7 @@ from .api.utils import (
     SPECIAL_TOKENS_PATTERN,
     clean_output_text,
     extract_multimodal_content,
+    _try_read_config_json,
     is_mllm_model,  # noqa: F401
 )
 from .audio_limits import (
@@ -194,6 +195,7 @@ _model_name: str | None = None
 _model_path: str | None = (
     None  # Actual model path (for cache dir, not affected by --served-model-name)
 )
+_model_is_mllm: bool | None = None  # Loading route resolved by load_model
 _warm_prompts_path: str | None = None  # Path to JSON of prompts to pre-warm at startup
 _default_model_key: str | None = None
 _default_max_tokens: int = 32768
@@ -4064,6 +4066,7 @@ def load_model(
     global _max_request_tokens, _tool_parser_instance, _warm_prompts_path
     global _default_model_key, _auto_unload_idle_seconds, _residency_manager
     global _force_mllm_model, _lazy_load_model, _lifespan_active
+    global _model_is_mllm
 
     _warm_prompts_path = warm_prompts_path
 
@@ -4124,6 +4127,7 @@ def load_model(
     _max_request_tokens = max_request_tokens
     _model_manager = None
     _model_path = model_name
+    _model_is_mllm = force_mllm or is_mllm_model(model_path or model_name)
     _model_name = served_model_name or model_name
     _default_model_key = "default"
     _force_mllm_model = force_mllm
@@ -4269,6 +4273,7 @@ def load_model_registry(
 ) -> None:
     """Load a registry-backed model manager from YAML configuration."""
     global _engine, _model_manager, _model_name, _model_path, _default_max_tokens
+    global _model_is_mllm
 
     manager_config, registry = load_registry_config(
         config_path,
@@ -4277,6 +4282,7 @@ def load_model_registry(
     )
     _engine = None
     _model_path = None
+    _model_is_mllm = None
     _model_name = None
     _default_max_tokens = defaults.max_tokens
     _model_manager = ModelManager(manager_config, registry, defaults)
@@ -4355,11 +4361,18 @@ async def health():
         "model_type": (
             "mllm"
             if (_engine and _engine.is_mllm)
+            or (_model_manager is not None and _model_manager.is_mllm)
             or _force_mllm_model
             or (
                 _engine is None
                 and (_model_path or _model_name)
-                and is_mllm_model(_model_path or _model_name)
+                and (
+                    # The checkpoint decides. Without it, keep the startup route.
+                    is_mllm_model(_model_path or _model_name)
+                    if _model_is_mllm is None
+                    or _try_read_config_json(_model_path or _model_name)
+                    else _model_is_mllm
+                )
             )
             else "llm"
         ),

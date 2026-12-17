@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from contextlib import suppress
 from types import SimpleNamespace
@@ -47,6 +48,7 @@ def restore_server_globals():
         "_engine",
         "_model_name",
         "_model_path",
+        "_model_is_mllm",
         "_default_model_key",
         "_default_max_tokens",
         "_default_timeout",
@@ -83,6 +85,7 @@ def restore_server_globals():
         "_engine": None,
         "_model_name": None,
         "_model_path": None,
+        "_model_is_mllm": None,
         "_default_model_key": None,
         "_force_mllm_model": None,
         "_residency_manager": None,
@@ -351,6 +354,82 @@ class TestLifecycleStatusEndpoints:
         payload = await srv.health()
 
         assert payload["model_type"] == "mllm"
+
+    @pytest.mark.anyio
+    async def test_health_uses_resolved_snapshot_for_unloaded_text_model(
+        self, tmp_path
+    ):
+        """Unloaded health should agree with the route taken from config.json."""
+        import vllm_mlx.server as srv
+        from vllm_mlx.api.utils import resolve_mllm_route
+
+        repo_id = "mlx-community/gemma-3-text-4bit"
+        (tmp_path / "config.json").write_text(
+            json.dumps({"architectures": ["Gemma3ForCausalLM"]})
+        )
+        route = resolve_mllm_route(repo_id, tmp_path)
+        assert route.is_mllm is False
+
+        srv.load_model(
+            repo_id,
+            model_path=str(tmp_path),
+            force_mllm=route.is_mllm,
+            lazy_load_model=True,
+        )
+
+        # The route was chosen at startup, so a missing cache must not change it.
+        (tmp_path / "config.json").unlink()
+        payload = await srv.health()
+
+        assert payload["model_loaded"] is False
+        assert payload["model_type"] == "llm"
+
+    @pytest.mark.anyio
+    async def test_health_sees_a_checkpoint_that_appears_after_startup(self, tmp_path):
+        import vllm_mlx.server as srv
+
+        checkpoint = tmp_path / "current"
+        srv.load_model(str(checkpoint), lazy_load_model=True)
+        assert (await srv.health())["model_type"] == "llm"
+
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(
+            json.dumps({"architectures": ["Qwen3VLForConditionalGeneration"]})
+        )
+
+        assert (await srv.health())["model_type"] == "mllm"
+
+    @pytest.mark.parametrize(
+        "names, expected",
+        [
+            (["vision"], "mllm"),
+            (["vision", "other-vision"], "mllm"),
+            (["text", "vision"], "llm"),
+        ],
+    )
+    @pytest.mark.anyio
+    async def test_health_reports_the_type_of_a_registry_model(
+        self, monkeypatch, names, expected
+    ):
+        """Models of both kinds have no single type to report."""
+        import vllm_mlx.server as srv
+        from vllm_mlx.model_registry import (
+            RegisteredModel,
+            ModelManager,
+            RegistryManagerConfig,
+        )
+
+        registry = {
+            name: RegisteredModel(name=name, source=name, force_mllm=name != "text")
+            for name in names
+        }
+        manager = ModelManager(
+            RegistryManagerConfig(memory_budget_bytes=0, policy="wait"), registry, None
+        )
+        monkeypatch.setattr(srv, "_engine", None)
+        monkeypatch.setattr(srv, "_model_manager", manager)
+
+        assert (await srv.health())["model_type"] == expected
 
 
 class TestCompletionStreamingRelease:
