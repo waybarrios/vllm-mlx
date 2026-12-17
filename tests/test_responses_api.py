@@ -542,6 +542,285 @@ class TestResponsesEndpoint:
         assert messages[1]["role"] == "user"
         assert engine.chat.call_args.kwargs["tools"][0]["type"] == "function"
 
+    @staticmethod
+    def _post_content(client, content, *, stream=False, **item):
+        return client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": [{"role": "user", "content": content, **item}],
+                "stream": stream,
+            },
+        )
+
+    @staticmethod
+    def _engine_call(engine, stream):
+        return engine._stream_calls[0] if stream else engine.chat.call_args.kwargs
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("item", [{"type": "message"}, {}])
+    @pytest.mark.parametrize(
+        "url", ["data:image/png;base64,aGk=", "https://example.com/cat.png"]
+    )
+    def test_input_image_reaches_the_engine_like_in_chat(
+        self, client, monkeypatch, url, item, stream
+    ):
+        import vllm_mlx.server as srv
+
+        monkeypatch.setattr(srv, "_validate_url_safety", lambda url: None)
+        engine = _mock_engine(_output("A cat"))
+        engine.is_mllm = True
+        engine._stream_outputs = [_stream_output("A cat", finish_reason="stop")]
+        srv._engine = engine
+
+        resp = self._post_content(
+            client,
+            [
+                {"type": "input_text", "text": "Before"},
+                {"type": "input_image", "image_url": url, "detail": "high"},
+                {"type": "input_image", "image_url": url},
+                {"type": "input_text", "text": "After"},
+            ],
+            stream=stream,
+            **item,
+        )
+
+        assert resp.status_code == 200
+        assert self._engine_call(engine, stream)["messages"] == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Before"},
+                    {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+                    {"type": "image_url", "image_url": {"url": url}},
+                    {"type": "text", "text": "After"},
+                ],
+            }
+        ]
+
+    def test_input_image_is_kept_for_previous_response_id(self, client):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("A cat"), _output("Black"))
+        engine.is_mllm = True
+        srv._engine = engine
+        url = "data:image/png;base64,aGk="
+        first = self._post_content(client, [{"type": "input_image", "image_url": url}])
+
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "What color?",
+                "previous_response_id": first.json()["id"],
+            },
+        )
+
+        assert resp.status_code == 200
+        messages = engine.chat.call_args.kwargs["messages"]
+        assert messages[0]["content"] == [
+            {"type": "image_url", "image_url": {"url": url}}
+        ]
+        assert [m["content"] for m in messages[1:]] == ["A cat", "What color?"]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_unsafe_input_image_url_is_rejected(self, client, stream):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("A cat"))
+        engine.is_mllm = True
+        srv._engine = engine
+        url = "http://127.0.0.1/cat.png"
+
+        resp = self._post_content(
+            client, [{"type": "input_image", "image_url": url}], stream=stream
+        )
+        chat = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "image_url", "image_url": {"url": url}}],
+                    }
+                ],
+            },
+        )
+
+        assert resp.status_code == 400
+        assert resp.json() == chat.json()
+        assert not engine.chat.called and not engine._stream_calls
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_input_image_on_a_text_model_is_rejected(self, client, stream):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("A cat"))
+        engine.is_mllm = False
+        srv._engine = engine
+
+        resp = self._post_content(
+            client,
+            [{"type": "input_image", "image_url": "data:image/png;base64,aGk="}],
+            stream=stream,
+        )
+
+        assert resp.status_code == 400
+        assert "does not support image input" in resp.json()["detail"]
+        assert not engine.chat.called and not engine._stream_calls
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "role, part, detail",
+        [
+            ("user", {"type": "input_file", "file_data": "aGk="}, "input_file"),
+            ("user", {"type": "input_audio", "input_audio": {}}, "input_audio"),
+            ("user", {"type": "input_image", "file_id": "file_1"}, "image_url"),
+            ("user", {"type": "input_image", "image_url": ""}, "image_url"),
+            (
+                "developer",
+                {"type": "input_image", "image_url": "data:image/png;base64,aGk="},
+                "system",
+            ),
+        ],
+    )
+    def test_content_the_server_cannot_use_is_rejected(
+        self, client, role, part, detail, stream
+    ):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("Hi"))
+        srv._engine = engine
+
+        resp = self._post_content(
+            client,
+            [{"type": "input_text", "text": "Read this"}, part],
+            stream=stream,
+            role=role,
+        )
+
+        assert resp.status_code == 400
+        assert detail in resp.json()["detail"]
+        assert not engine.chat.called and not engine._stream_calls
+
+    def test_function_call_output_parts(self, client):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("Done"))
+        srv._engine = engine
+
+        def post(output):
+            return client.post(
+                "/v1/responses",
+                json={
+                    "model": "test-model",
+                    "input": [
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_1",
+                            "output": output,
+                        }
+                    ],
+                },
+            )
+
+        text = {"type": "input_text", "text": "/tmp/work"}
+        image = {"type": "input_image", "image_url": "data:image/png;base64,aGk="}
+        assert post([text]).status_code == 200
+        assert engine.chat.call_args.kwargs["messages"] == [
+            {"role": "user", "content": "[Tool Result (call_1)]: /tmp/work"}
+        ]
+        rejected = post([text, image])
+        assert rejected.status_code == 400
+        assert "tool" in rejected.json()["detail"]
+        assert post({"path": "/tmp/work"}).status_code == 400
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "tool_choice, tools, instruction",
+        [
+            ("auto", ["shell", "search"], None),
+            ("none", None, None),
+            ("required", ["shell", "search"], "at least one of the available tools"),
+            ({"type": "function", "name": "search"}, ["search"], "`search`"),
+            (
+                {"type": "function", "function": {"name": "search"}},
+                ["search"],
+                "`search`",
+            ),
+        ],
+    )
+    def test_tool_choice_is_applied_like_in_chat(
+        self, client, tool_choice, tools, instruction, stream
+    ):
+        import vllm_mlx.server as srv
+
+        call = '<tool_call>{"name":"search","arguments":{}}</tool_call>'
+        engine = _mock_engine(_output(call))
+        engine.is_mllm = False
+        engine._stream_outputs = [_stream_output(call, finish_reason="stop")]
+        srv._engine = engine
+
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Find it",
+                "stream": stream,
+                "tool_choice": tool_choice,
+                "tools": [
+                    {"type": "function", "name": name} for name in ("shell", "search")
+                ],
+            },
+        )
+
+        assert resp.status_code == 200
+        kwargs = self._engine_call(engine, stream)
+        sent = kwargs.get("tools")
+        assert (sent and [tool["function"]["name"] for tool in sent]) == tools
+        *system, user = kwargs["messages"]
+        assert user == {"role": "user", "content": "Find it"}
+        if instruction:
+            assert instruction in system[0]["content"]
+        else:
+            assert system == []
+        assert kwargs.get("enable_thinking") is (
+            False if isinstance(tool_choice, dict) else None
+        )
+        body = _parse_sse_events(resp.text)[-1][1]["response"] if stream else None
+        body = body or resp.json()
+        assert body["tool_choice"] == tool_choice
+        assert [item["type"] for item in body["output"]] == [
+            "message" if tool_choice == "none" else "function_call"
+        ]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("tools", [[], [{"type": "function", "name": "shell"}]])
+    @pytest.mark.parametrize("choice", [{"name": "missing"}, {}])
+    def test_tool_choice_for_an_unknown_function_is_rejected(
+        self, client, choice, tools, stream
+    ):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("Hi"))
+        srv._engine = engine
+
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Find it",
+                "stream": stream,
+                "tool_choice": {"type": "function", **choice},
+                "tools": tools,
+            },
+        )
+
+        assert resp.status_code == 400
+        assert "not found in tools" in resp.json()["detail"]
+        assert not engine.chat.called and not engine._stream_calls
+
     def test_function_call_response_item(self, client):
         import vllm_mlx.server as srv
 
@@ -627,6 +906,116 @@ class TestResponsesEndpoint:
         assert third.status_code == 200
         assert list(srv._responses_store) == [second.json()["id"], third.json()["id"]]
         assert first.json()["id"] not in srv._responses_store
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_responses_store_is_bounded_by_size(self, client, monkeypatch, stream):
+        import vllm_mlx.server as srv
+
+        monkeypatch.setattr(srv, "_RESPONSES_STORE_MAX_BYTES", 10_000)
+        engine = _mock_engine(*[_output("Ok") for _ in range(4)])
+        engine._stream_outputs = [_stream_output("Ok", finish_reason="stop")]
+        srv._engine = engine
+
+        def post(size, **kwargs):
+            url = "data:image/png;base64," + "A" * size
+            resp = client.post(
+                "/v1/responses",
+                json={
+                    "model": "test-model",
+                    "stream": stream,
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "input_image", "image_url": url}],
+                        }
+                    ],
+                    **kwargs,
+                },
+            )
+            if not stream:
+                return resp.status_code, resp.json()
+            event_type, payload = _parse_sse_events(resp.text)[-1]
+            assert event_type == "response.completed"
+            return resp.status_code, payload["response"]
+
+        ids = []
+        for size in (4_000, 4_000, 4_000, 20_000):
+            status, body = post(size)
+            assert status == 200
+            assert body["status"] == "completed"
+            assert body["output_text"] == "Ok"
+            ids.append(body["id"])
+
+        # The third evicts the first. The last does not fit, so it evicts nothing.
+        assert list(srv._responses_store) == ids[1:3]
+        missing = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "And?",
+                "stream": stream,
+                "previous_response_id": ids[3],
+            },
+        )
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == f"Previous response `{ids[3]}` not found"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_history_evicted_during_generation_is_still_stored(self, client, stream):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("First"))
+        srv._engine = engine
+        first = client.post(
+            "/v1/responses", json={"model": "test-model", "input": "One"}
+        ).json()["id"]
+
+        async def chat(**_kwargs):
+            srv._responses_store.clear()
+            return _output("Second")
+
+        async def stream_chat(**_kwargs):
+            srv._responses_store.clear()
+            yield _stream_output("Second", finish_reason="stop")
+
+        engine.chat = chat
+        engine.stream_chat = stream_chat
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Two",
+                "stream": stream,
+                "previous_response_id": first,
+            },
+        )
+
+        assert resp.status_code == 200
+        if stream:
+            assert _parse_sse_events(resp.text)[-1][0] == "response.completed"
+        (stored,) = srv._responses_store.values()
+        assert [message["content"] for message in stored["messages"]] == [
+            "One",
+            "First",
+            "Two",
+            "Second",
+        ]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_unknown_model_returns_404(self, client, stream):
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("Hi"))
+        srv._engine = engine
+
+        resp = client.post(
+            "/v1/responses",
+            json={"model": "missing", "input": "Hello", "stream": stream},
+        )
+
+        assert resp.status_code == 404
+        assert "`missing` does not exist" in resp.json()["detail"]
+        assert not engine.chat.called and not engine._stream_calls
 
     def test_streaming_response_returns_sse_events(self, client):
         import vllm_mlx.server as srv

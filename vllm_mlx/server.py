@@ -151,6 +151,7 @@ from .api.utils import (
     clean_output_text,
     extract_multimodal_content,
     _try_read_config_json,
+    has_media_content,
     is_mllm_model,  # noqa: F401
 )
 from .audio_limits import (
@@ -386,9 +387,12 @@ class PreparedChatInvocation:
 def _prepare_chat_messages(
     engine: BaseEngine,
     request_messages: Sequence[Message | dict],
+    *,
+    validate_remote_media: bool = True,
 ) -> tuple[list[dict], list, list, list, bool]:
     """Normalize messages and collect media once for both stream/non-stream paths."""
-    _validate_remote_media_urls(request_messages)
+    if validate_remote_media:
+        _validate_remote_media_urls(request_messages)
 
     is_mllm = bool(getattr(engine, "is_mllm", False))
     preserve_native = bool(getattr(engine, "preserve_native_tool_format", False))
@@ -1200,6 +1204,9 @@ _tool_call_parser: str | None = None  # Parser name: auto, mistral, qwen, llama,
 _tool_parser_instance = None  # Instantiated parser
 _responses_store: OrderedDict[str, dict] = OrderedDict()
 _RESPONSES_STORE_MAX_SIZE: int = 1000
+# Stored messages keep base64 images of up to 30 MB each, and every follow-up
+# stores its whole history, so the number of responses does not bound the memory.
+_RESPONSES_STORE_MAX_BYTES: int = 256 * 1024 * 1024
 
 # Pattern to strip leaked tool call markup from content output.
 # Safety net: the tool parser should consume these, but if it doesn't
@@ -2707,6 +2714,80 @@ def _response_content_to_text(content) -> str:
     return "\n".join(part for part in text_parts if part)
 
 
+def _response_content_to_chat_content(content, role: str) -> str | list[dict]:
+    """Convert Responses content to chat content, keeping user images in order.
+
+    A part that cannot be used is an error, so the model never answers without it.
+    """
+    if content is None or isinstance(content, str):
+        return content or ""
+    if not isinstance(content, list):
+        raise HTTPException(
+            status_code=400,
+            detail="Responses content must be a string or a list of content parts",
+        )
+
+    parts: list[dict] = []
+    has_image = False
+    for part in content:
+        part_type = part.get("type") if isinstance(part, dict) else None
+        if part_type in {"text", "input_text", "output_text"}:
+            if part.get("text"):
+                parts.append({"type": "text", "text": part["text"]})
+            continue
+        if part_type != "input_image":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Responses content type {part_type!r} is not supported on this backend",
+            )
+        if role in {"system", "tool"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Responses input_image is not supported in {role} content",
+            )
+        url = part.get("image_url")
+        if not url or not isinstance(url, str):
+            raise HTTPException(
+                status_code=400,
+                detail="Responses input_image requires image_url, a URL or a data URL",
+            )
+        image_url = {"url": url}
+        if part.get("detail"):
+            image_url["detail"] = part["detail"]
+        parts.append({"type": "image_url", "image_url": image_url})
+        has_image = True
+    return parts if has_image else _response_content_to_text(content)
+
+
+def _responses_tool_choice_to_chat(
+    tool_choice: str | dict | None, tools: list[dict] | None
+) -> str | dict | None:
+    """Convert a named function to the chat form and check that it is declared."""
+    if not isinstance(tool_choice, dict) or tool_choice.get("type") != "function":
+        return tool_choice
+    name = tool_choice.get("name") or _get_forced_tool_name(tool_choice)
+    available = [_tool_name(tool) for tool in tools or []]
+    if name not in available:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"tool_choice function '{name}' not found in tools. "
+                f"Available: {available}"
+            ),
+        )
+    return {"type": "function", "function": {"name": name}}
+
+
+def _validate_responses_media(messages: list[Message]) -> None:
+    """Reject images that the model cannot see or that the server must not fetch."""
+    if has_media_content(messages) and not getattr(get_engine(), "is_mllm", False):
+        raise HTTPException(
+            status_code=400,
+            detail="The loaded model does not support image input",
+        )
+    _validate_remote_media_urls(messages)
+
+
 def _responses_tools_to_chat_tools(
     tools: list[ResponseFunctionTool | dict],
 ) -> tuple[list[dict] | None, list[str]]:
@@ -2772,7 +2853,8 @@ def _responses_input_to_chat_messages(request: ResponsesRequest) -> list[dict]:
 
     for item in request.input:
         if isinstance(item, dict):
-            item_type = item.get("type", "")
+            # The type is optional for messages.
+            item_type = item.get("type") or ("message" if "role" in item else "")
             if item_type == "message":
                 role = item.get("role", "user")
                 if role == "developer":
@@ -2780,7 +2862,9 @@ def _responses_input_to_chat_messages(request: ResponsesRequest) -> list[dict]:
                 messages.append(
                     {
                         "role": role,
-                        "content": _response_content_to_text(item.get("content")),
+                        "content": _response_content_to_chat_content(
+                            item.get("content"), role
+                        ),
                     }
                 )
             elif item_type == "function_call":
@@ -2807,7 +2891,9 @@ def _responses_input_to_chat_messages(request: ResponsesRequest) -> list[dict]:
                     {
                         "role": "tool",
                         "tool_call_id": item.get("call_id", ""),
-                        "content": item.get("output", ""),
+                        "content": _response_content_to_chat_content(
+                            item.get("output", ""), "tool"
+                        ),
                     }
                 )
             elif item_type == "reasoning":
@@ -2950,7 +3036,7 @@ def _responses_request_to_chat_request(
             "max_tokens": request.max_output_tokens,
             "stream": False,
             "tools": tools,
-            "tool_choice": request.tool_choice,
+            "tool_choice": _responses_tool_choice_to_chat(request.tool_choice, tools),
             "chat_template_kwargs": request.chat_template_kwargs,
         }
     )
@@ -3070,6 +3156,25 @@ def _build_response_object(
     return response
 
 
+def _store_response(response: ResponseObject, messages: list[dict]) -> None:
+    """Keep a response for ``previous_response_id``, evicting the oldest first."""
+    size = len(json.dumps(messages)) + len(response.model_dump_json())
+    if size > _RESPONSES_STORE_MAX_BYTES:
+        logger.warning("Response %s is too large to store: %d bytes", response.id, size)
+        return
+    _responses_store[response.id] = {
+        "messages": copy.deepcopy(messages),
+        "response": response.model_copy(deep=True),
+        "size": size,
+    }
+    while (
+        len(_responses_store) > _RESPONSES_STORE_MAX_SIZE
+        or sum(entry["size"] for entry in _responses_store.values())
+        > _RESPONSES_STORE_MAX_BYTES
+    ):
+        _responses_store.popitem(last=False)
+
+
 def _prepare_responses_request(
     request: ResponsesRequest,
     *,
@@ -3089,13 +3194,18 @@ def _prepare_responses_request(
         )
 
     if validate_remote_media:
-        _validate_remote_media_urls(chat_request.messages)
+        _validate_responses_media(chat_request.messages)
 
-    messages, images, videos, audios = extract_multimodal_content(
-        chat_request.messages,
-        preserve_native_format=engine.preserve_native_tool_format,
-    )
-    messages = canonicalize_system_messages(messages)
+    if has_media_content(chat_request.messages):
+        messages, images, videos, _, _ = _prepare_chat_messages(
+            engine, chat_request.messages, validate_remote_media=False
+        )
+    else:
+        messages, images, videos, _ = extract_multimodal_content(
+            chat_request.messages,
+            preserve_native_format=engine.preserve_native_tool_format,
+        )
+        messages = canonicalize_system_messages(messages)
 
     chat_kwargs: ChatGenerationKwargs = {
         "max_tokens": chat_request.max_tokens or _default_max_tokens,
@@ -3107,8 +3217,14 @@ def _prepare_responses_request(
     )
     if resolved_chat_template_kwargs:
         chat_kwargs["chat_template_kwargs"] = resolved_chat_template_kwargs
-    if request.tools:
-        chat_kwargs["tools"] = convert_tools_for_template(chat_request.tools)
+    if chat_request.tools and chat_request.tool_choice != "none":
+        template_tools, messages = _apply_forced_tool_choice(
+            chat_request.tool_choice,
+            convert_tools_for_template(chat_request.tools),
+            messages,
+            chat_kwargs,
+        )
+        chat_kwargs["tools"] = template_tools
     if images:
         chat_kwargs["images"] = images
     if videos:
@@ -3130,6 +3246,8 @@ async def _run_responses_request(
 ) -> tuple[ResponseObject | None, list[dict]]:
     """Execute a Responses API request against the backend chat engine."""
     engine, chat_request, messages, chat_kwargs = _prepare_responses_request(request)
+    # Read now: the previous response can be evicted during generation.
+    persisted_messages = _responses_request_to_persisted_messages(request)
 
     timeout = _default_timeout
     output = await _wait_with_disconnect(
@@ -3169,15 +3287,9 @@ async def _run_responses_request(
         finish_reason=output.finish_reason,
     )
 
-    persisted_messages = _responses_request_to_persisted_messages(request)
     persisted_messages.extend(_response_output_items_to_chat_messages(output_items))
     if request.store:
-        _responses_store[response_object.id] = {
-            "messages": copy.deepcopy(persisted_messages),
-            "response": response_object.model_copy(deep=True),
-        }
-        while len(_responses_store) > _RESPONSES_STORE_MAX_SIZE:
-            _responses_store.popitem(last=False)
+        _store_response(response_object, persisted_messages)
 
     return response_object, persisted_messages
 
@@ -3188,6 +3300,8 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         request
     )
     tool_request_context = chat_request.model_dump()
+    # Read now: the previous response can be evicted during generation.
+    persisted_messages = _responses_request_to_persisted_messages(request)
 
     response_id = _new_response_item_id("resp")
     sequence = 1
@@ -3672,14 +3786,8 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
     )
 
     if request.store and last_output is not None:
-        persisted_messages = _responses_request_to_persisted_messages(request)
         persisted_messages.extend(_response_output_items_to_chat_messages(output_items))
-        _responses_store[response_object.id] = {
-            "messages": copy.deepcopy(persisted_messages),
-            "response": response_object.model_copy(deep=True),
-        }
-        while len(_responses_store) > _RESPONSES_STORE_MAX_SIZE:
-            _responses_store.popitem(last=False)
+        _store_response(response_object, persisted_messages)
 
     yield _responses_sse_event(
         "response.completed",
@@ -6352,8 +6460,9 @@ async def create_response(request: ResponsesRequest, raw_request: Request):
     await _preflight_response_format_backend(raw_request)
     try:
         if request.stream:
+            _validate_model_name(request.model)
             chat_request = _responses_request_to_chat_request(request)
-            _validate_remote_media_urls(chat_request.messages)
+            _validate_responses_media(chat_request.messages)
             return StreamingResponse(
                 _disconnect_guard(_stream_responses_request(request), raw_request),
                 media_type="text/event-stream",
