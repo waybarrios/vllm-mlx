@@ -22,6 +22,7 @@ from vllm_mlx.tool_parsers import (
     ToolParserManager,
     xLAMToolParser,
 )
+from vllm_mlx.tool_parsers.deepseek_v4_tool_parser import TOOL_CALLS_START
 
 
 class TestToolParserManager:
@@ -1232,6 +1233,139 @@ class TestAutoToolParser:
 
         assert arguments is not None
         assert json.loads(arguments) == {"limit": 5, "filters": {"lang": "ar"}}
+
+    @pytest.mark.parametrize("mode", ["complete", "streaming", "finalize"])
+    def test_nemotron_declared_strings_preserve_parameter_text(self, parser, mode):
+        strings = {
+            "zip": "10001",
+            "flag": "true",
+            "code": "007",
+            "decimal": "1.0",
+            "exponent": "1e5",
+            "literal": ' "text" ',
+        }
+        properties = {key: {"type": "string"} for key in strings}
+        properties["count"] = {"type": "integer"}
+        request = {
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search",
+                        "parameters": {"properties": properties},
+                    },
+                }
+            ]
+        }
+        prefix = (
+            "<tool_call><function=search>"
+            + "".join(
+                f"<parameter={key}>\n{value}\n</parameter>"
+                for key, value in strings.items()
+            )
+            + "<parameter=count>3</parameter><parameter=extra>"
+        )
+        # A literal DSML opener is held until finalization can release it.
+        extra = TOOL_CALLS_START if mode == "finalize" else "[true, null]"
+        suffix = f"{extra}</parameter></function></tool_call>"
+
+        if mode == "complete":
+            result = parser.extract_tool_calls(prefix + suffix, request)
+            arguments = result.tool_calls[0]["arguments"]
+        else:
+            parser.extract_tool_calls_streaming("", prefix, prefix, request=request)
+            result = parser.extract_tool_calls_streaming(
+                prefix, prefix + suffix, suffix, request=request
+            )
+            if mode == "finalize":
+                result = parser.finalize_streaming(prefix + suffix)
+            arguments = result["tool_calls"][0]["function"]["arguments"]
+
+        assert json.loads(arguments) == {
+            **strings,
+            "count": 3,
+            "extra": extra if mode == "finalize" else [True, None],
+        }
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"type": ["string", "null"]},
+            {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            {"oneOf": [{"type": "null"}, {"type": "string"}]},
+            {"anyOf": [{"$ref": "#/$defs/Zip"}, {"type": "null"}]},
+            {"allOf": [{"type": ["string", "null"]}]},
+        ],
+    )
+    @pytest.mark.parametrize(
+        "text, expected", [("10001", "10001"), ("true", "true"), ("null", None)]
+    )
+    def test_nemotron_optional_string_keeps_its_text(
+        self, parser, schema, text, expected
+    ):
+        """Optional strings stay text, and only a bare null means no value."""
+        parameters = {
+            "properties": {"zip": schema},
+            "$defs": {"Zip": {"type": "string", "enum": ["10001", "true"]}},
+        }
+        function = {"name": "f", "parameters": parameters}
+        result = parser.extract_tool_calls(
+            f"<tool_call>\n<function=f>\n<parameter=zip>\n{text}\n</parameter>\n"
+            "</function>\n</tool_call>",
+            {"tools": [{"type": "function", "function": function}]},
+        )
+
+        assert json.loads(result.tool_calls[0]["arguments"]) == {"zip": expected}
+
+    @pytest.mark.parametrize(
+        "schema, text, expected",
+        [
+            ({"type": "string"}, "\n", "\n"),
+            ({"type": "string"}, "\n\n", ""),
+            ({"type": "string"}, "", ""),
+            ({"enum": ["3.9", "3.10"]}, "3.10", "3.10"),
+            ({"const": "007"}, "007", "007"),
+            ({"enum": [1, 2]}, "2", 2),
+            ({"type": "object"}, "\n  Infinity\n", "Infinity"),
+            # A reference that points to itself must not loop forever.
+            ({"$ref": "#/properties/p"}, "7", 7),
+        ],
+    )
+    def test_nemotron_parameter_edge_values(self, parser, schema, text, expected):
+        function = {"name": "f", "parameters": {"properties": {"p": schema}}}
+        result = parser.extract_tool_calls(
+            f"<tool_call><function=f><parameter=p>{text}</parameter>"
+            "</function></tool_call>",
+            {"tools": [{"type": "function", "function": function}]},
+        )
+
+        assert json.loads(result.tool_calls[0]["arguments"]) == {"p": expected}
+
+    def test_nemotron_schema_behind_a_reference_keeps_strings(self, parser):
+        parameters = {
+            "$ref": "#/$defs/Args",
+            "$defs": {"Args": {"properties": {"zip": {"type": "string"}}}},
+        }
+        function = {"name": "f", "parameters": parameters}
+        result = parser.extract_tool_calls(
+            "<tool_call><function=f><parameter=zip>10001</parameter>"
+            "</function></tool_call>",
+            {"tools": [{"type": "function", "function": function}]},
+        )
+
+        assert json.loads(result.tool_calls[0]["arguments"]) == {"zip": "10001"}
+
+    @pytest.mark.parametrize(
+        "value", ["NaN", "Infinity", "-Infinity", '{"a": [1, NaN]}', "[1e999]"]
+    )
+    def test_nemotron_keeps_nonfinite_parameter_as_text(self, parser, value):
+        result = parser.extract_tool_calls(
+            "<tool_call><function=search>"
+            f"<parameter=options>{value}</parameter>"
+            "</function></tool_call>"
+        )
+
+        assert json.loads(result.tool_calls[0]["arguments"]) == {"options": value}
 
     @staticmethod
     def _stream_calls(parser, chunks):

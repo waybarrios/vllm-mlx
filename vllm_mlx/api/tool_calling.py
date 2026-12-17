@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple, TypeAlias, Union
 
 from jsonschema import validate, ValidationError
 
+from ..tool_parsers.auto_tool_parser import parse_nemotron_parameters
 from .models import FunctionCall, ResponseFormat, ToolCall
 
 _JSONValue: TypeAlias = Union[
@@ -230,24 +231,14 @@ def parse_tool_calls(
     nemotron_matches = re.findall(nemotron_pattern, text, re.DOTALL)
 
     for name, params_block in nemotron_matches:
-        # Parse parameters from <parameter=name>value</parameter> format
-        param_pattern = r"<parameter=([^>]+)>\s*(.*?)\s*</parameter>"
-        params = re.findall(param_pattern, params_block, re.DOTALL)
-        arguments = {}
-        for p_name, p_value in params:
-            val = p_value.strip()
-            try:
-                arguments[p_name.strip()] = json.loads(val)
-            except (json.JSONDecodeError, ValueError):
-                arguments[p_name.strip()] = val
+        name = name.strip()
+        arguments = parse_nemotron_parameters(name, params_block, request)
 
         tool_calls.append(
             ToolCall(
                 id=f"call_{uuid.uuid4().hex[:8]}",
                 type="function",
-                function=FunctionCall(
-                    name=name.strip(), arguments=json.dumps(arguments)
-                ),
+                function=FunctionCall(name=name, arguments=json.dumps(arguments)),
             )
         )
 
