@@ -32,6 +32,11 @@ Degenerate cycling:
 
 import re
 
+from ..tool_parsers.gemma4_tool_parser import (
+    TOOL_CALL_END,
+    TOOL_CALL_START,
+    split_tool_call_text,
+)
 from .base import DeltaMessage
 from .think_parser import BaseThinkingReasoningParser
 
@@ -43,13 +48,16 @@ _RESPONSE_MARKER = "<|channel>response"
 # held back until the label completes, instead of leaking 'th', 'tho', etc.
 # into the reasoning output.
 _THOUGHT_MARKER = "<|channel>thought"
+_CHANNEL_MARKER_RE = re.compile(r"<\|channel>(?:thought|response)?|<channel\|>")
+_CHANNEL_HEADERS_RE = re.compile(r"(?:\n?<\|channel>(?:thought|response)\b\n?)+")
 # A thought channel written WITHOUT its opening <|channel>. With thinking
 # off the template ends the prompt with an empty <|channel>thought\n<channel|>,
 # and Gemma 4 sometimes writes it again as plain "thought" + "\n" + <channel|>.
-_ORPHAN_HEAD_RE = re.compile(r"\s*thought(?:\n|$)")
+_ORPHAN_HEAD_RE = re.compile(r"\s*thought(?:[ \t]*\n|$)")
 # The label echoed before a bare <channel|>, possibly glued to junk the model
 # wrote first (" enoughthought", "://thought").
 _ORPHAN_TAIL_RE = re.compile(r"thought[ \t]*\n?$")
+_ECHOED_LABEL_RE = re.compile(r"thought[ \t]*\n{0,2}<channel\|>")
 
 
 def _strip_channel_tokens(text: str) -> str:
@@ -58,6 +66,8 @@ def _strip_channel_tokens(text: str) -> str:
     Handles degenerate model output with multiple thought/response cycles
     by stripping all protocol tokens, leaving only the actual text content.
     """
+    # Keep the text of separate channels on its own lines
+    text = _CHANNEL_HEADERS_RE.sub("\n", text)
     # Remove special tokens
     text = text.replace("<channel|>", "")
     text = text.replace("<|channel>", "")
@@ -148,6 +158,10 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         self._orphan_head: str | None = None
         self._orphan_text: str = ""
         self._content_emitted: bool = False
+        # Calls found in an orphan thought. Fallback forms can be a draft, so
+        # they wait until the end and only count when no answer follows.
+        self._recovered_call: str = ""
+        self._possible_call: str = ""
 
     def reset_state(self, implicit_mode: bool = False):  # noqa: ARG002
         super().reset_state()
@@ -157,6 +171,8 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         self._orphan_head = None
         self._orphan_text = ""
         self._content_emitted = False
+        self._recovered_call = ""
+        self._possible_call = ""
 
     def _trailing_partial_marker_len(self, text: str) -> int:
         """
@@ -188,8 +204,10 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
             if max_len == 0 or self.end_token.startswith(text[-max_len:]):
                 label_end = len(text) - max_len
                 label_start = text.rfind(_THOUGHT_PREFIX, 0, label_end)
-                if label_start >= 0 and _ORPHAN_TAIL_RE.match(
-                    text, label_start, label_end
+                if (
+                    label_start >= 0
+                    and not text.endswith(self.start_token, 0, label_start)
+                    and _ORPHAN_TAIL_RE.match(text, label_start, label_end)
                 ):
                     return len(text) - label_start
             if max_len == 0 and self.start_token not in text:
@@ -221,6 +239,8 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         if self._phase == "content":
             if not self._content_seen:
                 pending = self._strip_content_prefix(pending, complete=True)
+            if not self._content_emitted and not pending.strip():
+                pending = self._possible_call
             return DeltaMessage(content=pending) if pending else None
         if not pending:
             return None
@@ -228,6 +248,22 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
             # No channel opened: the held-back text was ordinary content
             return DeltaMessage(content=pending)
         return DeltaMessage(reasoning=pending)
+
+    @staticmethod
+    def _split_reopened_thought(content: str) -> tuple[str, str]:
+        """Take a thought that opened after the reply had started out of it.
+
+        It only ends at a response marker, or never when the output was cut.
+        """
+        before, marker, rest = content.rpartition(_THOUGHT_MARKER)
+        if not marker:
+            return "", content
+        thought, _, reply = rest.partition(_RESPONSE_MARKER)
+        call = thought.find(TOOL_CALL_START)
+        if call >= 0:
+            # The model called a tool without closing the thought.
+            thought, reply = thought[:call], thought[call:] + reply
+        return "\n" + marker + thought, before + reply
 
     def extract_reasoning(
         self,
@@ -248,7 +284,8 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         if self.start_token in text and self.end_token in text:
             _, _, after_start = text.partition(self.start_token)
             reasoning, _, content = after_start.rpartition(self.end_token)
-            reasoning = _strip_channel_tokens(reasoning)
+            reopened, content = self._split_reopened_thought(content)
+            reasoning = _strip_channel_tokens(reasoning + reopened)
             content = _strip_channel_tokens(content)
             return reasoning or None, content or None
 
@@ -259,25 +296,34 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
             last_resp = after_start.rfind(_RESPONSE_MARKER)
             reasoning = after_start[:last_resp]
             content = after_start[last_resp + len(_RESPONSE_MARKER) :]
-            reasoning = _strip_channel_tokens(reasoning)
+            reopened, content = self._split_reopened_thought(content)
+            reasoning = _strip_channel_tokens(reasoning + reopened)
             content = _strip_channel_tokens(content)
             return reasoning or None, content or None
 
         # Orphan thought: "thought\n...<channel|>answer" without <|channel>
         if self.start_token not in text and self.end_token in text:
+            # An empty string records that the parser consumed the raw text.
             head = _ORPHAN_HEAD_RE.match(text)
             before, _, after = text.rpartition(self.end_token)
             if head:
-                reasoning = _strip_channel_tokens(before[head.end() :])
-                return reasoning or None, _strip_channel_tokens(after) or None
+                # The first close ends the thought. Later ones are read like a
+                # new output, as streaming does.
+                thought, _, rest = text[head.end() :].partition(self.end_token)
+                thought = _strip_channel_tokens(thought)
+                if self.end_token not in rest:
+                    return thought or None, _strip_channel_tokens(rest)
+                later, content = self.extract_reasoning(rest)
+                reasoning = "\n".join(part for part in (thought, later) if part)
+                return reasoning or None, (content or "").strip()
             tail = _ORPHAN_TAIL_RE.search(before)
             if tail:
                 # The label echoed after real content: keep the content.
-                content = before[: tail.start()] + after
-                return None, content.replace(self.end_token, "") or None
+                content = _ECHOED_LABEL_RE.sub("", before[: tail.start()]) + after
+                return None, content.replace(self.end_token, "")
             if not before.strip():
                 # Bare <channel|> at the very start of the answer
-                return None, _strip_channel_tokens(after) or None
+                return None, _strip_channel_tokens(after)
             # Bare <channel|> inside ordinary text: may be literal, keep verbatim
             return None, model_output
 
@@ -287,6 +333,11 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
             reasoning = _strip_channel_tokens(reasoning)
             content = _strip_channel_tokens(content)
             return reasoning or None, content or None
+
+        # A response channel without any thought before it
+        if _RESPONSE_MARKER in text:
+            before, _, after = text.partition(_RESPONSE_MARKER)
+            return None, _strip_channel_tokens(before + after) or None
 
         # Only start tag (incomplete reasoning, no end yet)
         if self.start_token in text:
@@ -314,7 +365,40 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
 
         Partial markers at delta boundaries are buffered internally to
         prevent leaking them as reasoning/content.
+
+        One delta can hold several markers when tokens are merged, so it is
+        processed marker by marker.
         """
+        start = len(previous_text) - len(self._pending)
+        cuts = {
+            position
+            for marker in _CHANNEL_MARKER_RE.finditer(current_text, start)
+            for position in marker.span()
+            if len(previous_text) < position < len(current_text)
+        }
+        reasoning = content = ""
+        done = len(previous_text)
+        for cut in (*sorted(cuts), len(current_text)):
+            message = self._extract_piece(
+                current_text[:done], current_text[:cut], current_text[done:cut]
+            )
+            done = cut
+            content += self._recovered_call
+            self._recovered_call = ""
+            if message is not None:
+                reasoning += message.reasoning or ""
+                content += message.content or ""
+        if not reasoning and not content:
+            return None
+        return DeltaMessage(reasoning=reasoning or None, content=content or None)
+
+    def _extract_piece(
+        self,
+        previous_text: str,
+        current_text: str,
+        delta_text: str,
+    ) -> DeltaMessage | None:
+        """Process a delta that holds at most one channel marker."""
         # Buffer trailing partial marker so it doesn't leak into output.
         # Process only the "safe" portion (without the partial trailing bytes).
         # Use the suffix actually withheld. The preceding delta may have
@@ -430,6 +514,13 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
             if self._phase != "thinking":
                 self._phase = "thinking"
                 self._content_seen = False
+            # Text released together with the marker already belongs to the thought.
+            after = delta_text.rpartition(self.start_token)[2]
+            if after.startswith(_THOUGHT_PREFIX):
+                after = after[len(_THOUGHT_PREFIX) :].lstrip("\n")
+            if after:
+                separator = "\n" if cur_starts > 1 else ""
+                reasoning = (reasoning or "") + separator + after
             if reasoning or content:
                 return DeltaMessage(reasoning=reasoning, content=content or None)
             return None
@@ -470,17 +561,19 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
 
         # ── Thinking phase: emit as reasoning ──
         if self._phase == "thinking":
-            # Strip "thought" channel name from initial reasoning delta
+            # Strip the "thought" channel name from the start of each thought
             if cur_starts > 0:
-                after_ch = current_text.split(self.start_token, 1)[1]
+                after_ch = current_text.rpartition(self.start_token)[2]
                 if after_ch.startswith(_THOUGHT_PREFIX):
                     clean = after_ch[len(_THOUGHT_PREFIX) :].lstrip("\n")
                     prev_after = ""
                     if self.start_token in previous_text:
-                        prev_after = previous_text.split(self.start_token, 1)[1]
+                        prev_after = previous_text.rpartition(self.start_token)[2]
                         if prev_after.startswith(_THOUGHT_PREFIX):
                             prev_after = prev_after[len(_THOUGHT_PREFIX) :].lstrip("\n")
                     r = clean[len(prev_after) :]
+                    if r and not prev_after and cur_starts > 1:
+                        r = "\n" + r  # Keep separate thoughts on their own lines.
                     return DeltaMessage(reasoning=r) if r else None
             return DeltaMessage(reasoning=delta_text) if delta_text else None
 
@@ -523,10 +616,19 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
     def _close_orphan(self, before_marker: str) -> str | None:
         if self._orphan_head is None:
             return None
-        reasoning = (self._orphan_text + before_marker) or None
+        reasoning = self._orphan_text + before_marker
         self._orphan_head = None
         self._orphan_text = ""
-        return reasoning
+        if self.recover_tool_calls:
+            reasoning, call, native = split_tool_call_text(reasoning)
+            if native:
+                self._recovered_call = call
+            else:
+                self._possible_call = call
+            # A call cut short stays in the thought, without its delimiters.
+            reasoning = reasoning.replace(TOOL_CALL_START, "")
+            reasoning = reasoning.replace(TOOL_CALL_END, "")
+        return reasoning or None
 
     def _extract_bare_end_markers(self, delta_text: str) -> DeltaMessage | None:
         """Close an orphan thought and classify bare markers in order."""
