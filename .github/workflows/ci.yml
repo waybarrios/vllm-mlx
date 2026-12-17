@@ -269,6 +269,7 @@ jobs:
             tests/test_ssd_shutdown_wiring.py \
             tests/test_batch_reshuffle_metadata.py \
             tests/test_lifecycle_cli.py \
+            tests/test_api_utils.py \
             tests/test_lifecycle_server.py \
             tests/test_outlines_backend_admission.py \
             tests/test_generation_error_response.py \

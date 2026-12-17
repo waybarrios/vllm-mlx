@@ -388,6 +388,29 @@ def _registry_entry_uses_mllm_path(
     return is_mllm_model(entry.source)
 
 
+def _unloaded_entry_uses_mllm_path(
+    entry: RegisteredModel, defaults: RegistryServeDefaults
+) -> bool:
+    """Classify an entry before it loads, as the loader will once it does.
+
+    A downloaded Hub checkpoint is read from the local cache without touching
+    the network. Its repo name is not used, because names and configs disagree.
+    """
+    if _registry_entry_uses_mllm_path(entry, defaults):
+        return True
+    if Path(entry.source).exists():
+        return False
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached_config = try_to_load_from_cache(entry.source, "config.json")
+    except Exception:
+        return False
+    if not isinstance(cached_config, str):
+        return False
+    return is_mllm_model(str(Path(cached_config).parent))
+
+
 def build_memory_budget_report(
     manager_config: RegistryManagerConfig,
     registry: dict[str, RegisteredModel],
@@ -720,6 +743,8 @@ class ModelManager:
         self._defaults = defaults
         self._engine_factory = engine_factory
         self._loaded: dict[str, LoadedModel] = {}
+        # The route each model used when it was last loaded, kept after unloading.
+        self._loaded_as_mllm: dict[str, bool] = {}
         self._loading: dict[str, PendingLoad] = {}
         self._unloading: dict[str, LoadedModel] = {}
         self._condition = asyncio.Condition()
@@ -740,6 +765,18 @@ class ModelManager:
 
     def has_model(self, model_name: str) -> bool:
         return model_name in self._registry
+
+    @property
+    def is_mllm(self) -> bool:
+        """Whether every registered model uses the multimodal route."""
+        return bool(self._registry) and all(
+            (
+                self._loaded_as_mllm[name]
+                if name in self._loaded_as_mllm
+                else _unloaded_entry_uses_mllm_path(entry, self._defaults)
+            )
+            for name, entry in self._registry.items()
+        )
 
     def list_models(self) -> list[dict[str, Any]]:
         """Return registry state for /v1/models."""
@@ -1064,6 +1101,7 @@ class ModelManager:
                     )
             else:
                 self._loaded[pending.model_name] = loaded
+                self._loaded_as_mllm[pending.model_name] = loaded.engine.is_mllm
                 if not current.future.done():
                     current.future.set_result(loaded)
             self._condition.notify_all()
