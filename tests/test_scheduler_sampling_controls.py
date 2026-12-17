@@ -291,6 +291,45 @@ def test_real_late_request_keeps_its_sampler_when_default_row_leaves(abort_short
             scheduler.batch_generator.close()
 
 
+def _force_token_one(_tokens, logits):
+    return mx.where(mx.arange(logits.shape[-1]) == 1, logits, -mx.inf)
+
+
+@pytest.mark.parametrize(
+    "sampling, expected",
+    [
+        ({"logits_processors": [_force_token_one]}, [1] * 4),
+        ({"presence_penalty": 2}, [1, 0, 2, 2]),
+    ],
+    ids=["constrained", "presence"],
+)
+def test_real_late_request_keeps_its_processors_when_rows_leave(sampling, expected):
+    scheduler = _native_scheduler()
+    short = _request("short", max_tokens=1, temperature=0)
+    scheduler.add_request(short)
+    for request_id in ("aborted", "long"):
+        scheduler.add_request(_request(request_id, max_tokens=16, temperature=0))
+
+    try:
+        for _ in short.prompt:
+            scheduler.step(max_retries=0)
+
+        # "short" finishes in the same step in which "late" joins.
+        late = _request("late", max_tokens=4, temperature=0, **sampling)
+        late.prompt = [2]
+        scheduler.add_request(late)
+        scheduler.step(max_retries=0)
+        assert set(scheduler.running) == {"aborted", "long", "late"}
+
+        scheduler.abort_request("aborted")
+        outputs = _drain(scheduler, ["long", "late"], token_count=4)
+        assert outputs["late"] == expected
+        assert set(outputs["long"]) == {2}
+    finally:
+        if scheduler.batch_generator is not None:
+            scheduler.batch_generator.close()
+
+
 @pytest.mark.parametrize("first_top_k", [0, 1])
 def test_real_active_batch_keeps_independent_top_k_samplers(first_top_k):
     mx.random.seed(123)

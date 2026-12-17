@@ -12,7 +12,7 @@ from weakref import ref
 
 
 def _install_generation_batch_sampler_compat(batch_generator) -> None:
-    """Keep all-default sampler slots aligned when a native batch shrinks."""
+    """Keep all-default sampler and processor slots aligned as a batch shrinks."""
     batch = getattr(batch_generator, "_generation_batch", None)
     native_filter = getattr(type(batch), "filter", None)
     if batch is None or not callable(native_filter) or not hasattr(batch, "samplers"):
@@ -28,6 +28,13 @@ def _install_generation_batch_sampler_compat(batch_generator) -> None:
         # mlx-lm can extend this batch before returning from the same step.
         if len(batch.samplers) != len(batch.uids) and not any(batch.samplers):
             batch.samplers = [None] * len(batch.uids)
+        processors = getattr(batch, "logits_processors", None)
+        if (
+            processors is not None
+            and len(processors) != len(batch.uids)
+            and not any(processors)
+        ):
+            batch.logits_processors = [[] for _ in batch.uids]
         return result
 
     batch.filter = filter_and_normalize

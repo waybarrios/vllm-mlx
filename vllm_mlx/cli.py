@@ -20,6 +20,7 @@ from .cli_arg_types import (
     make_auto_or_positive_int_arg_parser,
     make_json_object_arg_parser,
     make_positive_int_arg_parser,
+    make_sampling_default_arg_parser,
     memory_budget_gb_arg,
 )
 from .tool_parsers import ToolParserManager
@@ -1559,13 +1560,13 @@ Examples:
     # Generation defaults
     serve_parser.add_argument(
         "--default-temperature",
-        type=float,
+        type=make_sampling_default_arg_parser("temperature"),
         default=None,
         help="Override default temperature for all requests (default: use model default)",
     )
     serve_parser.add_argument(
         "--default-top-p",
-        type=float,
+        type=make_sampling_default_arg_parser("top_p"),
         default=None,
         help="Override default top_p for all requests (default: use model default)",
     )
@@ -1597,13 +1598,13 @@ Examples:
     )
     serve_parser.add_argument(
         "--default-min-p",
-        type=float,
+        type=make_sampling_default_arg_parser("min_p"),
         default=None,
         help="Override default min_p for all requests (default: use model default)",
     )
     serve_parser.add_argument(
         "--default-presence-penalty",
-        type=float,
+        type=make_sampling_default_arg_parser("presence_penalty"),
         default=None,
         help=(
             "Override default presence_penalty for all requests "
@@ -1612,7 +1613,7 @@ Examples:
     )
     serve_parser.add_argument(
         "--default-repetition-penalty",
-        type=float,
+        type=make_sampling_default_arg_parser("repetition_penalty"),
         default=None,
         help=(
             "Override default repetition_penalty for all requests "
