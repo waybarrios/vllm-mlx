@@ -512,11 +512,16 @@ class AutoToolParser(ToolParser):
                 safe_previous, self._legacy_stream_text, safe_delta
             )
 
-        # [TOOL_CALLS]name[ARGS]{...} has no closing marker, so the streaming
-        # path above never sees the call complete; parse it once generation ends.
+        # Mistral calls have no closing marker, so the streaming path above may
+        # never see them complete. If no call was emitted yet, leave them to the
+        # server's end-of-stream fallback, which also applies the schema types.
+        # That fallback does not run once a call was emitted (for example when an
+        # argument contained an end marker), so recover the later calls here.
         if (
-            legacy is None or "tool_calls" not in legacy
-        ) and self.MISTRAL_TOKEN in self._legacy_stream_text:
+            self.prev_tool_call_arr
+            and (legacy is None or "tool_calls" not in legacy)
+            and self.MISTRAL_TOKEN in self._legacy_stream_text
+        ):
             final = self.extract_tool_calls(self._legacy_stream_text)
             if final.tools_called:
                 new_calls = self._new_streaming_tool_calls(final.tool_calls)

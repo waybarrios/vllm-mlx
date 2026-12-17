@@ -545,3 +545,93 @@ async def test_stream_emits_sibling_content_and_reasoning_before_terminal_tool_c
             payload["choices"][0]["finish_reason"] is None
             for payload in argument_payloads
         )
+
+
+async def _stream_auto_parser_chat(monkeypatch, deltas):
+    """Stream deltas through Chat with the real auto parser; return calls and finishes."""
+    import vllm_mlx.server as server
+    from vllm_mlx.api.models import ChatCompletionRequest, Message
+    from vllm_mlx.engine.base import GenerationOutput
+
+    class FakeEngine:
+        model_name = "fake-engine"
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            for index, delta in enumerate(deltas):
+                finished = index == len(deltas) - 1
+                yield GenerationOutput(
+                    text="",
+                    new_text=delta,
+                    finished=finished,
+                    finish_reason="stop" if finished else None,
+                )
+
+    monkeypatch.setattr(server, "_model_name", "served-model")
+    monkeypatch.setattr(server, "_reasoning_parser", None)
+    monkeypatch.setattr(server, "_enable_auto_tool_choice", True)
+    monkeypatch.setattr(server, "_tool_call_parser", "auto")
+    monkeypatch.setattr(server, "_tool_parser_instance", None)
+
+    request = ChatCompletionRequest(
+        model="served-model",
+        messages=[Message(role="user", content="run it")],
+        tools=_tool_schema({"city": {"type": "string"}, "n": {"type": "integer"}}),
+        stream=True,
+    )
+    choices = [
+        choice
+        async for chunk in server.stream_chat_completion(
+            FakeEngine(), request.messages, request
+        )
+        if chunk != "data: [DONE]\n\n"
+        for choice in json.loads(chunk.removeprefix("data: "))["choices"]
+    ]
+    calls = [
+        call for choice in choices for call in choice["delta"].get("tool_calls") or []
+    ]
+    finish_reasons = [c["finish_reason"] for c in choices if c.get("finish_reason")]
+    return calls, finish_reasons
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        ["[TOOL_CALLS]", "terminal", "[ARGS]", '{"city":"A",', '"n":"3"}'],
+        [
+            "[TOOL_CALLS]",
+            '[{"name":"terminal",',
+            '"arguments":{"city":"A","n":"3"}}]',
+        ],
+    ],
+)
+async def test_auto_parser_stream_coerces_mistral_call(monkeypatch, deltas):
+    calls, finish_reasons = await _stream_auto_parser_chat(monkeypatch, deltas)
+
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "terminal"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "A", "n": 3}
+    assert finish_reasons == ["tool_calls"]
+
+
+@pytest.mark.anyio
+async def test_auto_parser_stream_recovers_mistral_call_after_an_emitted_one(
+    monkeypatch,
+):
+    """An end marker inside an argument must not cost the client later calls."""
+    calls, finish_reasons = await _stream_auto_parser_chat(
+        monkeypatch,
+        [
+            '[TOOL_CALLS]terminal[ARGS]{"city":"</function>","n":1}',
+            '[TOOL_CALLS]terminal[ARGS]{"city":"B",',
+            '"n":2}',
+        ],
+    )
+
+    assert [call["index"] for call in calls] == [0, 1]
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == [
+        {"city": "</function>", "n": 1},
+        {"city": "B", "n": 2},
+    ]
+    assert finish_reasons == ["tool_calls"]
