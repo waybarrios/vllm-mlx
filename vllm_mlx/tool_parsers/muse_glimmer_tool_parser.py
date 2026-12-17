@@ -28,10 +28,9 @@ Only an ``<atem:invoke>`` inside a recognized ``<atem:function_calls>`` block
 is a call -- a bare tag elsewhere in the turn (an XML example in the reply) is
 prose, matching streaming, which only ever waits for the block wrapper.
 
-Visible content is always the reply text only: everything from the first
-``<atem:function_calls>`` marker on belongs to tool channels, and an
-unfinished block (max_tokens cut inside it) is suppressed entirely -- never
-leaked as content, in streaming and non-streaming alike.
+An explicit user channel is reply text, even when it quotes a call block.
+Elsewhere an unfinished call block is suppressed, preserving any visible
+prefix in streaming and non-streaming alike.
 """
 
 import json
@@ -42,12 +41,19 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 from ..atem import (
+    BARE_HEADER,
     CHANNEL_HEADER_AT_START_RE as _CHANNEL_HEADER_AT_START_RE,
     EOM as _EOM,
     FRAMING_RE as _FRAMING_RE,
+    HEADER,
     TOOL_CALLS_END as _TOOL_CALLS_END,
     TOOL_CALLS_START as _TOOL_CALLS_START,
-    classify_self_channel,
+    drop_empty_tool_channel,
+    drop_reasoning_channel,
+    partial_marker_length,
+    split_at_unfinished_call,
+    split_user_reply,
+    strip_streaming_framing,
 )
 from .abstract_tool_parser import (
     ExtractedToolCallInformation,
@@ -66,27 +72,7 @@ _PARAMETER_RE = re.compile(
 )
 
 
-def _drop_reasoning_channel(text: str) -> str:
-    """Text left after a leading ``to=self`` reasoning channel, else unchanged.
-
-    The tool parser runs before the reasoning parser in ``/v1/responses``
-    (``_run_responses_request``) and receives server-redirected reasoning in
-    chat streaming, so an ``<atem:function_calls>`` *example* inside a
-    ``to=self`` channel must never be scanned as a call. If the channel never
-    closed (``<|eom|>`` absent), nothing after it can be a call either.
-
-    ``self`` is a reserved recipient the server rejects as a tool name, so
-    ``to=self`` opens the reasoning channel whatever follows it -- a call
-    marker directly after it is an example inside reasoning -- while
-    ``to=self_check`` continues the name and stays a tool channel. Anything
-    that is not definitely a user or tool channel counts as reasoning: an
-    ambiguous header prefix must never become a call.
-    """
-    stripped = text.lstrip()
-    if classify_self_channel(stripped) is False:
-        return text
-    _, sep, rest = stripped.partition(_EOM)
-    return rest if sep else ""
+_STREAMING_HEADER_RE = re.compile(r"\s*(?:assistant\s+)?to=[\w.\-]*\s*")
 
 
 def _generate_tool_id() -> str:
@@ -94,16 +80,16 @@ def _generate_tool_id() -> str:
     return f"call_{uuid.uuid4().hex[:8]}"
 
 
-def _held_len(text: str) -> int:
-    """Length of the trailing run of ``text`` that could still open a block."""
-    return next(
-        (
-            n
-            for n in range(len(_TOOL_CALLS_START) - 1, 0, -1)
-            if text.endswith(_TOOL_CALLS_START[:n])
-        ),
-        0,
-    )
+def _visible_end(text: str) -> int:
+    """Withhold a possible leading channel header or trailing marker."""
+    end = len(text) - partial_marker_length(text, (_TOOL_CALLS_START,))
+    if _STREAMING_HEADER_RE.fullmatch(text, 0, end):
+        return 0
+    if end < len(HEADER):
+        head = text[:end].lstrip()
+        if BARE_HEADER.startswith(head) or HEADER.startswith(head):
+            return 0
+    return end
 
 
 def _iter_call_regions(text: str) -> Iterator[str]:
@@ -132,12 +118,15 @@ def _reject_constant(name: str) -> Any:
 
 def _has_nonfinite(value: Any) -> bool:
     """True when ``value`` holds a non-finite float, at any depth."""
-    if isinstance(value, float):
-        return not math.isfinite(value)
-    if isinstance(value, dict):
-        return any(_has_nonfinite(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_has_nonfinite(item) for item in value)
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return True
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
     return False
 
 
@@ -205,11 +194,19 @@ class MuseGlimmerToolParser(ToolParser):
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
     ) -> ExtractedToolCallInformation:
-        text = _drop_reasoning_channel(_FRAMING_RE.sub("", model_output))
+        model_output = drop_empty_tool_channel(model_output)
+        reply, text = split_user_reply(drop_reasoning_channel(model_output))
+        text = _FRAMING_RE.sub("", text)
         marker = text.find(_TOOL_CALLS_START)
+        # Without calls, report suppressed text as "" and not None: the server
+        # treats None as "nothing extracted" and falls back to the raw output,
+        # which would leak the reasoning and framing removed here.
         if marker == -1:
+            visible, _ = split_at_unfinished_call(text)
             return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=text.strip() or None
+                tools_called=False,
+                tool_calls=[],
+                content=(reply if reply is not None else visible).strip(),
             )
         # Scan only inside recognized ``<atem:function_calls>`` regions, the
         # same unit streaming waits for: a bare ``<atem:invoke>`` elsewhere in
@@ -233,22 +230,16 @@ class MuseGlimmerToolParser(ToolParser):
                         "arguments": json.dumps(arguments, ensure_ascii=False),
                     }
                 )
-        if tool_calls:
+        content = reply
+        if content is None:
             content = text[:marker].strip()
-            if (
-                not content
-                or _CHANNEL_HEADER_AT_START_RE.fullmatch(content)
-                or _EOM in content
-            ):
+            if _CHANNEL_HEADER_AT_START_RE.fullmatch(content) or _EOM in content:
                 content = ""
-        else:
-            # Unfinished block (generation cut inside it): suppress entirely,
-            # matching streaming, which never releases partial markers.
-            content = ""
+        content = content.strip()
         return ExtractedToolCallInformation(
             tools_called=bool(tool_calls),
             tool_calls=tool_calls,
-            content=content or None,
+            content=(content or None) if tool_calls else content,
         )
 
     def extract_tool_calls_streaming(
@@ -266,17 +257,25 @@ class MuseGlimmerToolParser(ToolParser):
         withholding a trailing partial marker, then buffer each block and emit
         its calls once it closes.
         """
-        # Search only the new text plus enough overlap to catch a marker that
-        # straddles the previous delta, so each delta costs O(delta).
         self._request = request
         result: dict[str, Any] = {}
-        if not self._in_calls:
-            sent = len(previous_text) - _held_len(previous_text)
+        reply, current_text = split_user_reply(
+            drop_reasoning_channel(current_text, final=False), final=False
+        )
+        previous_reply, previous_text = split_user_reply(
+            drop_reasoning_channel(previous_text, final=False), final=False
+        )
+        if reply is not None:
+            piece = reply[len(previous_reply or "") :]
+            if piece:
+                result["content"] = piece
+        elif not self._in_calls:
+            visible = strip_streaming_framing(current_text)
+            sent = _visible_end(strip_streaming_framing(previous_text))
             overlap = max(0, len(previous_text) - len(_TOOL_CALLS_START) + 1)
             start = current_text.find(_TOOL_CALLS_START, overlap)
             if start == -1:
-                end = len(current_text) - _held_len(current_text)
-                piece = current_text[sent:end]
+                piece = visible[sent : _visible_end(visible)]
                 # A marker appearing anywhere in this turn means everything
                 # before it is channel/redirect text, not reply (the reply is
                 # its own to=user channel); never stream it as content.
@@ -284,13 +283,13 @@ class MuseGlimmerToolParser(ToolParser):
                     return None
                 return {"content": piece} if piece else None
             self._in_calls = True
-            if start > sent:
-                pre = current_text[sent:start]
-                # Emit pre-marker text only when it follows a reasoning-channel
-                # close; redirected reasoning (or an earlier channel's header)
-                # in front of a block is never reply text in this format.
-                if _EOM in pre:
-                    result["content"] = pre[pre.rindex(_EOM) + len(_EOM) :]
+            prefix = _FRAMING_RE.sub("", current_text[:start])
+            if prefix.strip() and not _CHANNEL_HEADER_AT_START_RE.fullmatch(
+                prefix.strip()
+            ):
+                piece = prefix[sent:].rsplit(_EOM, 1)[-1]
+                if piece:
+                    result["content"] = piece
         overlap = max(0, len(previous_text) - len(_TOOL_CALLS_END) + 1)
         if current_text.find(_TOOL_CALLS_END, overlap) != -1:
             tool_calls = self.extract_tool_calls(current_text, request).tool_calls
@@ -307,13 +306,21 @@ class MuseGlimmerToolParser(ToolParser):
     def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
         """Resolve streaming state at end of generation.
 
-        Two cases: release a partial marker withheld from content, and recover
-        calls from a block that closed its ``<atem:invoke>`` but never its
-        ``</atem:function_calls>`` wrapper (non-streaming extracts those; the
-        close-triggered emit in ``extract_tool_calls_streaming`` never fired).
+        Flush held reply text or recover calls whose invoke closed before the
+        block wrapper arrived. Drop a partial marker in a tool channel.
         """
-        if _TOOL_CALLS_START in current_text:
-            final = self.extract_tool_calls(current_text, self._request)
+        text = drop_reasoning_channel(current_text)
+        reply, tail = split_user_reply(text)
+        if _TOOL_CALLS_START in tail:
+            final = self.extract_tool_calls(tail, self._request)
             return self._new_streaming_tool_calls(final.tool_calls)
-        held = _held_len(current_text)
-        return {"content": current_text[-held:]} if held else None
+        streamed = drop_reasoning_channel(current_text, final=False)
+        if reply is not None:
+            previous_reply, _ = split_user_reply(streamed, final=False)
+            piece = reply[len(previous_reply or "") :]
+        else:
+            text = _FRAMING_RE.sub("", drop_empty_tool_channel(text))
+            if split_at_unfinished_call(text)[1]:
+                return None
+            piece = text[_visible_end(strip_streaming_framing(streamed)) :]
+        return {"content": piece} if piece else None

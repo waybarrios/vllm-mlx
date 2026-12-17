@@ -20,9 +20,12 @@ request-validation time (``_validate_muse_glimmer_tool_names``).
 
 import re
 
-FRAMING_RE = re.compile(r"<\|start\|>|<\|message\|>")
+MESSAGE = "<|message|>"
+FRAMING = ("<|start|>", MESSAGE)
+FRAMING_RE = re.compile("|".join(map(re.escape, FRAMING)))
 TOOL_CALLS_START = "<atem:function_calls>"
 TOOL_CALLS_END = "</atem:function_calls>"
+INVOKE_START = "<atem:invoke"
 INVOKE_END = "</atem:invoke>"
 EOM = "<|eom|>"
 
@@ -34,26 +37,130 @@ HEADER = "assistant to="
 BARE_HEADER = "to="
 
 _RECIPIENT_RE = re.compile(r"[\w.\-]*")
-_RECIPIENT_WORD_CHARS = set(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+
+
+# The engine removes the message marker from a complete output, so the reply
+# ``to=user<|message|>Example`` reads ``to=userExample``, like a tool name.
+# No reply starts like ``to=user_lookup``.
+_MAYBE_REPLY_RE = re.compile(r"(?:self|user)(?!_[^\W_]).")
+_INVOKE_TAG_RE = re.compile(r"<atem:invoke\b[^>]*?\bname=\"([^\"]+)\"[^>]*>")
+
+# With the marker still there, the reasoning channel is not ambiguous.
+_REASONING_OPEN_RE = re.compile(
+    r"\s*(?:<\|start\|>\s*)?(?:assistant\s+)?to=self\s*<\|message\|>"
+)
+
+# A tool channel cut before its call started. A complete output has no message
+# marker, because the engine removed it.
+_EMPTY_TOOL_CHANNEL_RE = re.compile(
+    r"(?:\A|(?<=<\|eom\|>))\s*(?:<\|start\|>\s*)?(?:assistant\s+)?to="
+    r"(?:(?!(?:self|user)\s*<)[\w.\-]+\s*<\|message\|>"
+    r"|(?:(?!self|user)|(?=(?:self|user)_[^\W_]))[\w.\-]+)\s*\Z"
 )
 
 
-def _header_pattern(prefix: str) -> re.Pattern[str]:
-    # Tool recipient first, so ``to=user_lookup<atem:...>`` is not read as
-    # the user channel followed by ``_lookup``.
-    return re.compile(
-        re.escape(prefix) + r"(?:[\w.\-]+(?=\s*<atem:function_calls>)|user)"
+def opens_reasoning(text: str) -> bool:
+    """Whether ``text`` starts with a complete reasoning channel header."""
+    return _REASONING_OPEN_RE.match(text) is not None
+
+
+def drop_empty_tool_channel(text: str) -> str:
+    """Drop a tool header with no call after it from the end of the output."""
+    return _EMPTY_TOOL_CHANNEL_RE.sub("", text)
+
+
+def _is_tool_call(name: str, after: str) -> bool | None:
+    """Whether the text after a recipient makes it a tool channel.
+
+    None means that more text is needed to know.
+    """
+    block = after.lstrip()
+    if not block.startswith(TOOL_CALLS_START):
+        return None if TOOL_CALLS_START.startswith(block) else False
+    if not _MAYBE_REPLY_RE.match(name):
+        return True
+    # A reply can quote a call, but not one named like its own first word.
+    call = block[len(TOOL_CALLS_START) :].lstrip()
+    if tag := _INVOKE_TAG_RE.match(call):
+        return tag.group(1) == name
+    unfinished = INVOKE_START.startswith(call) or (
+        call.startswith(INVOKE_START) and ">" not in call
     )
+    return None if unfinished else False
 
 
-HEADER_PATTERNS = {
-    HEADER: _header_pattern(HEADER),
-    BARE_HEADER: _header_pattern(BARE_HEADER),
-}
+def _header_end(text: str, prefix: str) -> int:
+    """Return where a leading tool or user header ends, or 0 without one."""
+    if not text.startswith(prefix):
+        return 0
+    start = len(prefix)
+    end = _RECIPIENT_RE.match(text, start).end()
+    if end > start and _is_tool_call(text[start:end], text[end:]):
+        return end
+    return start + len("user") if text.startswith("user", start) else 0
+
 
 # Any channel header at the start of a turn, whatever the recipient.
 CHANNEL_HEADER_AT_START_RE = re.compile(r"(?:assistant\s+)?to=[\w.\-]+")
+_REPLY_HEADER_RE = re.compile(r"\s*(?:<\|start\|>\s*)?(?:assistant\s+)?to=user")
+
+
+def user_reply_start(text: str, *, final: bool = True) -> int | None:
+    """Return the body offset of a leading user channel, if resolved."""
+    match = _REPLY_HEADER_RE.match(text)
+    if not match:
+        return None
+    end = match.end()
+    recipient_end = _RECIPIENT_RE.match(text, end).end()
+    rest = text[recipient_end:].lstrip()
+    if rest.startswith(MESSAGE):
+        return len(text) - len(rest) + len(MESSAGE) if recipient_end == end else None
+    if recipient_end != end:
+        name = text[end - len("user") : recipient_end]
+        tool = _is_tool_call(name, text[recipient_end:])
+        if tool is None and final:
+            # The output was cut inside a block. It is a call if it touches the name.
+            touches = recipient_end == len(text) - len(rest)
+            tool = rest.startswith("<atem:") and (touches or name.startswith("user_"))
+        if tool is not False:
+            return None
+    if not final and (
+        MESSAGE.startswith(rest)
+        or (TOOL_CALLS_START.startswith(rest) and rest != TOOL_CALLS_START)
+    ):
+        return None
+    return end
+
+
+def partial_marker_length(text: str, markers: tuple[str, ...]) -> int:
+    """Count characters in a trailing partial marker."""
+    limit = min(len(text), max(map(len, markers)) - 1)
+    return next(
+        (
+            size
+            for size in range(limit, 0, -1)
+            if any(marker.startswith(text[-size:]) for marker in markers)
+        ),
+        0,
+    )
+
+
+def strip_streaming_framing(text: str) -> str:
+    end = len(text) - partial_marker_length(text, FRAMING)
+    return FRAMING_RE.sub("", text[:end])
+
+
+def split_user_reply(text: str, *, final: bool = True) -> tuple[str | None, str]:
+    """Extract the leading user reply and the channels after its end marker."""
+    start = user_reply_start(text, final=final)
+    if start is None:
+        return None, text
+    reply, eom, remainder = text[start:].partition(EOM)
+    if not final and not eom:
+        end = len(reply) - partial_marker_length(reply, (EOM,))
+        return strip_streaming_framing(reply[:end]).lstrip(), remainder
+    return FRAMING_RE.sub("", reply).lstrip(), remainder
+
 
 # Where an unfinished tool-call block starts: the whole tail from the block
 # marker on is dropped (non-streaming) or withheld (streaming) whenever no
@@ -75,10 +182,9 @@ PRE_HEADER_RE = re.compile(
 def split_at_unfinished_call(text: str) -> tuple[str, str]:
     """Split ``text`` at the start of an unfinished tool-call block.
 
-    Returns ``(visible, tail)`` where ``tail`` starts at an
-    ``<atem:function_calls>`` with no later ``</atem:function_calls>``
-    (empty when every opened block is closed). Any channel header directly
-    in front of the unfinished block stays with the tail.
+    Returns ``(visible, tail)`` for an unclosed block or a partial opening
+    marker after a leading tool header. Any channel header directly in front
+    of the unfinished block stays with the tail.
 
     A block whose ``</atem:invoke>`` closed is not unfinished: the call is
     already extractable, so it stays visible for the tool parser, matching
@@ -86,6 +192,14 @@ def split_at_unfinished_call(text: str) -> tuple[str, str]:
     """
     match = CALLS_OPEN_RE.search(text)
     if not match:
+        start = text.rfind("<atem:")
+        if start != -1 and TOOL_CALLS_START.startswith(text[start:]):
+            leading = len(text) - len(text.lstrip())
+            if (
+                PRE_HEADER_RE.fullmatch(text, leading, start)
+                and user_reply_start(text) is None
+            ):
+                return "", text
         return text, ""
     if INVOKE_END in text[match.start() :]:
         return text, ""
@@ -97,7 +211,8 @@ def split_at_unfinished_call(text: str) -> tuple[str, str]:
 
 
 def strip_header(content: str, prefix: str = HEADER) -> str:
-    return HEADER_PATTERNS[prefix].sub("", content.lstrip(), count=1)
+    content = content.lstrip()
+    return content[_header_end(content, prefix) :]
 
 
 def header_incomplete(text: str, prefix: str = HEADER) -> bool:
@@ -109,8 +224,8 @@ def header_incomplete(text: str, prefix: str = HEADER) -> bool:
     recipient = text[len(prefix) :]
     # Until the text after the name rules out <atem:function_calls>, a
     # ``user``-prefixed name may still be a tool (``user_lookup``).
-    rest = recipient[_RECIPIENT_RE.match(recipient).end() :].lstrip()
-    return TOOL_CALLS_START.startswith(rest) and rest != TOOL_CALLS_START
+    end = _RECIPIENT_RE.match(recipient).end()
+    return _is_tool_call(recipient[:end], recipient[end:]) is None
 
 
 def classify_self_channel(text: str, *, final: bool = True) -> bool | None:
@@ -144,12 +259,10 @@ def classify_self_channel(text: str, *, final: bool = True) -> bool | None:
         return None
     m = _RECIPIENT_RE.match(after)
     name = after[: m.end()] if m else ""
-    tail = after[m.end() :].lstrip() if m else after
+    tail = after[m.end() :] if m else after
     if name == "self":
-        # ``self_check`` continues the name, so ``to=self`` is still ambiguous.
-        if tail and tail[:1] in _RECIPIENT_WORD_CHARS:
-            return None
-        if not tail and not final:
+        # Whitespace ends the recipient name even after framing was stripped.
+        if not tail.strip() and not final:
             return None
         return True
     # Only a growing (streaming) text can still turn into a tool channel; a
@@ -157,8 +270,21 @@ def classify_self_channel(text: str, *, final: bool = True) -> bool | None:
     # the header patterns decide (``to=userHi`` is the user channel + "Hi").
     if not final and header_incomplete(stripped, BARE_HEADER):
         return None
-    if HEADER_PATTERNS[BARE_HEADER].match(stripped):
+    if _header_end(stripped, BARE_HEADER):
         return False
     # No marker followed: ``to=self`` with content run straight onto it
     # (``to=selfThe plan…``) is still the reasoning channel.
     return stripped.startswith("to=self")
+
+
+def drop_reasoning_channel(text: str, *, final: bool = True) -> str:
+    """Skip a leading reasoning channel while retaining the next channel's framing."""
+    head, eom, remainder = text.partition(EOM)
+    if opens_reasoning(text):
+        return remainder
+    head = head + eom
+    head = FRAMING_RE.sub("", head) if final else strip_streaming_framing(head)
+    head = head.lstrip().removeprefix("assistant ")
+    if classify_self_channel(head, final=final) is False:
+        return text
+    return remainder

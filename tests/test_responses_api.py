@@ -159,6 +159,145 @@ class TestResponsesEndpoint:
         assert body["usage"]["input_tokens"] == 7
         assert body["usage"]["output_tokens"] == 3
 
+    @pytest.mark.parametrize("api", ["chat", "responses", "anthropic"])
+    @pytest.mark.parametrize("delivery", ["complete", "one chunk", "characters"])
+    @pytest.mark.parametrize("reasoning", [False, True])
+    @pytest.mark.parametrize("truncated", [False, True])
+    @pytest.mark.anyio
+    async def test_muse_glimmer_reply_then_tool_channel(
+        self, monkeypatch, api, delivery, reasoning, truncated
+    ):
+        from httpx import ASGITransport, AsyncClient
+
+        import vllm_mlx.server as srv
+
+        output = "to=user<|message|>Sure.<|eom|>"
+        if reasoning:
+            output = "to=self<|message|>Plan.<|eom|><|start|>assistant " + output
+        output += (
+            "<|start|>assistant to=get_weather<atem:function_calls>"
+            '<atem:invoke name="get_weather">'
+            '<atem:parameter name="city">Paris</atem:parameter>'
+        )
+        if not truncated:
+            output += "</atem:invoke></atem:function_calls>"
+
+        engine = _mock_engine(_output(output))
+        stream = delivery != "complete"
+        if stream:
+            deltas = [output] if delivery == "one chunk" else list(output)
+            engine._stream_outputs = [
+                *(_stream_output(delta) for delta in deltas),
+                _stream_output("", finish_reason="length" if truncated else "stop"),
+            ]
+        srv._engine = engine
+        _use_muse_glimmer_parsers(monkeypatch)
+
+        tool = _weather_tool()
+        request = {"model": "test-model", "stream": stream}
+        if api == "responses":
+            path = "/v1/responses"
+            request.update(input="Weather?", tools=[tool], store=False)
+        else:
+            request["messages"] = [{"role": "user", "content": "Weather?"}]
+            if api == "chat":
+                path = "/v1/chat/completions"
+                request["tools"] = [{"type": "function", "function": tool}]
+            else:
+                path = "/v1/messages"
+                request.update(
+                    max_tokens=256,
+                    tools=[{"name": tool["name"], "input_schema": tool["parameters"]}],
+                )
+
+        async with AsyncClient(
+            transport=ASGITransport(app=srv.app), base_url="http://testserver"
+        ) as client:
+            resp = await client.post(path, json=request)
+        assert resp.status_code == 200
+        if api == "chat":
+            if stream:
+                messages = [
+                    json.loads(line[6:])["choices"][0]["delta"]
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+            else:
+                messages = [resp.json()["choices"][0]["message"]]
+            thought = "".join(msg.get("reasoning_content") or "" for msg in messages)
+            content = "".join(msg.get("content") or "" for msg in messages)
+            calls = [
+                (call["function"]["name"], json.loads(call["function"]["arguments"]))
+                for msg in messages
+                for call in msg.get("tool_calls") or []
+            ]
+        elif api == "responses":
+            if stream:
+                events = _parse_sse_events(resp.text)
+                body = next(
+                    p["response"] for kind, p in events if kind == "response.completed"
+                )
+                assert (
+                    "".join(
+                        p["delta"]
+                        for kind, p in events
+                        if kind == "response.output_text.delta"
+                    )
+                    == "Sure."
+                )
+            else:
+                body = resp.json()
+            content = body["output_text"]
+            thought = "".join(
+                part["text"]
+                for item in body["output"]
+                if item["type"] == "reasoning"
+                for part in item["content"]
+            )
+            calls = [
+                (item["name"], json.loads(item["arguments"]))
+                for item in body["output"]
+                if item["type"] == "function_call"
+            ]
+        elif stream:
+            events = _parse_sse_events(resp.text)
+            thought = "".join(
+                p["delta"]["thinking"]
+                for _, p in events
+                if p.get("delta", {}).get("type") == "thinking_delta"
+            )
+            content = "".join(
+                p["delta"]["text"]
+                for _, p in events
+                if p.get("delta", {}).get("type") == "text_delta"
+            )
+            inputs = {
+                p["index"]: json.loads(p["delta"]["partial_json"])
+                for _, p in events
+                if p.get("delta", {}).get("type") == "input_json_delta"
+            }
+            calls = [
+                (p["content_block"]["name"], inputs[p["index"]])
+                for _, p in events
+                if p.get("content_block", {}).get("type") == "tool_use"
+            ]
+        else:
+            blocks = resp.json()["content"]
+            thought = "".join(
+                block["thinking"] for block in blocks if block["type"] == "thinking"
+            )
+            content = "".join(
+                block["text"] for block in blocks if block["type"] == "text"
+            )
+            calls = [
+                (block["name"], block["input"])
+                for block in blocks
+                if block["type"] == "tool_use"
+            ]
+        assert content == "Sure."
+        assert thought == ("Plan." if reasoning else "")
+        assert calls == ([] if truncated else [("get_weather", {"city": "Paris"})])
+
     def test_responses_applies_server_default_chat_template_kwargs(self, client):
         import vllm_mlx.server as srv
 
@@ -666,6 +805,96 @@ class TestResponsesEndpoint:
         ]
         assert body["output"][1]["name"] == "get_weather"
         assert json.loads(body["output"][1]["arguments"]) == {"city": "Paris"}
+
+    def test_muse_glimmer_streaming_truncated_tool_call_does_not_leak(
+        self, client, monkeypatch
+    ):
+        """A max_tokens cut inside a tool block never falls back to raw text.
+
+        The streamed deltas are suppressed by the reasoning parser, but the
+        final Responses parse runs the tool parser on the raw accumulation. It
+        must report "" (not None) so the server does not fall back to the raw
+        output and send the reasoning/framing to the client.
+        """
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("unused"))
+        engine.chat = AsyncMock(
+            side_effect=AssertionError("stream path should not call chat")
+        )
+        engine._stream_outputs = [
+            _stream_output(" to=self", completion_tokens=1),
+            _stream_output("Check the weather.", completion_tokens=2),
+            _stream_output("<|eom|>", completion_tokens=3),
+            _stream_output("assistant to=get_weather<|message|>", completion_tokens=4),
+            _stream_output("<atem:function_calls>", completion_tokens=5),
+            _stream_output(
+                '<atem:invoke name="get_weather">' '<atem:parameter name="city">Par',
+                completion_tokens=6,
+                finish_reason="length",
+            ),
+        ]
+        srv._engine = engine
+        _use_muse_glimmer_parsers(monkeypatch)
+
+        with client.stream(
+            "POST",
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Weather in Paris?",
+                "stream": True,
+                "tools": [_weather_tool()],
+            },
+        ) as resp:
+            body = "".join(resp.iter_text())
+
+        assert resp.status_code == 200
+        events = _parse_sse_events(body)
+        text_deltas = [
+            payload["delta"]
+            for event_type, payload in events
+            if event_type == "response.output_text.delta"
+        ]
+        completed = next(
+            payload["response"]
+            for event_type, payload in events
+            if event_type == "response.completed"
+        )
+        assert text_deltas == []
+        assert completed["output_text"] == ""
+
+    def test_muse_glimmer_streaming_truncated_reasoning_does_not_leak(
+        self, client, monkeypatch
+    ):
+        """A max_tokens cut while still reasoning leaves the reply empty."""
+        import vllm_mlx.server as srv
+
+        engine = _mock_engine(_output("unused"))
+        engine._stream_outputs = [
+            _stream_output(" to=self<|message|>", completion_tokens=1),
+            _stream_output(
+                "Check the weather.", completion_tokens=2, finish_reason="length"
+            ),
+        ]
+        srv._engine = engine
+        _use_muse_glimmer_parsers(monkeypatch)
+        request = {
+            "model": "test-model",
+            "input": "Weather in Paris?",
+            "stream": True,
+            "tools": [_weather_tool()],
+        }
+
+        with client.stream("POST", "/v1/responses", json=request) as resp:
+            events = _parse_sse_events("".join(resp.iter_text()))
+
+        completed = next(
+            payload["response"]
+            for event_type, payload in events
+            if event_type == "response.completed"
+        )
+        assert completed["output_text"] == ""
 
     def test_store_false_skips_persistence(self, client):
         import vllm_mlx.server as srv

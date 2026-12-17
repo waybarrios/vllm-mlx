@@ -1858,6 +1858,25 @@ class TestMuseGlimmerParser:
         assert reasoning.endswith("Let's do that.")
         assert content == "Hello"
 
+    @pytest.mark.parametrize("text", ["Send it to=user@example.com", "If x <"])
+    def test_unframed_reply_is_preserved(self, parser, text):
+        assert parser.extract_reasoning(text) == (None, text)
+        assert self._stream_deltas(parser, list(text)) == (None, text)
+
+    @pytest.mark.parametrize(
+        "header", ["to=lookup", "to=selfR<|eom|>assistant to=lookup"]
+    )
+    def test_tool_channel_cut_in_opening_marker(self, parser, header):
+        deltas = [header, "<|message|>", "<atem:function_"]
+        assert parser.extract_reasoning("".join(deltas)) == (
+            "R" if "<|eom|>" in header else None,
+            "",
+        )
+        assert self._stream_deltas(parser, deltas) == (
+            "R" if "<|eom|>" in header else None,
+            None,
+        )
+
     def test_tool_channel_is_left_for_tool_parser(self, parser):
         reasoning, content = parser.extract_reasoning(self.TOOL)
         assert reasoning == "Check the weather."
@@ -1985,11 +2004,18 @@ class TestMuseGlimmerParser:
         _, content = parser.extract_reasoning(text)
         assert content.startswith("<atem:function_calls>")
 
-    @pytest.mark.parametrize("tail", ["assistant to=use", "assistant to=x<atem"])
-    def test_held_header_is_flushed_at_stream_end(self, parser, tail):
-        """A partial header withheld at stream end is delivered, not dropped."""
+    @pytest.mark.parametrize(
+        "tail, expected",
+        [
+            ("assistant to=use", None),
+            ("assistant to=get_weather<|message|>", None),
+            ("assistant to=x<atem", "assistant to=x<atem"),
+        ],
+    )
+    def test_held_header_at_stream_end(self, parser, tail, expected):
+        """A header with nothing after it is framing. Other held text is sent."""
         _, content = self._stream(parser, " to=selfR<|eom|>" + tail, 1)
-        assert content == tail
+        assert content == expected
 
     # Bare-header tests: the model sometimes skips the ``to=self`` reasoning
     # block entirely on 2nd+ turns and opens straight with a bare

@@ -152,6 +152,8 @@ from .api.utils import (
     extract_multimodal_content,
     is_mllm_model,  # noqa: F401
 )
+from .atem import drop_reasoning_channel as drop_atem_reasoning_channel
+from .atem import user_reply_start as atem_user_reply_start
 from .audio_limits import (
     DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
     DEFAULT_MAX_AUDIO_UPLOAD_MB,
@@ -184,7 +186,9 @@ from .metrics import metrics as _metrics
 from .models.mllm import UnsafeRemoteURLError, _validate_url_safety, is_url
 from .reasoning import DeltaMessage, get_parser as get_reasoning_parser
 from .reasoning.base import ReasoningParser
+from .reasoning.muse_glimmer_parser import MuseGlimmerReasoningParser
 from .tool_parsers import ToolParserManager, get_parser_stop_tokens
+from .tool_parsers.muse_glimmer_tool_parser import MuseGlimmerToolParser
 
 if TYPE_CHECKING:
     from .tool_parsers.abstract_tool_parser import ToolParserTokenizer
@@ -1570,26 +1574,30 @@ def _extract_streaming_reasoning_delta(
     delta_text: str,
     *,
     finished: bool,
+    tool_parser=None,
 ) -> DeltaMessage | None:
     """Parse one reasoning delta and flush buffered text on the final output."""
     delta = parser.extract_reasoning_streaming(previous_text, current_text, delta_text)
-    if not finished:
-        return delta
-
-    finalize_stream = getattr(parser, "finalize_stream", None)
-    if finalize_stream is None:
-        return delta
-
-    final: DeltaMessage | None = finalize_stream()
-    if final is None:
-        return delta
-    if delta is None:
-        return final
-    return DeltaMessage(
-        role=delta.role or final.role,
-        reasoning=((delta.reasoning or "") + (final.reasoning or "")) or None,
-        content=((delta.content or "") + (final.content or "")) or None,
-    )
+    if finished:
+        finalize_stream = getattr(parser, "finalize_stream", None)
+        final = finalize_stream() if finalize_stream is not None else None
+        if delta is None:
+            delta = final
+        elif final is not None:
+            delta = DeltaMessage(
+                role=delta.role or final.role,
+                reasoning=((delta.reasoning or "") + (final.reasoning or "")) or None,
+                content=((delta.content or "") + (final.content or "")) or None,
+            )
+    if isinstance(parser, MuseGlimmerReasoningParser) and isinstance(
+        tool_parser, MuseGlimmerToolParser
+    ):
+        # The tool parser needs the raw channel boundaries to distinguish
+        # calls from examples quoted in the user reply.
+        return DeltaMessage(
+            reasoning=delta.reasoning if delta else None, content=delta_text
+        )
+    return delta
 
 
 # Lifecycle startup coordination — an Event lets the lifecycle loop block
@@ -2462,17 +2470,21 @@ def _tool_names_from_request_tools(tools) -> list[str]:
     names = []
     for tool in tools or []:
         if isinstance(tool, dict):
+            if tool.get("type", "function") != "function":
+                continue
             function = tool.get("function")
-            name = tool.get("name") or (
-                function.get("name") if isinstance(function, dict) else None
-            )
+            name = tool.get("name")
+            if "name" not in tool and isinstance(function, dict):
+                name = function.get("name")
         else:
+            if getattr(tool, "type", "function") != "function":
+                continue
             name = getattr(tool, "name", None)
             if name is None:
                 function = getattr(tool, "function", None)
                 if isinstance(function, dict):
                     name = function.get("name")
-        if name:
+        if isinstance(name, str) and name:
             names.append(name)
     return names
 
@@ -2583,6 +2595,11 @@ def _parse_tool_calls_with_parser(
                 for tc in result.tool_calls
             ]
             return result.content or "", tool_calls
+
+        if isinstance(_tool_parser_instance, MuseGlimmerToolParser) and (
+            atem_user_reply_start(drop_atem_reasoning_channel(output_text)) is not None
+        ):
+            return result.content or "", None
 
         # Specific parser didn't find any tool calls. Try the generic parser
         # which handles additional formats (e.g. Nemotron XML).
@@ -3357,6 +3374,7 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
                 raw_accumulated_text,
                 delta_text,
                 finished=output_finished,
+                tool_parser=tool_parser,
             )
             if delta_msg is None:
                 if output_finished and tool_parser and tool_markup_possible:
@@ -3738,6 +3756,15 @@ def _extract_reasoning_and_tool_calls(
     # Skip tool parsing when the request defines no tools — otherwise the
     # parser can misinterpret JSON output (e.g. response_format) as tool calls.
     if request is not None and getattr(request, "tools", None):
+        if (
+            _enable_auto_tool_choice
+            and _tool_call_parser == "muse_glimmer"
+            and isinstance(_reasoning_parser, MuseGlimmerReasoningParser)
+            and not _tool_choice_disabled(request)
+            and atem_user_reply_start(drop_atem_reasoning_channel(output_text))
+            is not None
+        ):
+            text_for_tool_parse = output_text
         try:
             cleaned_text, tool_calls = _parse_tool_calls_with_parser(
                 text_for_tool_parse or "",
@@ -6281,6 +6308,7 @@ async def create_response(request: ResponsesRequest, raw_request: Request):
     await _preflight_response_format_backend(raw_request)
     try:
         if request.stream:
+            _validate_muse_glimmer_tool_names(request.tools)
             chat_request = _responses_request_to_chat_request(request)
             _validate_remote_media_urls(chat_request.messages)
             return StreamingResponse(
@@ -6895,6 +6923,8 @@ async def _stream_anthropic_messages(
 
     # Stream content deltas
     accumulated_text = ""
+    raw_reasoning_text = ""
+    muse_glimmer = isinstance(reasoning_parser, MuseGlimmerReasoningParser)
     completion_tokens = 0
 
     # Tool call streaming suppression — prevents raw tool markup from leaking
@@ -6927,11 +6957,18 @@ async def _stream_anthropic_messages(
             ):
                 continue
 
-            # Filter special tokens
+            # Keep the raw ATEM header available to the reasoning parser.
+            previous_raw_reasoning = raw_reasoning_text
+            if muse_glimmer:
+                raw_reasoning_text += delta_text
             filtered = SPECIAL_TOKENS_PATTERN.sub("", delta_text)
-            if not filtered and not (
-                (use_reasoning and output_finished)
-                or (tool_parser and tool_markup_possible and output_finished)
+            if (
+                not filtered
+                and not muse_glimmer
+                and not (
+                    (use_reasoning and output_finished)
+                    or (tool_parser and tool_markup_possible and output_finished)
+                )
             ):
                 continue
 
@@ -7003,10 +7040,11 @@ async def _stream_anthropic_messages(
             assert reasoning_parser is not None
             delta_msg = _extract_streaming_reasoning_delta(
                 reasoning_parser,
-                previous_text,
-                accumulated_text,
-                filtered,
+                previous_raw_reasoning if muse_glimmer else previous_text,
+                raw_reasoning_text if muse_glimmer else accumulated_text,
+                delta_text if muse_glimmer else filtered,
                 finished=output_finished,
+                tool_parser=tool_parser,
             )
 
             if delta_msg is None:
@@ -7389,6 +7427,7 @@ async def stream_chat_completion(
                     accumulated_text,
                     delta_text,
                     finished=output_finished,
+                    tool_parser=tool_parser,
                 )
 
                 if delta_msg is None:
