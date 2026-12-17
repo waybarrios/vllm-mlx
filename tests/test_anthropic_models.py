@@ -265,6 +265,27 @@ class TestAnthropicUsage:
         assert usage.cache_creation_input_tokens == 20
         assert usage.cache_read_input_tokens == 80
 
+    @pytest.mark.parametrize(
+        "cached_tokens, expected",
+        [
+            (15, {"input_tokens": 5, "cache_read_input_tokens": 15}),
+            (20, {"input_tokens": 0, "cache_read_input_tokens": 20}),
+            (0, {"input_tokens": 20}),
+            (None, {"input_tokens": 20}),
+        ],
+    )
+    def test_from_request_usage_excludes_cache_reads_from_input(
+        self, cached_tokens, expected
+    ):
+        usage = AnthropicUsage.from_request_usage(
+            prompt_tokens=20, completion_tokens=4, cached_tokens=cached_tokens
+        )
+
+        assert usage.model_dump(exclude_none=True) == {
+            **expected,
+            "output_tokens": 4,
+        }
+
 
 class TestAnthropicResponseContentBlock:
     """Tests for AnthropicResponseContentBlock model."""

@@ -86,6 +86,25 @@ class AnthropicUsage(BaseModel):
     cache_creation_input_tokens: int | None = None
     cache_read_input_tokens: int | None = None
 
+    @classmethod
+    def from_request_usage(
+        cls,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cached_tokens: int | None,
+    ) -> "AnthropicUsage":
+        """Split a request's prompt into uncached input and cache reads.
+
+        Anthropic's ``input_tokens`` excludes cache reads, so the two fields
+        add up to the full prompt length.
+        """
+        cache_read = cached_tokens or 0
+        return cls(
+            input_tokens=prompt_tokens - cache_read,
+            output_tokens=completion_tokens,
+            cache_read_input_tokens=cache_read or None,
+        )
+
 
 class AnthropicResponseContentBlock(BaseModel):
     """A content block in the Anthropic response."""

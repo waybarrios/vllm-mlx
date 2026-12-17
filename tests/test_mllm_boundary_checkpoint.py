@@ -586,6 +586,23 @@ def test_sliding_window_caches_full_prompt_when_trimmed_hit_resumes_at_boundary(
     _assert_exact_resend(gen, prompt, first)
 
 
+def test_exact_resend_reports_the_whole_prompt_as_cached(blocking_sliding_generator):
+    gen = blocking_sliding_generator
+    gen.prefix_cache = MemoryAwarePrefixCache(
+        MagicMock(), MemoryCacheConfig(max_memory_mb=1, min_prefix_tokens=8)
+    )
+    prompt = [10, 11, 12, 13, 14, 15, *GEMMA_OFF_SUFFIX]
+    first = _blocking_prefill(gen, prompt, "first")
+    gen.calls.clear()
+
+    repeat = _blocking_prefill(gen, prompt, "repeat")
+
+    # Restored with its logits: no token of the repeat is evaluated.
+    assert not gen.calls
+    assert first.requests[0].cached_tokens == 0
+    assert repeat.requests[0].cached_tokens == len(prompt)
+
+
 def test_sliding_window_next_turn_hits_boundary(sliding_generator):
     turn1 = [10, 11, 12, 13, 14, 15, *GEMMA_OFF_SUFFIX]
     _prefill_sliding(sliding_generator, turn1)
