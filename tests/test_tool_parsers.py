@@ -2,6 +2,7 @@
 """Comprehensive tests for tool call parsers."""
 
 import json
+import re
 
 import pytest
 
@@ -25,6 +26,106 @@ from vllm_mlx.tool_parsers import (
 
 class TestToolParserManager:
     """Test the ToolParserManager registry."""
+
+    @pytest.fixture
+    def registry(self):
+        class Registry(ToolParserManager):
+            tool_parsers = {}
+            lazy_parsers = {}
+
+        return Registry
+
+    @pytest.mark.parametrize("names", ["custom", ["custom", "alias"]])
+    @pytest.mark.parametrize("decorator", [False, True])
+    def test_registration_preserves_subclass_identity(self, registry, names, decorator):
+        class CustomParser(QwenToolParser):
+            pass
+
+        if decorator:
+            registered = registry.register_module(names)(CustomParser)
+        else:
+            registered = registry.register_module(names, CustomParser)
+
+        assert registered is CustomParser
+        for name in [names] if isinstance(names, str) else names:
+            assert registry.get_tool_parser(name) is CustomParser
+            assert type(registry.get_tool_parser(name)()) is CustomParser
+
+    def test_explicit_none_returns_reusable_decorator(self, registry):
+        decorator = registry.register_module("custom", None, False)
+        assert decorator(QwenToolParser) is QwenToolParser
+        with pytest.raises(KeyError, match="Parser 'custom' is already registered"):
+            decorator(HermesToolParser)
+        assert registry.get_tool_parser("custom") is QwenToolParser
+
+    @pytest.mark.parametrize("decorator", [False, True])
+    def test_force_false_collision_preserves_prior_alias_registrations(
+        self, registry, decorator
+    ):
+        registry.register_module("taken", QwenToolParser)
+        names = ["before", "taken", "after"]
+
+        with pytest.raises(KeyError, match="Parser 'taken' is already registered"):
+            if decorator:
+                registry.register_module(names, force=False)(HermesToolParser)
+            else:
+                registry.register_module(names, HermesToolParser, False)
+
+        assert registry.get_tool_parser("before") is HermesToolParser
+        assert registry.get_tool_parser("taken") is QwenToolParser
+        with pytest.raises(KeyError):
+            registry.get_tool_parser("after")
+
+    @pytest.mark.parametrize("decorator", [False, True])
+    @pytest.mark.parametrize("force", [None, True])
+    def test_registration_replaces_collisions_when_forced(
+        self, registry, decorator, force
+    ):
+        registry.register_module("custom", QwenToolParser)
+        kwargs = {} if force is None else {"force": force}
+        if decorator:
+            registered = registry.register_module("custom", **kwargs)(HermesToolParser)
+        else:
+            registered = registry.register_module("custom", HermesToolParser, **kwargs)
+        assert registered is HermesToolParser
+        assert registry.get_tool_parser("custom") is HermesToolParser
+
+    def test_direct_registration_rejects_non_parser_class(self, registry):
+        with pytest.raises(TypeError, match="module must be subclass of ToolParser"):
+            registry.register_module("invalid", dict)
+        assert registry.list_registered() == []
+
+    def test_lazy_registration_caches_validated_class(self, registry):
+        registry.register_lazy_module(
+            "lazy", "vllm_mlx.tool_parsers.qwen_tool_parser", "QwenToolParser"
+        )
+        assert registry.list_registered() == ["lazy"]
+        assert registry.tool_parsers == {}
+        assert registry.get_tool_parser("lazy") is QwenToolParser
+        assert registry.tool_parsers == {"lazy": QwenToolParser}
+
+        registry.register_lazy_module("lazy", "nonexistent_parser_module", "Missing")
+        assert registry.get_tool_parser("lazy") is QwenToolParser
+
+    @pytest.mark.parametrize(
+        "module_path, class_name, cause",
+        [
+            ("json", "JSONDecoder", TypeError),
+            ("json", "loads", TypeError),
+            ("json", "Missing", AttributeError),
+            ("nonexistent_parser_module", "Missing", ModuleNotFoundError),
+        ],
+    )
+    def test_lazy_registration_wraps_import_and_subclass_failures(
+        self, registry, module_path, class_name, cause
+    ):
+        registry.register_lazy_module("invalid", module_path, class_name)
+        with pytest.raises(
+            ImportError, match="Failed to import tool parser 'invalid'"
+        ) as exc:
+            registry.get_tool_parser("invalid")
+        assert isinstance(exc.value.__cause__, cause)
+        assert registry.tool_parsers == {}
 
     def test_list_registered(self):
         """Test that all expected parsers are registered."""
@@ -271,6 +372,36 @@ class TestQwenToolParser:
         result = parser.extract_tool_calls(text)
 
         assert not result.tools_called
+
+
+class TestQwenStreamingCallIdentity:
+    @pytest.mark.parametrize(
+        "call",
+        [
+            '<tool_call>{"name":"read","arguments":{"path":"input.txt"}}</tool_call>',
+            '[Calling tool: read({"path":"input.txt"})]',
+        ],
+    )
+    def test_completed_calls_are_emitted_once_across_trailing_chunks(self, call):
+        parser = QwenToolParser()
+        text = ""
+        calls = []
+        # Two identical calls are distinct invocations. Include a split closing
+        # marker, trailing whitespace, and the engine's final empty delta.
+        for chunk in [call[:-2], call[-2:], "\n", "", call, "\n", ""]:
+            previous = text
+            text += chunk
+            delta = parser.extract_tool_calls_streaming(previous, text, chunk)
+            calls.extend((delta or {}).get("tool_calls", []))
+        assert [item["index"] for item in calls] == [0, 1]
+        assert len({item["id"] for item in calls}) == 2
+        for item in calls:
+            assert item["function"]["name"] == "read"
+            assert json.loads(item["function"]["arguments"]) == {"path": "input.txt"}
+
+        parser.reset()
+        delta = parser.extract_tool_calls_streaming("", call, call)
+        assert [item["index"] for item in delta["tool_calls"]] == [0]
 
 
 class TestLlamaToolParser:
@@ -969,6 +1100,80 @@ class TestAutoToolParser:
         args = json.loads(result.tool_calls[0]["arguments"])
         assert args["file_path"] == "/tmp/test.py"
 
+    def test_detects_glm47_with_args(self, parser):
+        """GLM-4.7's native <tool_call>name\\n<arg_key> format (captured from
+        a real GLM-4.7-Flash response) must be recognized via delegation to
+        Glm47ToolParser."""
+        text = (
+            "I'll run the `ls` command in the current directory and count "
+            "the files for you.\n<tool_call>Bash\n<arg_key>command</arg_key>"
+            "<arg_value>ls</arg_value>\n</tool_call>"
+        )
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0]["name"] == "Bash"
+        args = json.loads(result.tool_calls[0]["arguments"])
+        assert args["command"] == "ls"
+
+    def test_detects_glm47_zero_args(self, parser):
+        """GLM-4.7 no-arg native form: <tool_call>name</tool_call>."""
+        text = "<tool_call>get_current_time</tool_call>"
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert result.tool_calls[0]["name"] == "get_current_time"
+
+    def test_qwen_xml_blob_not_misrouted_to_glm47(self, parser):
+        """Regression: Qwen/Hermes's JSON-blob
+        <tool_call>{...}</tool_call> format must NOT be swallowed by the
+        GLM detour — it opens with '{', not a bare identifier, so the GLM
+        native-pattern gate must not match it, and it must still resolve
+        via the existing Qwen/Hermes XML pattern."""
+        text = '<tool_call>\n{"name": "Bash", "arguments": {"command": "ls"}}\n</tool_call>'
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0]["name"] == "Bash"
+        args = json.loads(result.tool_calls[0]["arguments"])
+        assert args["command"] == "ls"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_qwen_argument_glm_markup_is_not_a_tool_call(self, parser, streaming):
+        """Native markup inside a JSON argument must remain literal text."""
+        arguments = {
+            "path": "example.txt",
+            "content": "<tool_call>Bash</tool_call>",
+        }
+        text = (
+            "<tool_call>"
+            + json.dumps({"name": "write_file", "arguments": arguments})
+            + "</tool_call>"
+        )
+        request = {
+            "tools": [
+                {"type": "function", "function": {"name": name}}
+                for name in ("write_file", "Bash")
+            ]
+        }
+
+        if streaming:
+            result = parser.extract_tool_calls_streaming(
+                "", text, text, request=request
+            )
+            assert result is not None
+            calls = [call["function"] for call in result["tool_calls"]]
+        else:
+            result = parser.extract_tool_calls(text, request)
+            assert result.tools_called
+            calls = result.tool_calls
+
+        assert len(calls) == 1
+        assert calls[0]["name"] == "write_file"
+        assert json.loads(calls[0]["arguments"]) == arguments
+
     def test_detects_llama(self, parser):
         """Test auto detection of Llama format."""
         text = '<function=multiply>{"x": 2}</function>'
@@ -985,6 +1190,64 @@ class TestAutoToolParser:
         assert result.tools_called
         assert result.tool_calls[0]["name"] == "search"
 
+    @staticmethod
+    def _stream_calls(parser, chunks):
+        """Return the calls sent mid-stream and those sent by finalize_streaming."""
+        accumulated = ""
+        streamed = []
+        for chunk in chunks:
+            previous = accumulated
+            accumulated += chunk
+            result = parser.extract_tool_calls_streaming(previous, accumulated, chunk)
+            streamed.extend((result or {}).get("tool_calls", []))
+        final = parser.finalize_streaming(accumulated)
+        return streamed, (final or {}).get("tool_calls", [])
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["[TOOL_CALLS]", "get_weather", "[ARGS]", '{"city": ', '"النجف"}'],
+            [
+                "[TOOL_CALLS]",
+                '[{"name": "get_weather", ',
+                '"arguments": {"city": "النجف"}}]',
+            ],
+        ],
+    )
+    def test_finalize_leaves_first_mistral_call_to_server(self, parser, chunks):
+        """The server's fallback parses it and applies the schema types."""
+        streamed, finalized = self._stream_calls(parser, chunks)
+
+        assert streamed == []
+        assert finalized == []
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            [
+                '[TOOL_CALLS]first[ARGS]{"q": "</function>"}',
+                '[TOOL_CALLS]second[ARGS]{"q": ',
+                '"النجف"}',
+                '[TOOL_CALLS]third[ARGS]{"q": "c"}',
+            ],
+            [
+                '[TOOL_CALLS][{"name": "first", "arguments": {"q": "</function>"}}]',
+                '[TOOL_CALLS][{"name": "second", "arguments": {"q": "النجف"}}, ',
+                '{"name": "third", "arguments": {"q": "c"}}]',
+            ],
+        ],
+    )
+    def test_finalize_recovers_mistral_calls_after_an_emitted_one(self, parser, chunks):
+        """An end marker inside an argument sends the first call mid-stream."""
+        streamed, finalized = self._stream_calls(parser, chunks)
+
+        assert [call["function"]["name"] for call in streamed] == ["first"]
+        assert [call["function"]["name"] for call in finalized] == ["second", "third"]
+        assert [call["index"] for call in streamed + finalized] == [0, 1, 2]
+        assert [
+            json.loads(call["function"]["arguments"]) for call in streamed + finalized
+        ] == [{"q": "</function>"}, {"q": "النجف"}, {"q": "c"}]
+
     def test_detects_raw_json(self, parser):
         """Test auto detection of raw JSON format."""
         text = '{"name": "test_func", "arguments": {"key": "value"}}'
@@ -992,6 +1255,83 @@ class TestAutoToolParser:
 
         assert result.tools_called
         assert result.tool_calls[0]["name"] == "test_func"
+
+    def test_detects_mistral_args_token(self, parser):
+        """Mistral tokenizer v11+ splits name and args on [ARGS]."""
+        text = '[TOOL_CALLS]get_weather[ARGS]{"city": "Reykjavik"}'
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0]["name"] == "get_weather"
+        args = json.loads(result.tool_calls[0]["arguments"])
+        assert args == {"city": "Reykjavik"}
+
+    def test_mistral_args_token_value_with_brace(self, parser):
+        """A brace inside the arguments value must not move the boundary."""
+        text = '[TOOL_CALLS]write[ARGS]{"text": "a{b"}'
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert result.tool_calls[0]["name"] == "write"
+        args = json.loads(result.tool_calls[0]["arguments"])
+        assert args == {"text": "a{b"}
+
+    def test_detects_raw_json_parameters(self, parser):
+        """Llama 3.x raw JSON carries its args under "parameters"."""
+        text = '{"name": "get_weather", "parameters": {"city": "Reykjavik"}}'
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert result.tool_calls[0]["name"] == "get_weather"
+        args = json.loads(result.tool_calls[0]["arguments"])
+        assert args == {"city": "Reykjavik"}
+
+    @pytest.mark.parametrize("as_array", [False, True], ids=["object", "array"])
+    @pytest.mark.parametrize("parameters", [None, True, "hello", [False, "hello"]])
+    def test_raw_json_parameters_are_serialized_as_json(
+        self, parser, as_array, parameters
+    ):
+        call = {"name": "inspect", "parameters": parameters}
+        result = parser.extract_tool_calls(json.dumps([call] if as_array else call))
+
+        assert result.tools_called
+        assert len(result.tool_calls) == 1
+        assert json.loads(result.tool_calls[0]["arguments"]) == parameters
+
+    def test_detects_python_tag_parameters(self, parser):
+        """A <|python_tag|> prefix must not block the raw JSON fallback."""
+        text = (
+            '<|python_tag|>{"name": "get_weather", '
+            '"parameters": {"city": "Reykjavik"}}'
+        )
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        assert result.tool_calls[0]["name"] == "get_weather"
+        args = json.loads(result.tool_calls[0]["arguments"])
+        assert args == {"city": "Reykjavik"}
+
+    def test_raw_json_arguments_win_over_parameters(self, parser):
+        """When both keys are present, "arguments" wins."""
+        text = '{"name": "f", "arguments": {"a": 1}, "parameters": {"b": 2}}'
+        result = parser.extract_tool_calls(text)
+
+        assert result.tools_called
+        args = json.loads(result.tool_calls[0]["arguments"])
+        assert args == {"a": 1}
+
+    @pytest.mark.parametrize("as_array", [False, True], ids=["object", "array"])
+    @pytest.mark.parametrize("arguments", ['{ "a": 1 }', ""])
+    def test_raw_json_explicit_argument_strings_are_preserved(
+        self, parser, as_array, arguments
+    ):
+        call = {"name": "inspect", "arguments": arguments, "parameters": {"b": 2}}
+        result = parser.extract_tool_calls(json.dumps([call] if as_array else call))
+
+        assert result.tools_called
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0]["arguments"] == arguments
 
     def test_no_tool_call(self, parser):
         """Test text without tool calls."""
@@ -2035,6 +2375,97 @@ class TestQwenFunctionFormat:
         assert result.tools_called
         assert result.tool_calls[0]["name"] == "get_weather"
 
+    @pytest.mark.parametrize(
+        ("raw_value", "expected"),
+        [
+            ("DIRECT_OK\n", "DIRECT_OK\n"),
+            ("  padded  ", "  padded  "),
+            ("a\nb", "a\nb"),
+            ("\nDIRECT_OK\n\n", "DIRECT_OK\n"),
+            ("\n  padded  \n", "  padded  "),
+            ("", ""),
+            ("\n", "\n"),
+            ("\n\n", ""),
+            ("\n\n\n", "\n"),
+            ("\nDIRECT_OK", "\nDIRECT_OK"),
+            ("\t padded\t", "\t padded\t"),
+        ],
+    )
+    def test_parameter_preserves_significant_whitespace(
+        self, parser, raw_value, expected
+    ):
+        """Function-style argument bytes survive except paired framing newlines (#808)."""
+        output = (
+            f"<function=write><parameter=content>{raw_value}</parameter></function>"
+        )
+
+        result = parser.extract_tool_calls(output)
+
+        assert result.tools_called
+        assert json.loads(result.tool_calls[0]["arguments"]) == {"content": expected}
+
+    @pytest.mark.parametrize(
+        ("raw_value", "expected"),
+        [("\n42\n", 42), ("\ntrue\n", True), ("\nnull\n", None)],
+    )
+    def test_parameter_keeps_json_literals(self, parser, raw_value, expected):
+        """Removing framing newlines retains scalar JSON argument types."""
+        output = f"<function=write><parameter=value>{raw_value}</parameter></function>"
+
+        result = parser.extract_tool_calls(output)
+
+        assert result.tools_called
+        assert json.loads(result.tool_calls[0]["arguments"]) == {"value": expected}
+
+    def test_streaming_parameter_preserves_trailing_newline(self, parser):
+        """Chunking a function call must not discard the final value newline."""
+        chunks = [
+            "<function=write>",
+            "<parameter=content>DIRECT_OK",
+            "\n</parameter>",
+            "</function>",
+        ]
+        text = ""
+        calls = []
+        for chunk in chunks:
+            previous = text
+            text += chunk
+            event = parser.extract_tool_calls_streaming(previous, text, chunk)
+            calls.extend((event or {}).get("tool_calls", []))
+
+        assert len(calls) == 1
+        assert json.loads(calls[0]["function"]["arguments"]) == {
+            "content": "DIRECT_OK\n"
+        }
+
+    @pytest.mark.parametrize(
+        ("raw_value", "expected"),
+        [("\n", "\n"), ("\n\n", ""), ("\n\n\n", "\n"), ("", "")],
+    )
+    @pytest.mark.parametrize("chunk_size", [1, 7])
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_streaming_parameter_preserves_newline_only_value(
+        self, parser, raw_value, expected, chunk_size, wrapped
+    ):
+        """A single newline cannot serve as both framing delimiters (#808)."""
+        output = (
+            f"<function=write><parameter=content>{raw_value}</parameter></function>"
+        )
+        if wrapped:
+            output = f"<tool_call>\n{output}\n</tool_call>"
+
+        text = ""
+        calls = []
+        for offset in range(0, len(output), chunk_size):
+            chunk = output[offset : offset + chunk_size]
+            previous = text
+            text += chunk
+            event = parser.extract_tool_calls_streaming(previous, text, chunk)
+            calls.extend((event or {}).get("tool_calls", []))
+
+        assert len(calls) == 1
+        assert json.loads(calls[0]["function"]["arguments"]) == {"content": expected}
+
 
 class TestQwenMixedFormatAndTruncation:
     """Regression tests for multi-format extraction and truncated output.
@@ -2393,3 +2824,88 @@ class TestGLM47ToolParser:
                 assert args == {}
 
         assert tool_calls_found, "Zero-argument tool call should have been detected"
+
+
+class TestStreamingTwoToolCalls:
+    """Two tool calls in one streamed response come out as two calls (#833)."""
+
+    CALLS = [("get_weather", "city", "Paris"), ("Bash", "command", "ls")]
+
+    # (prefix, per-call template, suffix); the template gets name, key, value, index.
+    FORMATS = {
+        "auto": (
+            AutoToolParser,
+            "",
+            '<tool_call>{{"name": "{0}", "arguments": {{"{1}": "{2}"}}}}</tool_call>',
+            "",
+        ),
+        "hermes": (
+            HermesToolParser,
+            "",
+            '<tool_call>{{"name": "{0}", "arguments": {{"{1}": "{2}"}}}}</tool_call>',
+            "",
+        ),
+        "glm47": (
+            Glm47ToolParser,
+            "",
+            "<tool_call>{0}\n<arg_key>{1}</arg_key><arg_value>{2}</arg_value>\n</tool_call>",
+            "",
+        ),
+        "nemotron": (
+            NemotronToolParser,
+            "",
+            "<tool_call><function={0}><parameter={1}>{2}</parameter></function></tool_call>",
+            "",
+        ),
+        "functionary": (
+            FunctionaryToolParser,
+            "",
+            '<function={0}>{{"{1}": "{2}"}}</function>',
+            "",
+        ),
+        "kimi": (
+            KimiToolParser,
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.{0}:{3}<|tool_call_argument_begin|>"
+            '{{"{1}": "{2}"}}<|tool_call_end|>',
+            "<|tool_calls_section_end|>",
+        ),
+        "deepseek": (
+            DeepSeekToolParser,
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>{0}\n```json\n"
+            '{{"{1}": "{2}"}}\n```<｜tool▁call▁end｜>',
+            "<｜tool▁calls▁end｜>",
+        ),
+    }
+
+    @pytest.mark.parametrize("name", list(FORMATS))
+    def test_each_call_streamed_once(self, name):
+        parser_cls, prefix, template, suffix = self.FORMATS[name]
+        parser = parser_cls()
+        text = (
+            prefix
+            + "".join(template.format(*call, i) for i, call in enumerate(self.CALLS))
+            + suffix
+        )
+
+        # Tags are special tokens, so each arrives as one whole delta.
+        streamed = []
+        accumulated = ""
+        for delta in filter(None, re.split(r"(<[^>]*>)", text)):
+            prev = accumulated
+            accumulated += delta
+            r = parser.extract_tool_calls_streaming(
+                previous_text=prev,
+                current_text=accumulated,
+                delta_text=delta,
+            )
+            if r is not None:
+                streamed.extend(r.get("tool_calls") or [])
+
+        assert [tc["index"] for tc in streamed] == [0, 1]
+        assert [tc["function"]["name"] for tc in streamed] == ["get_weather", "Bash"]
+        assert [json.loads(tc["function"]["arguments"]) for tc in streamed] == [
+            {"city": "Paris"},
+            {"command": "ls"},
+        ]

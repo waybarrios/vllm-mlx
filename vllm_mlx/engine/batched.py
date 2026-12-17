@@ -12,13 +12,24 @@ LLM engine), so text-only requests must also be routed through it.
 """
 
 import asyncio
+import gc
 import inspect
 import logging
 import os
+import re
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, TypeVar, cast
+
+if TYPE_CHECKING:
+    from ..engine_core import AsyncEngineCore
+    from ..mllm_scheduler import MLLMScheduler
+    from ..models.mllm import MLXMultimodalLM
+    from mlx.nn import Module
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 import mlx.core as mx
 
@@ -31,8 +42,61 @@ from .base import (
     run_blocking_startup_work,
 )
 from .chat_template_safety import normalize_messages_for_chat_template
+from .drafter_capabilities import (
+    continuous_batching_capability,
+    explicit_bool,
+)
 
 logger = logging.getLogger(__name__)
+
+_ResultT = TypeVar("_ResultT")
+
+
+_MLX_CACHE_SUFFIX_MULTIPLIERS = {
+    "b": 1,
+    "kb": 1024,
+    "mb": 1024**2,
+    "gb": 1024**3,
+    "tb": 1024**4,
+}
+
+
+class _NonPositiveLimitError(ValueError):
+    """Non-positive MLX_BUFFER_CACHE_LIMIT value."""
+
+    pass
+
+
+def _parse_mlx_buffer_cache_limit(raw: str) -> int:
+    """Parse MLX_BUFFER_CACHE_LIMIT; bare values integer-only, suffixed may be float."""
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid MLX_BUFFER_CACHE_LIMIT={raw!r}")
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"invalid MLX_BUFFER_CACHE_LIMIT={raw!r}")
+    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([A-Za-z]*)", text)
+    if match is None:
+        raise ValueError(f"invalid MLX_BUFFER_CACHE_LIMIT={raw!r}")
+    number_text, suffix = match.groups()
+    suffix = suffix.lower()
+    if not suffix:
+        try:
+            limit = int(number_text)
+        except ValueError:
+            raise ValueError(f"invalid MLX_BUFFER_CACHE_LIMIT={raw!r}") from None
+        if limit <= 0:
+            raise _NonPositiveLimitError(f"non-positive MLX_BUFFER_CACHE_LIMIT={raw!r}")
+        return limit
+    if suffix not in _MLX_CACHE_SUFFIX_MULTIPLIERS:
+        raise ValueError(f"invalid MLX_BUFFER_CACHE_LIMIT={raw!r}")
+    number = float(number_text)
+    try:
+        limit = int(number * _MLX_CACHE_SUFFIX_MULTIPLIERS[suffix])
+    except OverflowError:
+        raise ValueError(f"invalid MLX_BUFFER_CACHE_LIMIT={raw!r}") from None
+    if limit <= 0:
+        raise _NonPositiveLimitError(f"non-positive MLX_BUFFER_CACHE_LIMIT={raw!r}")
+    return limit
 
 
 def _resolve_metal_buffer_cache_limit(
@@ -43,20 +107,21 @@ def _resolve_metal_buffer_cache_limit(
     env_limit = os.environ.get("MLX_BUFFER_CACHE_LIMIT")
     if env_limit:
         try:
-            limit = int(env_limit)
-        except ValueError:
-            logger.warning(
-                "Ignoring invalid MLX_BUFFER_CACHE_LIMIT=%r; using device-scaled cap",
-                env_limit,
-            )
-        else:
-            if limit > 0:
-                return limit, "MLX_BUFFER_CACHE_LIMIT"
+            limit = _parse_mlx_buffer_cache_limit(env_limit)
+        except _NonPositiveLimitError:
             logger.warning(
                 "Ignoring non-positive MLX_BUFFER_CACHE_LIMIT=%r; "
                 "using device-scaled cap",
                 env_limit,
             )
+        except ValueError:
+            logger.warning(
+                "Ignoring invalid MLX_BUFFER_CACHE_LIMIT=%r; "
+                "using device-scaled cap",
+                env_limit,
+            )
+        else:
+            return limit, "MLX_BUFFER_CACHE_LIMIT"
 
     return int(max_recommended * gpu_memory_utilization), "device-scaled"
 
@@ -127,12 +192,20 @@ class BatchedEngine(BaseEngine):
         mllm_draft_kind: str | None = None,
         mllm_draft_block_size: int | None = None,
         default_mllm_draft: bool = False,
+        specprefill_enabled: bool = False,
+        specprefill_threshold: int = 8192,
+        specprefill_keep_pct: float = 0.3,
+        specprefill_backbone_pct: float = 0.0,
+        specprefill_draft_model: str | None = None,
+        model_path: str | None = None,
     ):
         """
         Initialize the batched engine.
 
         Args:
-            model_name: HuggingFace model name or local path
+            model_name: HuggingFace model name or local path. This is the
+                model's identity: name-based defaults (thinking, Qwen3 EOS)
+                key on it.
             trust_remote_code: Whether to trust remote code
             scheduler_config: Optional scheduler configuration
             stream_interval: Tokens to batch before streaming (1=every token)
@@ -141,8 +214,17 @@ class BatchedEngine(BaseEngine):
                 limit and emergency threshold (0.0-1.0, default 0.90)
             default_mllm_draft: Enable the configured assistant drafter unless a
                 request explicitly sets ``mllm_draft`` to false.
+            specprefill_enabled: Enable media-aware SpecPrefill for supported VLMs
+            specprefill_threshold: Minimum media prompt tokens before engagement
+            specprefill_keep_pct: Fraction of prompt chunks to retain
+            specprefill_backbone_pct: Fraction reserved for uniform coverage
+            specprefill_draft_model: Small text model used to score prompt tokens
+            model_path: Already-resolved local snapshot to load ``model_name``
+                from. Used only for loading and config.json inspection, never
+                for name heuristics. Defaults to ``model_name``.
         """
         self._model_name = model_name
+        self._model_path = model_path or model_name
         self._created_at = time.time()
         self._trust_remote_code = trust_remote_code
         self._scheduler_config = scheduler_config
@@ -152,17 +234,24 @@ class BatchedEngine(BaseEngine):
         self._mllm_draft_kind = mllm_draft_kind
         self._mllm_draft_block_size = mllm_draft_block_size
         self._default_mllm_draft = default_mllm_draft
-        self._is_mllm = force_mllm or is_mllm_model(model_name)
+        self._specprefill_enabled = specprefill_enabled
+        self._specprefill_threshold = specprefill_threshold
+        self._specprefill_keep_pct = specprefill_keep_pct
+        self._specprefill_backbone_pct = specprefill_backbone_pct
+        self._specprefill_draft_model_path = specprefill_draft_model
+        self._specprefill_draft_model: "Module | None" = None
+        self._is_mllm = force_mllm or is_mllm_model(self._model_path)
 
-        self._model = None
-        self._processor = None  # For MLLM
-        self._tokenizer = None  # For LLM
-        self._engine = None  # AsyncEngineCore for LLM
-        self._mllm_scheduler = None  # MLLMScheduler for MLLM
-        self._mllm_instance = None  # MLXMultimodalLM instance
+        self._model: Any | None = None
+        self._processor: Any | None = None  # For MLLM
+        self._tokenizer: Any | None = None  # For LLM
+        self._engine: "AsyncEngineCore | None" = None  # AsyncEngineCore for LLM
+        self._mllm_scheduler: "MLLMScheduler | None" = None  # MLLMScheduler for MLLM
+        self._mllm_instance: "MLXMultimodalLM | None" = None  # MLXMultimodalLM instance
         self._loaded = False
         # Single thread that owns the model; see _generation_worker.
         self._generation_executor: ThreadPoolExecutor | None = None
+        self._generation_thread_id: int | None = None
 
     @property
     def model_name(self) -> str:
@@ -267,27 +356,78 @@ class BatchedEngine(BaseEngine):
         engine loop.
         """
         if self._generation_executor is None:
+            self._generation_thread_id = None
             self._generation_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="engine-core"
+                max_workers=1,
+                thread_name_prefix="engine-core",
+                initializer=self._record_generation_thread,
             )
         return self._generation_executor
+
+    def _record_generation_thread(self) -> None:
+        """Record the sole worker thread so synchronous calls cannot deadlock."""
+        self._generation_thread_id = threading.get_ident()
+
+    def _run_on_generation_worker_sync(
+        self, operation: Callable[[], _ResultT]
+    ) -> _ResultT:
+        """Run an MLX operation on its owner while preserving a sync API."""
+        if threading.get_ident() == getattr(self, "_generation_thread_id", None):
+            return operation()
+        return self._generation_worker().submit(operation).result()
+
+    async def _run_on_generation_worker(
+        self, operation: Callable[[], _ResultT]
+    ) -> _ResultT:
+        """Run an MLX operation on the thread that owns the text model."""
+        result: _ResultT = await run_blocking_startup_work(
+            operation, executor=self._generation_worker()
+        )
+        return result
 
     def _prepare_mllm_model(self) -> None:
         """Load the MLLM model before scheduler startup."""
         from ..models.mllm import MLXMultimodalLM
 
-        max_kv_size = getattr(self._scheduler_config, "max_kv_size", 0)
-        self._mllm_instance = MLXMultimodalLM(
-            self._model_name,
-            trust_remote_code=self._trust_remote_code,
-            max_kv_size=max_kv_size,
-            draft_model=self._mllm_draft_model,
-            draft_kind=self._mllm_draft_kind,
-            draft_block_size=self._mllm_draft_block_size,
-        )
-        self._mllm_instance.load()
-        self._model = self._mllm_instance.model
-        self._processor = self._mllm_instance.processor
+        if self._model is None or self._processor is None:
+            max_kv_size = getattr(self._scheduler_config, "max_kv_size", 0)
+            self._mllm_instance = MLXMultimodalLM(
+                self._model_path,
+                trust_remote_code=self._trust_remote_code,
+                max_kv_size=max_kv_size,
+                draft_model=self._mllm_draft_model,
+                draft_kind=self._mllm_draft_kind,
+                draft_block_size=self._mllm_draft_block_size,
+            )
+            self._mllm_instance.load()
+            self._model = self._mllm_instance.model
+            self._processor = self._mllm_instance.processor
+
+        if (
+            self._specprefill_enabled
+            and self._specprefill_draft_model_path
+            and self._specprefill_draft_model is None
+        ):
+            try:
+                from mlx_lm import load as mlx_lm_load
+
+                # No return_config request means the result is a pair.
+                self._specprefill_draft_model, _ = cast(
+                    "tuple[Module, TokenizerWrapper]",
+                    mlx_lm_load(self._specprefill_draft_model_path),
+                )
+                logger.info(
+                    "Media SpecPrefill draft loaded: model=%s threshold=%d keep=%.0f%%",
+                    self._specprefill_draft_model_path,
+                    self._specprefill_threshold,
+                    self._specprefill_keep_pct * 100,
+                )
+            except Exception:
+                self._specprefill_draft_model = None
+                logger.exception(
+                    "Media SpecPrefill draft load failed; media requests will "
+                    "use dense prefill"
+                )
 
         # Set Metal memory limits (same as LLM path)
         try:
@@ -295,9 +435,13 @@ class BatchedEngine(BaseEngine):
 
             if mx.metal.is_available():
                 device_info = mx.device_info()
-                max_recommended = device_info.get(
-                    "max_recommended_working_set_size",
-                    device_info.get("memory_size", 0),
+                # MLX memory-size fields are integer byte counts.
+                max_recommended = cast(
+                    int,
+                    device_info.get(
+                        "max_recommended_working_set_size",
+                        device_info.get("memory_size", 0),
+                    ),
                 )
                 if max_recommended > 0:
                     soft_limit = int(max_recommended * self._gpu_memory_utilization)
@@ -407,17 +551,25 @@ class BatchedEngine(BaseEngine):
             max_kv_size=max_kv_size,
             ssd_cache_dir=ssd_cache_dir,
             ssd_cache_max_gb=ssd_cache_max_gb,
+            specprefill_enabled=self._specprefill_enabled,
+            specprefill_threshold=self._specprefill_threshold,
+            specprefill_keep_pct=self._specprefill_keep_pct,
+            specprefill_backbone_pct=self._specprefill_backbone_pct,
             **mllm_extra,
         )
 
         # Create and start MLLM scheduler
-        scheduler_kwargs = {}
+        scheduler_kwargs: dict[str, Any] = {
+            "specprefill_draft_model": self._specprefill_draft_model,
+        }
         if self._mllm_draft_model is not None:
-            scheduler_kwargs = {
-                "draft_model": getattr(self._mllm_instance, "_draft_model", None),
-                "draft_kind": self._mllm_draft_kind,
-                "draft_block_size": self._mllm_draft_block_size,
-            }
+            scheduler_kwargs.update(
+                {
+                    "draft_model": getattr(self._mllm_instance, "_draft_model", None),
+                    "draft_kind": self._mllm_draft_kind,
+                    "draft_block_size": self._mllm_draft_block_size,
+                }
+            )
         self._mllm_scheduler = MLLMScheduler(
             model=self._model,
             processor=self._processor,
@@ -441,7 +593,8 @@ class BatchedEngine(BaseEngine):
         from mlx_lm.utils import _download
 
         model = self._model
-        model_path = Path(_download(self._model_name))
+        assert model is not None
+        model_path = Path(_download(self._model_path))
         config_path = model_path / "config.json"
         if not config_path.exists():
             logger.warning("[MTP-MLLM] No config.json found, skipping MTP")
@@ -489,15 +642,18 @@ class BatchedEngine(BaseEngine):
             return
 
         # Build tokenizer config
-        tokenizer_config = {"trust_remote_code": self._trust_remote_code}
+        tokenizer_config: dict[str, Any] = {
+            "trust_remote_code": self._trust_remote_code
+        }
 
         # Qwen3 fix
         if "qwen3" in self._model_name.lower() or "Qwen3" in self._model_name:
             tokenizer_config["eos_token"] = "<|im_end|>"
 
         self._model, self._tokenizer = load_model_with_fallback(
-            self._model_name,
+            self._model_path,
             tokenizer_config=tokenizer_config,
+            model_id=self._model_name,
         )
 
         # Validate MTP support if enabled
@@ -522,9 +678,13 @@ class BatchedEngine(BaseEngine):
 
             if mx.metal.is_available():
                 device_info = mx.device_info()
-                max_recommended = device_info.get(
-                    "max_recommended_working_set_size",
-                    device_info.get("memory_size", 0),
+                # MLX memory-size fields are integer byte counts.
+                max_recommended = cast(
+                    int,
+                    device_info.get(
+                        "max_recommended_working_set_size",
+                        device_info.get("memory_size", 0),
+                    ),
                 )
                 if max_recommended > 0:
                     soft_limit = int(max_recommended * self._gpu_memory_utilization)
@@ -584,26 +744,54 @@ class BatchedEngine(BaseEngine):
 
         await self._engine.engine.start()
 
+    def is_healthy(self) -> bool:
+        """Check whether the underlying scheduler/engine loop is still alive."""
+        if not self._loaded:
+            return True
+        if self._mllm_scheduler is not None and not self._mllm_scheduler.is_healthy():
+            return False
+        if self._engine is not None and not self._engine.engine.is_healthy():
+            return False
+        return True
+
     async def stop(self) -> None:
         """Stop the engine and cleanup resources."""
-        if self._mllm_scheduler:
-            await self._mllm_scheduler.stop()
-            self._mllm_scheduler = None
+        mllm_scheduler = self._mllm_scheduler
+        if mllm_scheduler is not None:
+            await mllm_scheduler.stop()
 
-        if self._engine:
-            await self._engine.stop()
-            self._engine.engine.close()
-            self._engine = None
+        engine = self._engine
+        if engine is not None:
+            await engine.stop()
+            await self._run_on_generation_worker(engine.engine.close)
 
+        generation_executor = self._generation_executor
+        if generation_executor is not None:
+            # Flush thread-local MLX state before retiring the thread that owns
+            # the text model and its streams. The dispatch drains before
+            # propagating cancellation, so skipped cleanup remains retryable.
+            await self._run_on_generation_worker(mx.clear_cache)
+            generation_executor.shutdown(wait=True)
+            self._generation_executor = None
+            self._generation_thread_id = None
+
+        self._mllm_scheduler = None
+        self._engine = None
         self._model = None
         self._tokenizer = None
         self._processor = None
         self._mllm_instance = None
+        self._specprefill_draft_model = None
         self._loaded = False
-        if self._generation_executor is not None:
-            # The model and its streams lived on this thread; both go with it.
-            self._generation_executor.shutdown(wait=True)
-            self._generation_executor = None
+
+        # Chunked prefill and MTP patch closures over the batch generator onto
+        # the generator itself, so it (and the model it reaches) sits in a
+        # reference cycle that dropping the attributes above cannot free. An
+        # idle server can go a long time without a full collection, so collect
+        # now (with the locals above released, or they keep the cycle
+        # reachable), then hand the freed buffers back to the OS.
+        mllm_scheduler = engine = generation_executor = None
+        gc.collect()
         mx.clear_cache()
         logger.info("BatchedEngine stopped")
 
@@ -648,7 +836,7 @@ class BatchedEngine(BaseEngine):
             # Per-request enable_thinking override; default: True unless coder model.
             if enable_thinking is None:
                 enable_thinking = "coder" not in self._model_name.lower()
-            template_kwargs = {
+            template_kwargs: dict[str, Any] = {
                 "tokenize": False,
                 "add_generation_prompt": True,
                 "enable_thinking": enable_thinking,
@@ -666,9 +854,10 @@ class BatchedEngine(BaseEngine):
                 tokenizer_applicator = tokenizer
 
             try:
-                return template_applicator.apply_chat_template(
+                prompt: str = template_applicator.apply_chat_template(
                     messages, **template_kwargs
                 )
+                return prompt
             except ValueError as e:
                 # Some HF processors define apply_chat_template but do not carry
                 # a template (e.g. Gemma-3 processor). Retry on tokenizer.
@@ -676,9 +865,10 @@ class BatchedEngine(BaseEngine):
                     tokenizer_applicator is not None
                     and "does not have a chat template" in str(e)
                 ):
-                    return tokenizer_applicator.apply_chat_template(
+                    prompt = tokenizer_applicator.apply_chat_template(
                         messages, **template_kwargs
                     )
+                    return prompt
                 raise
             except TypeError as e:
                 # Some templates don't accept extra kwargs; retry without them.
@@ -689,9 +879,10 @@ class BatchedEngine(BaseEngine):
                     *(chat_template_kwargs or {}).keys(),
                 ]:
                     template_kwargs.pop(key, None)
-                return template_applicator.apply_chat_template(
+                prompt = template_applicator.apply_chat_template(
                     messages, **template_kwargs
                 )
+                return prompt
         else:
             # Fallback for models without apply_chat_template
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
@@ -722,7 +913,7 @@ class BatchedEngine(BaseEngine):
                 continue
             content = msg.get("content")
             if isinstance(content, list):
-                new_content = []
+                new_content: list[dict | str] = []
                 for part in content:
                     if isinstance(part, dict) and part.get("type") == "image_url":
                         new_content.append({"type": "image"})
@@ -786,6 +977,9 @@ class BatchedEngine(BaseEngine):
                 repetition_penalty=kwargs.pop("repetition_penalty", 1.0),
                 logits_processors=kwargs.pop("logits_processors", None),
                 mllm_draft=bool(kwargs.pop("mllm_draft", self._default_mllm_draft)),
+                specprefill=kwargs.pop("specprefill", None),
+                specprefill_keep_pct=kwargs.pop("specprefill_keep_pct", None),
+                specprefill_backbone_pct=kwargs.pop("specprefill_backbone_pct", None),
             )
 
             return GenerationOutput(
@@ -796,6 +990,7 @@ class BatchedEngine(BaseEngine):
                 finish_reason=output.finish_reason,
                 mtp_drafts=output.mtp_drafts,
                 mtp_accepted=output.mtp_accepted,
+                specprefill_outcome=getattr(output, "specprefill_outcome", None),
             )
 
         # Use LLM engine for text-only (non-MLLM models)
@@ -813,6 +1008,7 @@ class BatchedEngine(BaseEngine):
             logits_processors=kwargs.pop("logits_processors", None),
         )
 
+        assert self._engine is not None
         output = await self._engine.generate(
             prompt=prompt,
             sampling_params=sampling_params,
@@ -826,6 +1022,8 @@ class BatchedEngine(BaseEngine):
             prompt_tokens=output.prompt_tokens,
             completion_tokens=output.completion_tokens,
             finish_reason=output.finish_reason,
+            mtp_drafts=output.mtp_drafts,
+            mtp_accepted=output.mtp_accepted,
         )
 
     async def stream_generate(
@@ -876,6 +1074,9 @@ class BatchedEngine(BaseEngine):
                 repetition_penalty=kwargs.pop("repetition_penalty", 1.0),
                 logits_processors=kwargs.pop("logits_processors", None),
                 mllm_draft=bool(kwargs.pop("mllm_draft", self._default_mllm_draft)),
+                specprefill=kwargs.pop("specprefill", None),
+                specprefill_keep_pct=kwargs.pop("specprefill_keep_pct", None),
+                specprefill_backbone_pct=kwargs.pop("specprefill_backbone_pct", None),
             )
 
             async for output in self._mllm_scheduler.stream_outputs(request_id):
@@ -888,6 +1089,7 @@ class BatchedEngine(BaseEngine):
                     finish_reason=output.finish_reason,
                     mtp_drafts=output.mtp_drafts,
                     mtp_accepted=output.mtp_accepted,
+                    specprefill_outcome=getattr(output, "specprefill_outcome", None),
                 )
             return
 
@@ -907,6 +1109,7 @@ class BatchedEngine(BaseEngine):
         )
 
         prefix_boundary = kwargs.pop("prefix_boundary", 0)
+        assert self._engine is not None
         request_id = await self._engine.add_request(
             prompt=prompt,
             sampling_params=sampling_params,
@@ -923,6 +1126,8 @@ class BatchedEngine(BaseEngine):
                 completion_tokens=output.completion_tokens,
                 finished=output.finished,
                 finish_reason=output.finish_reason,
+                mtp_drafts=output.mtp_drafts,
+                mtp_accepted=output.mtp_accepted,
             )
 
     async def chat(
@@ -1141,7 +1346,7 @@ class BatchedEngine(BaseEngine):
 
     def get_stats(self) -> dict[str, Any]:
         """Get engine statistics."""
-        stats = {
+        stats: dict[str, Any] = {
             "engine_type": "batched",
             "model_name": self._model_name,
             "uptime_seconds": time.time() - self._created_at,
@@ -1161,6 +1366,7 @@ class BatchedEngine(BaseEngine):
                 "num_requests_processed",
                 "total_prompt_tokens",
                 "total_completion_tokens",
+                "steps_executed",
                 "metal_active_memory_gb",
                 "metal_peak_memory_gb",
                 "metal_cache_memory_gb",
@@ -1169,6 +1375,7 @@ class BatchedEngine(BaseEngine):
                 "prefix_cache",
                 "batch_generator",
                 "mtp",
+                "specprefill",
                 "requests",
             ):
                 if key in mllm_stats:
@@ -1177,13 +1384,20 @@ class BatchedEngine(BaseEngine):
                 mtp_stats = stats.setdefault("mtp", {})
                 mtp_stats.setdefault("enabled", True)
                 mtp_stats.setdefault("implementation", "external_assistant")
+                if "continuous_batching_supported" in mtp_stats:
+                    batch_capability = explicit_bool(
+                        mtp_stats["continuous_batching_supported"]
+                    )
+                else:
+                    loaded_drafter = getattr(self._mllm_instance, "_draft_model", None)
+                    batch_capability = continuous_batching_capability(loaded_drafter)
                 mtp_stats.update(
                     {
                         "draft_model": self._mllm_draft_model,
                         "draft_kind": self._mllm_draft_kind,
                         "draft_block_size": self._mllm_draft_block_size,
                         "default_enabled": self._default_mllm_draft,
-                        "continuous_batching_supported": True,
+                        "continuous_batching_supported": batch_capability,
                     }
                 )
             # MLLM engine is always "running" once loaded
@@ -1210,7 +1424,19 @@ class BatchedEngine(BaseEngine):
         if self._mllm_scheduler is not None:
             return self._mllm_scheduler.clear_runtime_caches()
         if self._engine is not None:
-            return self._engine.clear_runtime_caches()
+            return self._run_on_generation_worker_sync(
+                self._engine.clear_runtime_caches
+            )
+        return None
+
+    async def _clear_runtime_caches_on_owner(self) -> dict[str, Any] | None:
+        """Clear runtime caches on the thread that owns their MLX arrays."""
+        if self._mllm_scheduler is not None:
+            return self.clear_runtime_caches()
+        if self._engine is not None:
+            return await self._run_on_generation_worker(
+                self._engine.clear_runtime_caches
+            )
         return None
 
     async def abort_request(self, request_id: str) -> bool:
@@ -1231,18 +1457,43 @@ class BatchedEngine(BaseEngine):
             if pc is not None:
                 return pc.save_to_disk(cache_dir)
         if self._engine:
-            return self._engine.save_cache_to_disk(cache_dir)
+            return self._run_on_generation_worker_sync(
+                partial(self._engine.save_cache_to_disk, cache_dir)
+            )
+        return False
+
+    async def _save_cache_to_disk_on_owner(self, cache_dir: str) -> bool:
+        """Persist cache data on the model-owner thread."""
+        if self._mllm_scheduler is not None:
+            return self.save_cache_to_disk(cache_dir)
+        if self._engine is not None:
+            return await self._run_on_generation_worker(
+                partial(self._engine.save_cache_to_disk, cache_dir)
+            )
         return False
 
     def load_cache_from_disk(self, cache_dir: str) -> int:
         """Load prefix cache from disk. Returns number of entries loaded."""
         if self._mllm_scheduler:
             self._mllm_scheduler._ensure_batch_generator()
+            assert self._mllm_scheduler.batch_generator is not None
             pc = self._mllm_scheduler.batch_generator.prefix_cache
             if pc is not None:
                 return pc.load_from_disk(cache_dir)
         if self._engine:
-            return self._engine.load_cache_from_disk(cache_dir)
+            return self._run_on_generation_worker_sync(
+                partial(self._engine.load_cache_from_disk, cache_dir)
+            )
+        return 0
+
+    async def _load_cache_from_disk_on_owner(self, cache_dir: str) -> int:
+        """Restore cache data on the model-owner thread."""
+        if self._mllm_scheduler is not None:
+            return self.load_cache_from_disk(cache_dir)
+        if self._engine is not None:
+            return await self._run_on_generation_worker(
+                partial(self._engine.load_cache_from_disk, cache_dir)
+            )
         return 0
 
     def clear_prefix_cache(self) -> None:
@@ -1254,4 +1505,12 @@ class BatchedEngine(BaseEngine):
                 pc.clear()
                 return
         if self._engine and hasattr(self._engine, "clear_prefix_cache"):
-            self._engine.clear_prefix_cache()
+            self._run_on_generation_worker_sync(self._engine.clear_prefix_cache)
+
+    async def _clear_prefix_cache_on_owner(self) -> None:
+        """Clear the prefix cache on the thread that owns its MLX arrays."""
+        if self._mllm_scheduler is not None:
+            self.clear_prefix_cache()
+            return
+        if self._engine is not None and hasattr(self._engine, "clear_prefix_cache"):
+            await self._run_on_generation_worker(self._engine.clear_prefix_cache)
