@@ -713,8 +713,9 @@ class TestMtpWeightProducerContracts:
             events.append(("load", args, kwargs))
             return {"language_model.model.mtp.scales": draft}
 
-        def quantize(model, *, bits, group_size, class_predicate):
-            assert isinstance(model, Model) and (bits, group_size) == (4, 32)
+        def quantize(model, *, bits, group_size, mode, class_predicate):
+            assert isinstance(model, Model)
+            assert (bits, group_size, mode) == (4, 32, "affine")
             capable = types.SimpleNamespace(to_quantized=lambda: None)
             assert class_predicate("layers.0", capable) is nested
             assert class_predicate("model.mtp", capable) is enable_mtp
