@@ -463,6 +463,101 @@ class TestRerankEngine:
         assert loaded.dtype == mx.bfloat16
         assert loaded.tolist() == [[1.5, -2.25, 0.375, 3.0]]
 
+    def test_score_pairs_fills_only_missing_token_type_rows(self):
+        """A pair without segment IDs must not drop its neighbours' IDs."""
+        import numpy as np
+
+        from vllm_mlx.rerank import RerankEngine, SigmoidAdapter
+
+        engine = RerankEngine("test-model")
+
+        mock_model = MagicMock()
+        mock_logits = MagicMock()
+        mock_logits.tolist.return_value = [[0.5], [0.3]]
+        mock_model.return_value = MagicMock(logits=mock_logits)
+
+        encodings = {
+            "segmented": {
+                "input_ids": np.array([[1, 2, 3]]),
+                "attention_mask": np.array([[1, 1, 1]]),
+                "token_type_ids": np.array([[0, 0, 1]]),
+            },
+            "plain": {
+                "input_ids": np.array([[1, 2, 3, 4]]),
+                "attention_mask": np.array([[1, 1, 1, 1]]),
+            },
+        }
+
+        engine._model = mock_model
+        engine._tokenizer = MagicMock(side_effect=lambda q, d, **kw: encodings[d])
+        engine._adapter = SigmoidAdapter()
+
+        engine.score_pairs("query", ["segmented", "plain"])
+        type_ids = mock_model.call_args.kwargs["token_type_ids"]
+        assert type_ids.tolist() == [[0, 0, 1, 0], [0, 0, 0, 0]]
+
+        encodings["empty"] = {
+            **encodings["plain"],
+            "token_type_ids": np.zeros((1, 0), dtype=int),
+        }
+        for documents in (["plain", "plain"], ["empty", "empty"], ["empty"]):
+            engine.score_pairs("query", documents)
+            assert mock_model.call_args.kwargs["token_type_ids"] is None
+
+    def test_score_pairs_segment_ids_change_checkpoint_scores(
+        self, tmp_path, monkeypatch
+    ):
+        """Segment IDs reach the forward pass of a loaded checkpoint (#880)."""
+        import json
+
+        import huggingface_hub
+        import mlx.core as mx
+        import numpy as np
+
+        from vllm_mlx.rerank import RerankEngine, SigmoidAdapter
+
+        config = {
+            "model_type": "bert",
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_labels": 1,
+            "vocab_size": 20,
+            "max_position_embeddings": 32,
+            "type_vocab_size": 2,
+            "hidden_act": "gelu",
+        }
+        weights = _make_bert_weights(config)
+        # Without a pooler, the classifier reads the segment row added at CLS.
+        weights["bert.embeddings.token_type_embeddings.weight"] = mx.array(
+            [[0.0] * 8, [1.0] + [0.0] * 7]
+        )
+        del weights["bert.pooler.dense.weight"], weights["bert.pooler.dense.bias"]
+        weights["classifier.weight"] = mx.array([[0.5] + [0.0] * 7])
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+        monkeypatch.setattr(
+            huggingface_hub, "snapshot_download", lambda name: str(tmp_path)
+        )
+
+        encoding = {
+            "input_ids": np.array([[1, 2, 3, 4]]),
+            "attention_mask": np.array([[1, 1, 1, 1]]),
+        }
+        encodings = {
+            "segmented": {**encoding, "token_type_ids": np.array([[1, 0, 0, 0]])},
+            "plain": encoding,
+        }
+        engine = RerankEngine("fake/tiny-reranker")
+        engine._model = RerankEngine._load_mlx_model("fake/tiny-reranker")
+        engine._tokenizer = MagicMock(side_effect=lambda q, d, **kw: encodings[d])
+        engine._adapter = SigmoidAdapter()
+
+        (segmented,), _ = engine.score_pairs("query", ["segmented"])
+        (plain,), _ = engine.score_pairs("query", ["plain"])
+        assert abs(segmented - plain) > 1e-3
+
 
 # =============================================================================
 # Unit Tests - Classifier Forward Pass
@@ -717,6 +812,44 @@ class TestClassifierForward:
         delta = mx.abs(logits_segmented - logits_none)
         mx.eval(delta)
         assert float(delta[0][0]) > 1e-3
+
+    @pytest.mark.parametrize("rows, outside", [(1, 1), (2, 2), (2, -1)])
+    def test_classifier_forward_uses_row_zero_for_unknown_segments(self, rows, outside):
+        """Segment IDs outside the token-type table must not be looked up."""
+        import mlx.core as mx
+
+        from vllm_mlx.rerank_forward import classifier_forward
+
+        config = {
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_labels": 1,
+            "vocab_size": 20,
+            "max_position_embeddings": 32,
+            "type_vocab_size": rows,
+            "hidden_act": "gelu",
+        }
+        weights = _make_bert_weights(config)
+        # A view into a larger buffer makes the out-of-bounds row nonzero.
+        table = mx.array([[0.0] * 8, *[[1.0] + [0.0] * 7] * 2])
+        weights["bert.embeddings.token_type_embeddings.weight"] = table[:rows]
+        del weights["bert.pooler.dense.weight"], weights["bert.pooler.dense.bias"]
+        weights["classifier.weight"] = mx.array([[0.5] + [0.0] * 7])
+
+        input_ids = mx.array([[1, 2, 3, 4]])
+        attention_mask = mx.array([[1, 1, 1, 1]])
+        logits = classifier_forward(
+            input_ids,
+            attention_mask,
+            weights,
+            config,
+            token_type_ids=mx.array([[outside, 0, outside, outside]]),
+        )
+        expected = classifier_forward(input_ids, attention_mask, weights, config)
+
+        assert logits.tolist()[0] == pytest.approx(expected.tolist()[0], abs=1e-6)
 
 
 def _make_bert_weights(config: dict) -> dict:

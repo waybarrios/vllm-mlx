@@ -143,7 +143,8 @@ def _pair_token_type_row(enc: dict[str, Any]) -> list[int] | None:
     if raw is None:
         return None
     row = raw[0]
-    return row.tolist() if hasattr(row, "tolist") else list(row)
+    row = row.tolist() if hasattr(row, "tolist") else list(row)
+    return row or None
 
 
 class RerankEngine:
@@ -336,17 +337,14 @@ class RerankEngine:
                     padded_mask.append(mask + [0] * pad_len)
                 input_ids = mx.array(padded_ids)
                 attention_mask = mx.array(padded_mask)
-                # Pad segment IDs alongside ids and mask. If any encoding
-                # omits them, pass None so the forward pass uses zeros.
+                # Pad segment IDs alongside ids and mask. Encodings that omit
+                # them get zeros; if all do, pass None.
                 type_rows = [_pair_token_type_row(enc) for _, enc in batch]
                 token_type_ids = None
-                if all(row is not None for row in type_rows):
+                if any(row is not None for row in type_rows):
+                    filled_rows = [row or [] for row in type_rows]
                     token_type_ids = mx.array(
-                        [
-                            row + [0] * (max_len - len(row))
-                            for row in type_rows
-                            if row is not None
-                        ]
+                        [row + [0] * (max_len - len(row)) for row in filled_rows]
                     )
 
             output = self._model(

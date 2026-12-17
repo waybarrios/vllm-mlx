@@ -60,6 +60,10 @@ def classifier_forward(
     position_ids = _position_ids_for_config(config, input_ids, attention_mask)
     if token_type_ids is None:
         token_type_ids = mx.zeros_like(input_ids)
+    else:
+        # MLX does not bounds-check lookups, so IDs outside the table use row 0.
+        in_table = (token_type_ids >= 0) & (token_type_ids < tok_type_emb.shape[0])
+        token_type_ids = mx.where(in_table, token_type_ids, 0)
 
     hidden = word_emb[input_ids] + pos_emb[position_ids] + tok_type_emb[token_type_ids]
     hidden = _layer_norm(hidden, ln_w, ln_b, eps)
