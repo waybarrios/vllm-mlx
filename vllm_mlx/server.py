@@ -53,7 +53,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, NoReturn, TypedDict, TypeVar, overload
 
@@ -895,18 +895,65 @@ def _coerce_logit_bias(logit_bias: dict[str, float]) -> dict[int, float]:
     return coerced
 
 
+def _validate_logit_bias_token_ids(tokenizer: Any, token_ids: Iterable[int]) -> None:
+    """Raise a 400 for token ids that the tokenizer does not have."""
+    id_to_token = getattr(tokenizer, "convert_ids_to_tokens", None)
+    for token_id in token_ids:
+        known = token_id >= 0
+        if known and callable(id_to_token):
+            try:
+                known = id_to_token(token_id) is not None
+            except (IndexError, KeyError, OverflowError, ValueError):
+                known = False
+        if not known:
+            raise HTTPException(
+                status_code=400,
+                detail=f"logit_bias token id is not in the vocabulary: {token_id}",
+            )
+
+
+def _make_logit_bias_processor(
+    logit_bias: dict[int, float],
+) -> Callable[[Any, Any], Any]:
+    """Build a logit bias processor that never indexes past the logits.
+
+    MLX does not check bounds, so an id past the end can crash the process. A
+    tokenizer may have more tokens than the model has logits, so the real width
+    is only known here.
+    """
+    from mlx_lm.sample_utils import make_logits_processors
+
+    processors: list[Callable[[Any, Any], Any]] | None = None
+
+    def process(tokens: Any, logits: Any) -> Any:
+        nonlocal processors
+        if processors is None:
+            width = logits.shape[-1]
+            processors = make_logits_processors(
+                logit_bias={i: bias for i, bias in logit_bias.items() if i < width}
+            )
+        for processor in processors:
+            logits = processor(tokens, logits)
+        return logits
+
+    return process
+
+
 def _attach_logit_bias_processor(
-    chat_kwargs: ChatGenerationKwargs, logit_bias: dict[str, float] | None
+    chat_kwargs: ChatGenerationKwargs,
+    logit_bias: dict[str, float] | None,
+    tokenizer: Any = None,
 ):
     if not logit_bias:
         return
 
-    from mlx_lm.sample_utils import make_logits_processors
-
-    processors = make_logits_processors(logit_bias=_coerce_logit_bias(logit_bias))
-    if processors:
-        existing = chat_kwargs.get("logits_processors") or []
-        chat_kwargs["logits_processors"] = list(existing) + list(processors)
+    coerced = _coerce_logit_bias(logit_bias)
+    _validate_logit_bias_token_ids(tokenizer, coerced)
+    existing = chat_kwargs.get("logits_processors") or []
+    chat_kwargs["logits_processors"] = [
+        *existing,
+        _make_logit_bias_processor(coerced),
+    ]
 
 
 def _prepare_chat_completion_invocation(
@@ -937,7 +984,11 @@ def _prepare_chat_completion_invocation(
         "presence_penalty": _resolve_presence_penalty(request.presence_penalty),
         "repetition_penalty": _resolve_repetition_penalty(request.repetition_penalty),
     }
-    _attach_logit_bias_processor(chat_kwargs, getattr(request, "logit_bias", None))
+    _attach_logit_bias_processor(
+        chat_kwargs,
+        getattr(request, "logit_bias", None),
+        _get_engine_tokenizer(engine),
+    )
 
     if has_media:
         chat_kwargs["images"] = images if images else None
