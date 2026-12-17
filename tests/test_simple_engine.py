@@ -19,6 +19,39 @@ class TestSimpleEngineConcurrency:
     def anyio_backend(self):
         return "asyncio"
 
+    async def test_chat_aggregates_overridden_stream_without_model(self):
+        from vllm_mlx.engine.base import GenerationOutput
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        calls = []
+
+        class StreamEngine:
+            _loaded = True
+            chat = SimpleEngine.chat
+
+            async def stream_chat(self, **kwargs):
+                calls.append(kwargs)
+                yield GenerationOutput(text="partial", finished=False)
+                yield GenerationOutput(
+                    text="streamed response",
+                    tokens=[7, 8],
+                    prompt_tokens=3,
+                    completion_tokens=2,
+                    finish_reason="length",
+                )
+
+        engine = StreamEngine()
+        messages = [{"role": "user", "content": "hello"}]
+        result = await engine.chat(messages, max_tokens=2)
+
+        assert result.text == "streamed response"
+        assert result.tokens == [7, 8]
+        assert result.prompt_tokens == 3
+        assert result.completion_tokens == 2
+        assert result.finish_reason == "length"
+        assert calls[0]["messages"] is messages
+        assert calls[0]["max_tokens"] == 2
+
     @pytest.fixture
     def mock_model(self):
         """Create a mock model that tracks concurrent calls."""
@@ -74,25 +107,31 @@ class TestSimpleEngineConcurrency:
         model = MagicMock()
         model.tokenizer = MagicMock()
         model.tokenizer.encode = MagicMock(return_value=[1, 2, 3])
+        model.tokenizer.apply_chat_template = MagicMock(return_value="prompt")
 
         # Track concurrent executions
         model._concurrent_count = 0
         model._max_concurrent = 0
 
-        def chat_side_effect(**kwargs):
+        # chat() aggregates over stream_generate for text models, so the
+        # concurrency tracking lives there.
+        def stream_generate_side_effect(**kwargs):
             model._concurrent_count += 1
             model._max_concurrent = max(model._max_concurrent, model._concurrent_count)
             import time
 
             time.sleep(0.05)
             model._concurrent_count -= 1
-            result = MagicMock()
-            result.text = "test response"
-            result.tokens = [1, 2, 3]
-            result.finish_reason = "stop"
-            return result
+            chunk = MagicMock()
+            chunk.text = "test response"
+            chunk.tokens = [1, 2, 3]
+            chunk.finished = True
+            chunk.finish_reason = "stop"
+            chunk.prompt_tokens = 3
+            chunk.completion_tokens = 3
+            yield chunk
 
-        model.chat = MagicMock(side_effect=chat_side_effect)
+        model.stream_generate = MagicMock(side_effect=stream_generate_side_effect)
         return model
 
     @pytest.mark.anyio
@@ -2181,7 +2220,8 @@ class TestSimpleEngineConcurrency:
         assert seen["tokens"] == [10, 11, 12, 13]
 
     @pytest.mark.anyio
-    async def test_specprefill_success_preserves_mtp_path(self):
+    @pytest.mark.parametrize("mtp", [False, True])
+    async def test_specprefill_success_preserves_mtp_path(self, mtp):
         """Successful sparse prefill should continue through the normal MTP path."""
         from types import SimpleNamespace
 
@@ -2216,13 +2256,13 @@ class TestSimpleEngineConcurrency:
         )
 
         text_model = MagicMock()
-        text_model.mtp = object()
+        text_model.mtp = object() if mtp else None
         text_model.make_mtp_cache.return_value = ["mtp-cache"]
 
         engine = SimpleEngine(
             "test-model",
             force_mllm=True,
-            mtp=True,
+            mtp=mtp,
             mtp_num_draft_tokens=4,
             specprefill_enabled=True,
             specprefill_threshold=1,
@@ -2277,11 +2317,103 @@ class TestSimpleEngineConcurrency:
             "min_p": 0.0,
         }
         assert captured["prompt"] == [17]
-        assert captured["kwargs"]["mtp"] is True
-        assert captured["kwargs"]["prompt_cache"] == ["backbone-cache", "mtp-cache"]
+        # mlx-lm's generate_step has no ``mtp`` parameter and rejects it.
+        assert "mtp" not in captured["kwargs"]
+        if mtp:
+            assert captured["kwargs"]["prompt_cache"] == ["backbone-cache", "mtp-cache"]
+        else:
+            assert captured["kwargs"]["prompt_cache"] == ["backbone-cache"]
         assert captured["kwargs"]["max_tokens"] == 3
         assert captured["kwargs"]["logits_processors"] is None
         assert captured["select_chunks_kwargs"]["backbone_pct"] == 0.25
+
+    @pytest.mark.anyio
+    async def test_specprefill_with_mtp_matches_dense_text(self):
+        """The real mlx-lm decode must continue from the seed token, not restart."""
+        import string
+
+        import mlx_lm
+        from mlx_lm.models import llama
+        from mlx_lm.models.cache import KVCache
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        class TinyMTPModel(llama.Model):
+            mtp = object()
+
+            def make_mtp_cache(self):
+                return [KVCache()]
+
+        chars = string.ascii_letters + string.digits + " ."
+        char_tokenizer = Tokenizer(
+            models.WordLevel({c: i for i, c in enumerate(chars)}, unk_token=".")
+        )
+        char_tokenizer.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+        char_tokenizer.decoder = decoders.Fuse()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=char_tokenizer)
+        tokenizer.chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        # This seed decodes to varied text with clear argmax margins, so a repeated
+        # leading token changes the output.
+        mx.random.seed(16)
+        model = TinyMTPModel(
+            llama.ModelArgs(
+                model_type="llama",
+                hidden_size=64,
+                num_hidden_layers=2,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                rms_norm_eps=1e-5,
+                vocab_size=len(chars),
+                tie_word_embeddings=False,
+            )
+        )
+        mx.eval(model.parameters())
+
+        engine = SimpleEngine(
+            "test-model", force_mllm=True, mtp=True, specprefill_enabled=True
+        )
+        engine._loaded = True
+        engine._text_model = model
+        engine._text_tokenizer = tokenizer
+        engine._draft_model = object()
+
+        async def generate(**kwargs):
+            return [
+                chunk.new_text
+                async for chunk in engine._stream_generate_text(
+                    messages=[{"role": "user", "content": "tell me a story " * 4}],
+                    max_tokens=8,
+                    temperature=0.0,
+                    top_p=1.0,
+                    **kwargs,
+                )
+            ]
+
+        with (
+            patch(
+                "vllm_mlx.specprefill.score_tokens",
+                side_effect=lambda _draft, tokens, **_: mx.ones(len(tokens)),
+            ),
+            patch(
+                "mlx_lm.stream_generate", wraps=mlx_lm.stream_generate
+            ) as stream_generate,
+        ):
+            dense = await generate(specprefill=False)
+            stream_generate.reset_mock()
+            sparse = await generate(specprefill=True, specprefill_keep_pct=1.0)
+
+        assert len(dense) == 8
+        assert dense[0] != dense[1]
+        assert "".join(sparse) == "".join(dense)
+        # A single call with just the seed token means the dense fallback never ran.
+        prompt_lengths = [
+            len(call.kwargs["prompt"]) for call in stream_generate.call_args_list
+        ]
+        assert prompt_lengths == [1]
 
     @pytest.mark.anyio
     async def test_stream_generate_text_forwards_logits_processors_and_sampler_args(
@@ -2779,7 +2911,7 @@ class TestSimpleEngineConcurrency:
         call_count = 0
         call_lock = Lock()
 
-        def chat_side_effect(**kwargs):
+        def stream_generate_side_effect(**kwargs):
             nonlocal call_count
             with call_lock:
                 call_count += 1
@@ -2794,16 +2926,21 @@ class TestSimpleEngineConcurrency:
 
             try:
                 release_workers.wait(timeout=1.0)
-                result = MagicMock()
-                result.text = f"response-{current_call}"
-                result.tokens = [1, 2, 3]
-                result.finish_reason = "stop"
-                return result
+                chunk = MagicMock()
+                chunk.text = f"response-{current_call}"
+                chunk.tokens = [1, 2, 3]
+                chunk.finished = True
+                chunk.finish_reason = "stop"
+                chunk.prompt_tokens = 3
+                chunk.completion_tokens = 3
+                yield chunk
             finally:
                 with call_lock:
                     mock_llm_model._concurrent_count -= 1
 
-        mock_llm_model.chat = MagicMock(side_effect=chat_side_effect)
+        mock_llm_model.stream_generate = MagicMock(
+            side_effect=stream_generate_side_effect
+        )
 
         with patch("vllm_mlx.engine.simple.is_mllm_model", return_value=False):
             engine = SimpleEngine("test-model")
@@ -2834,6 +2971,163 @@ class TestSimpleEngineConcurrency:
 
             assert result2.text == "response-2"
             assert mock_llm_model._max_concurrent == 1
+
+    @pytest.mark.anyio
+    async def test_cancelled_chat_stops_decoding(self, mock_llm_model):
+        """A cancelled non-streaming chat (client disconnect) stops decoding."""
+        import time
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        total = 100
+        produced = 0
+        first_token = threading.Event()
+
+        def chunk(i):
+            out = MagicMock()
+            out.text = "x"
+            out.tokens = [1]
+            out.finished = False
+            out.finish_reason = None
+            out.prompt_tokens = 3
+            out.completion_tokens = i + 1
+            return out
+
+        def stream_generate_side_effect(**kwargs):
+            nonlocal produced
+            for i in range(total):
+                produced += 1
+                first_token.set()
+                time.sleep(0.01)
+                yield chunk(i)
+
+        def blocking_chat_side_effect(**kwargs):
+            for _ in stream_generate_side_effect():
+                pass
+            return MagicMock(text="x", tokens=[1] * total, finish_reason="length")
+
+        mock_llm_model.stream_generate = MagicMock(
+            side_effect=stream_generate_side_effect
+        )
+        mock_llm_model.chat = MagicMock(side_effect=blocking_chat_side_effect)
+
+        with patch("vllm_mlx.engine.simple.is_mllm_model", return_value=False):
+            engine = SimpleEngine("test-model")
+            engine._model = mock_llm_model
+            engine._loaded = True
+
+            task = asyncio.create_task(
+                engine.chat(
+                    messages=[{"role": "user", "content": "hi"}], max_tokens=total
+                )
+            )
+            await asyncio.to_thread(first_token.wait, 1.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.3)
+
+            assert produced < total
+
+    @pytest.mark.anyio
+    async def test_chat_returns_generated_token_ids(self, mock_llm_model):
+        """Non-streaming chat keeps the generated token IDs, EOS included."""
+        from vllm_mlx.engine.simple import SimpleEngine
+        from vllm_mlx.models.llm import StreamingOutput
+
+        # Qwen2.5 IDs for "Hello", " World", "." and <|im_end|>; a natural
+        # stop ends the stream without a finish_reason on the last chunk.
+        generated = [(9707, "Hello"), (4337, " World"), (13, "."), (151645, "")]
+
+        def stream_generate_side_effect(**kwargs):
+            for token, text in generated:
+                yield StreamingOutput(text=text, token=token, prompt_tokens=3)
+
+        mock_llm_model.stream_generate = MagicMock(
+            side_effect=stream_generate_side_effect
+        )
+
+        with patch("vllm_mlx.engine.simple.is_mllm_model", return_value=False):
+            engine = SimpleEngine("test-model")
+            engine._model = mock_llm_model
+            engine._loaded = True
+
+            output = await engine.chat(
+                messages=[{"role": "user", "content": "Say hello."}], max_tokens=20
+            )
+
+        assert output.text == "Hello World."
+        assert output.tokens == [9707, 4337, 13, 151645]
+        assert output.completion_tokens == len(output.tokens)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("media_part", "native_video", "chunks", "expected"),
+        [
+            (
+                {"type": "image_url", "image_url": {"url": "image.png"}},
+                False,
+                [
+                    ("Red", None, 1),
+                    (" square", None, 2),
+                    (".", None, 3),
+                    ("", "stop", 3),
+                ],
+                3,
+            ),
+            (
+                {"type": "audio_url", "audio_url": {"url": "audio.wav"}},
+                False,
+                [("Hello", None, 1), (" there", None, 2), ("", "stop", 2)],
+                2,
+            ),
+            (
+                {"type": "video_url", "video_url": {"url": "video.mp4"}},
+                True,
+                [("a cat walks by", "stop", 7)],
+                7,
+            ),
+        ],
+        ids=["image", "audio", "native-video"],
+    )
+    async def test_mllm_media_chat_reports_model_completion_tokens(
+        self, media_part, native_video, chunks, expected
+    ):
+        """Non-streaming media chat keeps the model's completion-token count."""
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        class FakeMllmModel:
+            _video_native = native_video
+
+            def _collect_video_inputs(self, _messages):
+                return {0: ["video.mp4"]} if native_video else {}
+
+            def stream_chat(self, **_kwargs):
+                for text, finish_reason, completion_tokens in chunks:
+                    yield SimpleNamespace(
+                        text=text,
+                        finish_reason=finish_reason,
+                        prompt_tokens=5,
+                        completion_tokens=completion_tokens,
+                    )
+
+        engine = SimpleEngine("test-model", force_mllm=True, mtp=False)
+        engine._loaded = True
+        engine._text_model = MagicMock()
+        engine._model = FakeMllmModel()
+
+        output = await engine.chat(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [media_part, {"type": "text", "text": "describe"}],
+                }
+            ],
+            max_tokens=50,
+        )
+
+        assert output.text == "".join(text for text, _, _ in chunks)
+        assert output.completion_tokens == expected
 
     @pytest.mark.anyio
     async def test_specprefill_path_does_not_prelock_serialized_runner(self):
