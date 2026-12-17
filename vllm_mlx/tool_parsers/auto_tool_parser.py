@@ -21,6 +21,7 @@ from .deepseek_v4_tool_parser import (
 )
 from .deepseek_v4_tool_parser import DeepSeekV4ToolParser
 from .gemma4_tool_parser import Gemma4ToolParser
+from .glm47_tool_parser import Glm47ToolParser
 
 
 def generate_tool_id() -> str:
@@ -35,6 +36,8 @@ class AutoToolParser(ToolParser):
 
     Tries multiple formats in order:
     1. Gemma 4: <|tool_call>call:name{...}<tool_call|>
+    1b. DeepSeek-V4 DSML: <｜DSML｜tool_calls>...
+    1c. GLM-4.7: <tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
     2. Mistral: [TOOL_CALLS] ...
     3. Qwen bracket: [Calling tool: func_name({...})]
     4. Qwen/Hermes XML: <tool_call>{"name": "...", "arguments": {...}}</tool_call>
@@ -47,6 +50,18 @@ class AutoToolParser(ToolParser):
 
     # Patterns for different formats
     MISTRAL_TOKEN = "[TOOL_CALLS]"
+    MISTRAL_ARGS_TOKEN = "[ARGS]"
+
+    # GLM-4.7's native format opens with a bare function name right after
+    # <tool_call> (e.g. "Bash\n<arg_key>..." or "Bash</tool_call>" for a
+    # no-arg call). Qwen/Hermes's XML format opens with a JSON object
+    # ("{...}") instead, so anchoring on a leading identifier char keeps
+    # this from ever matching Qwen's blob. Detection has to be stricter
+    # than Glm47ToolParser's own FUNC_DETAIL_PATTERN, which is ambiguous
+    # and does match Qwen's blob.
+    GLM_NATIVE_PATTERN = re.compile(
+        r"<tool_call>\s*[A-Za-z_][\w.]*\s*(?:\n|<arg_key>|</tool_call>)"
+    )
 
     QWEN_BRACKET_PATTERN = re.compile(
         r"\[Calling tool:\s*(\w+)\((\{.*?\})\)\]", re.DOTALL
@@ -99,6 +114,20 @@ class AutoToolParser(ToolParser):
             if result.tools_called:
                 return result
 
+        # 1c. Try GLM-4.7 native format (bare name after <tool_call>, not
+        # JSON) before falling through to the Qwen/Hermes XML pattern below,
+        # which expects a JSON object there instead.
+        # Inspect the first opening tag only. Searching later tags can mistake
+        # literal GLM markup inside a Qwen/Hermes JSON argument for a tool call.
+        tool_call_start = model_output.find("<tool_call>")
+        if tool_call_start >= 0 and self.GLM_NATIVE_PATTERN.match(
+            model_output, tool_call_start
+        ):
+            glm_parser = Glm47ToolParser()
+            result = glm_parser.extract_tool_calls(model_output, request)
+            if result.tools_called:
+                return result
+
         # 2. Try Mistral format
         if self.MISTRAL_TOKEN in model_output:
             parts = model_output.split(self.MISTRAL_TOKEN)
@@ -110,11 +139,17 @@ class AutoToolParser(ToolParser):
                 if not raw:
                     continue
 
-                # New Mistral format: func_name{"args"}
+                # New Mistral formats: func_name[ARGS]{...} (v11+) and
+                # func_name{...}
                 if not raw.startswith("[") and "{" in raw:
+                    args_idx = raw.find(self.MISTRAL_ARGS_TOKEN)
                     end_name = raw.find("{")
-                    name = raw[:end_name].strip()
-                    args = raw[end_name:]
+                    if 0 <= args_idx < end_name:
+                        name = raw[:args_idx].strip()
+                        args = raw[args_idx + len(self.MISTRAL_ARGS_TOKEN) :]
+                    else:
+                        name = raw[:end_name].strip()
+                        args = raw[end_name:]
                     if name:
                         tool_calls.append(
                             {"id": generate_tool_id(), "name": name, "arguments": args}
@@ -292,12 +327,22 @@ class AutoToolParser(ToolParser):
                 tools_called=False, tool_calls=[], content=model_output
             )
 
+    @staticmethod
+    def _raw_json_arguments(call: dict[str, Any]) -> str:
+        """Serialize parameters while preserving explicit arguments."""
+        if "arguments" in call:
+            args = call["arguments"]
+            if isinstance(args, dict):
+                return json.dumps(args, ensure_ascii=False)
+            return str(args)
+        return json.dumps(call.get("parameters", {}), ensure_ascii=False)
+
     def _parse_raw_json_tool_calls(self, text: str) -> list[dict[str, Any]]:
         """
         Parse raw JSON tool calls from text.
 
         Handles:
-        - Single JSON object: {"name": "func", "arguments": {...}}
+        - Single JSON object with a tool name and optional arguments or parameters
         - JSON array: [{...}, {...}]
         """
         if not text:
@@ -316,16 +361,11 @@ class AutoToolParser(ToolParser):
                             # Support "name" and "type" fields (Granite)
                             func_name = item.get("name") or item.get("type")
                             if func_name:
-                                args = item.get("arguments", {})
                                 tool_calls.append(
                                     {
                                         "id": generate_tool_id(),
                                         "name": func_name,
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
+                                        "arguments": self._raw_json_arguments(item),
                                     }
                                 )
                     return tool_calls
@@ -356,16 +396,11 @@ class AutoToolParser(ToolParser):
                             # Support both "name" and "type" fields
                             func_name = obj.get("name") or obj.get("type")
                             if func_name:
-                                args = obj.get("arguments", {})
                                 tool_calls.append(
                                     {
                                         "id": generate_tool_id(),
                                         "name": func_name,
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
+                                        "arguments": self._raw_json_arguments(obj),
                                     }
                                 )
                     except json.JSONDecodeError:
@@ -421,20 +456,7 @@ class AutoToolParser(ToolParser):
         if any(m in delta_text for m in end_markers):
             result = self.extract_tool_calls(current_text)
             if result.tools_called:
-                return {
-                    "tool_calls": [
-                        {
-                            "index": i,
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["name"],
-                                "arguments": tc["arguments"],
-                            },
-                        }
-                        for i, tc in enumerate(result.tool_calls)
-                    ]
-                }
+                return self._new_streaming_tool_calls(result.tool_calls)
 
         return None
 
