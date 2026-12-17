@@ -18,7 +18,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import cast, Any, AsyncIterator, Dict, List, Optional, Union
+from typing import cast, Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
 
@@ -122,8 +122,9 @@ class EngineCore:
         self.tokenizer = tokenizer
         self.config = config or EngineConfig()
         self._external_generation_worker = generation_worker
-        self._active_generation_worker: Optional[ThreadPoolExecutor] = None
-        self._generation_thread_id: Optional[int] = None
+        # The worker and its thread id, kept as one value so that another
+        # thread never sees one without the other.
+        self._active_generation_worker: Optional[Tuple[ThreadPoolExecutor, int]] = None
         self._engine_id = engine_id or str(uuid.uuid4())
         self._owns_model = False
         self._closed = False
@@ -334,10 +335,8 @@ class EngineCore:
         _memory_check_interval = 64
 
         try:
-            self._generation_thread_id = await loop.run_in_executor(
-                worker, threading.get_ident
-            )
-            self._active_generation_worker = worker
+            worker_thread_id = await loop.run_in_executor(worker, threading.get_ident)
+            self._active_generation_worker = (worker, worker_thread_id)
             while self._running:
                 try:
                     if self.scheduler.has_requests():
@@ -360,7 +359,6 @@ class EngineCore:
                                     )
                                     use_worker_thread = False
                                     self._active_generation_worker = None
-                                    self._generation_thread_id = None
                                     stream_thread_fallback_used = True
                                     _bind_model_streams_once()
                                     logger.warning(
@@ -462,7 +460,6 @@ class EngineCore:
                         if worker_stream_binding is not None:
                             worker_stream_binding.retire()
                     self._active_generation_worker = None
-                    self._generation_thread_id = None
 
     async def add_request(
         self,
@@ -798,13 +795,19 @@ class EngineCore:
     def clear_prefix_cache(self) -> None:
         """Clear the prefix cache on the generation worker, waiting for writes."""
         if hasattr(self.scheduler, "clear_prefix_cache"):
-            worker = getattr(self, "_active_generation_worker", None)
-            if worker is not None and threading.get_ident() != getattr(
-                self, "_generation_thread_id", None
-            ):
-                worker.submit(self.scheduler.clear_prefix_cache).result()
-            else:
-                self.scheduler.clear_prefix_cache()
+            active = getattr(self, "_active_generation_worker", None)
+            if active is not None and threading.get_ident() != active[1]:
+                worker = active[0]
+                try:
+                    future = worker.submit(self.scheduler.clear_prefix_cache)
+                except RuntimeError:
+                    # The worker shut down after we read it. Wait for its last
+                    # task, then clear here like any stopped engine.
+                    worker.shutdown(wait=True)
+                else:
+                    future.result()
+                    return
+            self.scheduler.clear_prefix_cache()
 
     def _release_model(self) -> None:
         """Release model ownership."""

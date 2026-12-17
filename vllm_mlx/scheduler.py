@@ -3627,6 +3627,13 @@ class Scheduler:
 
     def clear_prefix_cache(self) -> None:
         """Clear the in-memory prefix cache (keeps disk cache untouched)."""
+        if self.block_aware_cache is not None:
+            # Safe with requests in flight: they run on reconstructed arrays,
+            # not on blocks, and store into a new block table when they finish.
+            self.block_aware_cache.clear()
+            _release_freed_metal_buffers()
+            logger.info("[clear_prefix_cache] paged cache cleared")
+            return
         if self.memory_aware_cache is not None and hasattr(
             self.memory_aware_cache, "clear"
         ):
