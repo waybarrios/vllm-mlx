@@ -2220,7 +2220,8 @@ class TestSimpleEngineConcurrency:
         assert seen["tokens"] == [10, 11, 12, 13]
 
     @pytest.mark.anyio
-    async def test_specprefill_success_preserves_mtp_path(self):
+    @pytest.mark.parametrize("mtp", [False, True])
+    async def test_specprefill_success_preserves_mtp_path(self, mtp):
         """Successful sparse prefill should continue through the normal MTP path."""
         from types import SimpleNamespace
 
@@ -2255,13 +2256,13 @@ class TestSimpleEngineConcurrency:
         )
 
         text_model = MagicMock()
-        text_model.mtp = object()
+        text_model.mtp = object() if mtp else None
         text_model.make_mtp_cache.return_value = ["mtp-cache"]
 
         engine = SimpleEngine(
             "test-model",
             force_mllm=True,
-            mtp=True,
+            mtp=mtp,
             mtp_num_draft_tokens=4,
             specprefill_enabled=True,
             specprefill_threshold=1,
@@ -2316,11 +2317,103 @@ class TestSimpleEngineConcurrency:
             "min_p": 0.0,
         }
         assert captured["prompt"] == [17]
-        assert captured["kwargs"]["mtp"] is True
-        assert captured["kwargs"]["prompt_cache"] == ["backbone-cache", "mtp-cache"]
+        # mlx-lm's generate_step has no ``mtp`` parameter and rejects it.
+        assert "mtp" not in captured["kwargs"]
+        if mtp:
+            assert captured["kwargs"]["prompt_cache"] == ["backbone-cache", "mtp-cache"]
+        else:
+            assert captured["kwargs"]["prompt_cache"] == ["backbone-cache"]
         assert captured["kwargs"]["max_tokens"] == 3
         assert captured["kwargs"]["logits_processors"] is None
         assert captured["select_chunks_kwargs"]["backbone_pct"] == 0.25
+
+    @pytest.mark.anyio
+    async def test_specprefill_with_mtp_matches_dense_text(self):
+        """The real mlx-lm decode must continue from the seed token, not restart."""
+        import string
+
+        import mlx_lm
+        from mlx_lm.models import llama
+        from mlx_lm.models.cache import KVCache
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        class TinyMTPModel(llama.Model):
+            mtp = object()
+
+            def make_mtp_cache(self):
+                return [KVCache()]
+
+        chars = string.ascii_letters + string.digits + " ."
+        char_tokenizer = Tokenizer(
+            models.WordLevel({c: i for i, c in enumerate(chars)}, unk_token=".")
+        )
+        char_tokenizer.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+        char_tokenizer.decoder = decoders.Fuse()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=char_tokenizer)
+        tokenizer.chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        # This seed decodes to varied text with clear argmax margins, so a repeated
+        # leading token changes the output.
+        mx.random.seed(16)
+        model = TinyMTPModel(
+            llama.ModelArgs(
+                model_type="llama",
+                hidden_size=64,
+                num_hidden_layers=2,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                rms_norm_eps=1e-5,
+                vocab_size=len(chars),
+                tie_word_embeddings=False,
+            )
+        )
+        mx.eval(model.parameters())
+
+        engine = SimpleEngine(
+            "test-model", force_mllm=True, mtp=True, specprefill_enabled=True
+        )
+        engine._loaded = True
+        engine._text_model = model
+        engine._text_tokenizer = tokenizer
+        engine._draft_model = object()
+
+        async def generate(**kwargs):
+            return [
+                chunk.new_text
+                async for chunk in engine._stream_generate_text(
+                    messages=[{"role": "user", "content": "tell me a story " * 4}],
+                    max_tokens=8,
+                    temperature=0.0,
+                    top_p=1.0,
+                    **kwargs,
+                )
+            ]
+
+        with (
+            patch(
+                "vllm_mlx.specprefill.score_tokens",
+                side_effect=lambda _draft, tokens, **_: mx.ones(len(tokens)),
+            ),
+            patch(
+                "mlx_lm.stream_generate", wraps=mlx_lm.stream_generate
+            ) as stream_generate,
+        ):
+            dense = await generate(specprefill=False)
+            stream_generate.reset_mock()
+            sparse = await generate(specprefill=True, specprefill_keep_pct=1.0)
+
+        assert len(dense) == 8
+        assert dense[0] != dense[1]
+        assert "".join(sparse) == "".join(dense)
+        # A single call with just the seed token means the dense fallback never ran.
+        prompt_lengths = [
+            len(call.kwargs["prompt"]) for call in stream_generate.call_args_list
+        ]
+        assert prompt_lengths == [1]
 
     @pytest.mark.anyio
     async def test_stream_generate_text_forwards_logits_processors_and_sampler_args(

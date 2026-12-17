@@ -1233,6 +1233,64 @@ class TestAutoToolParser:
         assert arguments is not None
         assert json.loads(arguments) == {"limit": 5, "filters": {"lang": "ar"}}
 
+    @staticmethod
+    def _stream_calls(parser, chunks):
+        """Return the calls sent mid-stream and those sent by finalize_streaming."""
+        accumulated = ""
+        streamed = []
+        for chunk in chunks:
+            previous = accumulated
+            accumulated += chunk
+            result = parser.extract_tool_calls_streaming(previous, accumulated, chunk)
+            streamed.extend((result or {}).get("tool_calls", []))
+        final = parser.finalize_streaming(accumulated)
+        return streamed, (final or {}).get("tool_calls", [])
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["[TOOL_CALLS]", "get_weather", "[ARGS]", '{"city": ', '"النجف"}'],
+            [
+                "[TOOL_CALLS]",
+                '[{"name": "get_weather", ',
+                '"arguments": {"city": "النجف"}}]',
+            ],
+        ],
+    )
+    def test_finalize_leaves_first_mistral_call_to_server(self, parser, chunks):
+        """The server's fallback parses it and applies the schema types."""
+        streamed, finalized = self._stream_calls(parser, chunks)
+
+        assert streamed == []
+        assert finalized == []
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            [
+                '[TOOL_CALLS]first[ARGS]{"q": "</function>"}',
+                '[TOOL_CALLS]second[ARGS]{"q": ',
+                '"النجف"}',
+                '[TOOL_CALLS]third[ARGS]{"q": "c"}',
+            ],
+            [
+                '[TOOL_CALLS][{"name": "first", "arguments": {"q": "</function>"}}]',
+                '[TOOL_CALLS][{"name": "second", "arguments": {"q": "النجف"}}, ',
+                '{"name": "third", "arguments": {"q": "c"}}]',
+            ],
+        ],
+    )
+    def test_finalize_recovers_mistral_calls_after_an_emitted_one(self, parser, chunks):
+        """An end marker inside an argument sends the first call mid-stream."""
+        streamed, finalized = self._stream_calls(parser, chunks)
+
+        assert [call["function"]["name"] for call in streamed] == ["first"]
+        assert [call["function"]["name"] for call in finalized] == ["second", "third"]
+        assert [call["index"] for call in streamed + finalized] == [0, 1, 2]
+        assert [
+            json.loads(call["function"]["arguments"]) for call in streamed + finalized
+        ] == [{"q": "</function>"}, {"q": "النجف"}, {"q": "c"}]
+
     def test_detects_raw_json(self, parser):
         """Test auto detection of raw JSON format."""
         text = '{"name": "test_func", "arguments": {"key": "value"}}'
