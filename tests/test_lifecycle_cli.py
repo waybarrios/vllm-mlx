@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -669,6 +670,10 @@ class TestLifecycleCli:
 
         monkeypatch.setattr(srv, "load_model", fake_load_model)
         monkeypatch.setattr(srv, "load_embedding_model", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            "vllm_mlx.utils.download.ensure_model_downloaded",
+            lambda *args, **kwargs: "/tmp/model",
+        )
         monkeypatch.setattr(srv.uvicorn, "run", lambda *args, **kwargs: None)
         monkeypatch.setattr(
             sys,
@@ -690,6 +695,70 @@ class TestLifecycleCli:
         assert captured["kwargs"]["auto_unload_idle_seconds"] == 300.0
         assert captured["kwargs"]["lazy_load_model"] is True
 
+    @pytest.mark.parametrize(
+        "model, config, is_mllm",
+        [
+            # The name says multimodal, the checkpoint is text only.
+            (
+                "mlx-community/gemma-3-1b-it-4bit",
+                {"architectures": ["Gemma3ForCausalLM"]},
+                False,
+            ),
+            # The name says nothing, the checkpoint has a vision tower.
+            (
+                "mlx-community/Qwen3.8-27B-8bit",
+                {"model_type": "qwen3_8", "vision_config": {"hidden_size": 1024}},
+                True,
+            ),
+        ],
+        ids=["text-checkpoint", "vision-checkpoint"],
+    )
+    def test_server_main_routes_by_checkpoint_config(
+        self, monkeypatch, tmp_path, model, config, is_mllm
+    ):
+        """A bare repo id picks its loader from config.json, as in `serve`."""
+        import vllm_mlx.engine.simple as simple_mod
+        import vllm_mlx.server as srv
+
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        monkeypatch.setattr(
+            "vllm_mlx.utils.download.ensure_model_downloaded",
+            lambda *args, **kwargs: tmp_path,
+        )
+
+        class FakeSimpleEngine(simple_mod.SimpleEngine):
+            async def start(self):
+                return None
+
+        monkeypatch.setattr(simple_mod, "SimpleEngine", FakeSimpleEngine)
+        monkeypatch.setattr(srv, "_IMPORTED_SIMPLE_ENGINE", srv.SimpleEngine)
+        monkeypatch.setattr(srv, "load_embedding_model", lambda *args, **kwargs: None)
+        monkeypatch.setattr(srv.uvicorn, "run", lambda *args, **kwargs: None)
+        monkeypatch.setattr(sys, "argv", ["vllm_mlx.server", "--model", model])
+
+        srv.main()
+
+        assert srv._engine.is_mllm is is_mllm
+        assert srv._model_name == model
+
+    def test_server_main_refuses_an_unreadable_checkpoint(self, monkeypatch, tmp_path):
+        """Without config.json or a known name, the loader cannot be guessed."""
+        import vllm_mlx.server as srv
+
+        loaded = []
+        monkeypatch.setattr(
+            "vllm_mlx.utils.download.ensure_model_downloaded",
+            lambda *args, **kwargs: tmp_path,
+        )
+        monkeypatch.setattr(srv, "load_model", lambda *a, **k: loaded.append(a))
+        monkeypatch.setattr(srv, "load_embedding_model", lambda *args, **kwargs: None)
+        monkeypatch.setattr(srv.uvicorn, "run", lambda *args, **kwargs: None)
+        monkeypatch.setattr(sys, "argv", ["vllm_mlx.server", "--model", "org/mystery"])
+
+        with pytest.raises(SystemExit, match="Cannot determine"):
+            srv.main()
+        assert loaded == []
+
     def test_server_main_wires_embedding_length_options(self, monkeypatch):
         """Standalone server should configure the embedding engine before load."""
         import vllm_mlx.server as srv
@@ -704,6 +773,10 @@ class TestLifecycleCli:
 
         monkeypatch.setattr(srv, "load_embedding_model", fake_load_embedding_model)
         monkeypatch.setattr(srv, "load_model", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            "vllm_mlx.utils.download.ensure_model_downloaded",
+            lambda *args, **kwargs: "/tmp/model",
+        )
         monkeypatch.setattr(srv.uvicorn, "run", lambda *args, **kwargs: None)
         monkeypatch.setattr(
             sys,

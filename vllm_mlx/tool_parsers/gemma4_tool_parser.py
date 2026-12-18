@@ -124,11 +124,12 @@ def split_tool_call_text(text: str) -> tuple[str, str, bool]:
     return text, "", False
 
 
-def _fallback_is_open(text: str, marker: re.Match[str]) -> bool:
-    """Whether the form that starts at ``marker`` can still become a call."""
+def _fallback_end(text: str, marker: re.Match[str]) -> int:
+    """Return where the form that starts at ``marker`` ends, or 0 if still open."""
     if marker.group().startswith("```"):
-        return "```" not in text[marker.end() :]
-    return _find_balanced_paren(text, marker.end() - 1) == -1
+        close = text.find("```", marker.end())
+        return close + 3 if close >= 0 else 0
+    return _find_balanced_paren(text, marker.end() - 1) + 1
 
 
 def _find_balanced_brace(text: str, start: int) -> int:
@@ -407,47 +408,50 @@ class Gemma4ToolParser(ToolParser):
 
         content_before = cleaned[:start_idx].strip() or None
 
-        block_start = start_idx + len(TOOL_CALL_START)
-        end_idx = cleaned.find(TOOL_CALL_END, block_start)
-        if end_idx == -1:
-            block = cleaned[block_start:]
-        else:
-            block = cleaned[block_start:end_idx]
-
         tool_calls: list[dict[str, Any]] = []
 
-        pos = 0
-        while pos < len(block):
-            m = _CALL_PREFIX.search(block, pos)
-            if not m:
-                break
+        # The chat template writes every call in its own block.
+        while start_idx != -1:
+            block_start = start_idx + len(TOOL_CALL_START)
+            end_idx = cleaned.find(TOOL_CALL_END, block_start)
+            if end_idx == -1:
+                end_idx = len(cleaned)
+            block = cleaned[block_start:end_idx]
 
-            func_name = m.group(1)
-            brace_start = m.end() - 1
+            pos = 0
+            while pos < len(block):
+                m = _CALL_PREFIX.search(block, pos)
+                if not m:
+                    break
 
-            brace_end = _find_balanced_brace(block, brace_start)
-            if brace_end == -1:
-                pos = m.end()
-                continue
+                func_name = m.group(1)
+                brace_start = m.end() - 1
 
-            args_raw = block[brace_start : brace_end + 1]
-            try:
-                args_json = _gemma4_args_to_json(args_raw)
-                json.loads(args_json)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": args_json,
-                    }
-                )
-            except (json.JSONDecodeError, ValueError) as e:
-                logger.warning(
-                    f"Gemma 4 tool parser: failed to parse args for "
-                    f"call:{func_name}: {e}"
-                )
+                brace_end = _find_balanced_brace(block, brace_start)
+                if brace_end == -1:
+                    pos = m.end()
+                    continue
 
-            pos = brace_end + 1
+                args_raw = block[brace_start : brace_end + 1]
+                try:
+                    args_json = _gemma4_args_to_json(args_raw)
+                    json.loads(args_json)
+                    tool_calls.append(
+                        {
+                            "id": generate_tool_id(),
+                            "name": func_name,
+                            "arguments": args_json,
+                        }
+                    )
+                except (json.JSONDecodeError, ValueError) as e:
+                    logger.warning(
+                        f"Gemma 4 tool parser: failed to parse args for "
+                        f"call:{func_name}: {e}"
+                    )
+
+                pos = brace_end + 1
+
+            start_idx = cleaned.find(TOOL_CALL_START, end_idx)
 
         return tool_calls, content_before
 
@@ -532,23 +536,6 @@ class Gemma4ToolParser(ToolParser):
             tools_called=True, tool_calls=tool_calls, content=final_content
         )
 
-    def _format_streaming(self, result: ExtractedToolCallInformation) -> dict[str, Any]:
-        """Render extracted tool calls into the streaming delta shape."""
-        return {
-            "tool_calls": [
-                {
-                    "index": i,
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {
-                        "name": tc["name"],
-                        "arguments": tc["arguments"],
-                    },
-                }
-                for i, tc in enumerate(result.tool_calls)
-            ]
-        }
-
     def extract_tool_calls_streaming(
         self,
         previous_text: str,
@@ -570,12 +557,12 @@ class Gemma4ToolParser(ToolParser):
                 _FALLBACK_MARKER_RE.search(previous_text)
                 and self.extract_tool_calls(previous_text).tools_called
             )
-        if self._fallback_called:
-            return None
+            if self._fallback_called:
+                self._search_from = len(previous_text)
 
         result: dict[str, Any] = {}
         native = current_text.find(TOOL_CALL_START, self._search_from)
-        if native >= 0:
+        if native >= 0 and not self._fallback_called:
             content = self._release(current_text, native)
             # Emit when the end delimiter arrives in this delta. A fallback form
             # after the start delimiter may never get one.
@@ -584,23 +571,34 @@ class Gemma4ToolParser(ToolParser):
             if fallback or current_text.find(TOOL_CALL_END, boundary) >= 0:
                 extracted = self.extract_tool_calls(current_text)
                 if extracted.tools_called:
-                    result = self._format_streaming(extracted)
-                    self._fallback_called = fallback is not None
+                    # Each call has its own block, so only send the new ones.
+                    new_calls = self._new_streaming_tool_calls(extracted.tool_calls)
+                    result = new_calls or {}
         else:
             # Fallback forms (`call:fn(...)` / ```tool_code```) have no end
-            # delimiter. Emit once, when the call first becomes parseable.
+            # delimiter. Emit each call once, when it first becomes parseable.
+            # The text after the first one is not content.
+            content = ""
+            calls: list[dict[str, Any]] = []
             marker = _FALLBACK_MARKER_RE.search(current_text, self._search_from)
-            while marker and not _fallback_is_open(current_text, marker):
-                extracted = self.extract_tool_calls(current_text[marker.start() :])
+            while marker and (end := _fallback_end(current_text, marker)):
+                extracted = self.extract_tool_calls(current_text[marker.start() : end])
                 if extracted.tools_called:
-                    result = self._format_streaming(extracted)
+                    if not self._fallback_called:
+                        content = self._release(current_text, marker.start())
                     self._fallback_called = True
-                    break
-                self._search_from = marker.end()
+                    calls += extracted.tool_calls
+                self._search_from = end if extracted.tools_called else marker.end()
                 marker = _FALLBACK_MARKER_RE.search(current_text, self._search_from)
-            marker = marker or _PARTIAL_CALL_RE.search(current_text, self._search_from)
-            end = marker.start() if marker else len(current_text)
-            content = self._release(current_text, end)
+            if calls:
+                sent = self.prev_tool_call_arr
+                result = self._new_streaming_tool_calls([*sent, *calls]) or {}
+            if not self._fallback_called:
+                marker = marker or _PARTIAL_CALL_RE.search(
+                    current_text, self._search_from
+                )
+                end = marker.start() if marker else len(current_text)
+                content = self._release(current_text, end)
 
         if content:
             result["content"] = content

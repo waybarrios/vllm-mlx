@@ -330,3 +330,55 @@ class TestQwenToolCallCleanup:
         assert result.tools_called is True
         assert result.tool_calls[0]["name"] == "get_weather"
         assert not result.content
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+@pytest.mark.parametrize(
+    "path, tool, tool_choice",
+    [
+        (
+            "/v1/chat/completions",
+            {"type": "function", "function": {"name": "known", "parameters": {}}},
+            {"type": "function", "function": {"name": "missing"}},
+        ),
+        (
+            "/v1/messages",
+            {"name": "known", "input_schema": {"type": "object"}},
+            {"type": "tool", "name": "missing"},
+        ),
+    ],
+)
+def test_forcing_an_unknown_tool_returns_400(
+    monkeypatch, path, tool, tool_choice, stream
+):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    import vllm_mlx.server as server
+
+    engine = SimpleNamespace(
+        model_name="m",
+        is_mllm=False,
+        preserve_native_tool_format=False,
+        tokenizer=None,
+    )
+    monkeypatch.setattr(server, "_engine", engine)
+    monkeypatch.setattr(server, "_model_manager", None)
+    monkeypatch.setattr(server, "_model_name", "m")
+    monkeypatch.setattr(server, "_api_key", None)
+
+    response = TestClient(server.app, raise_server_exceptions=False).post(
+        path,
+        json={
+            "model": "m",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [tool],
+            "tool_choice": tool_choice,
+            "stream": stream,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "'missing' not found in tools" in response.text

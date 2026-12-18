@@ -3488,6 +3488,77 @@ class TestStreamChatCompletion:
         assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("parser_name", ["gemma4", "auto"])
+    async def test_stream_keeps_two_gemma4_calls_apart(self, monkeypatch, parser_name):
+        """Clients join arguments by index, so each call needs its own."""
+        from vllm_mlx.engine.base import GenerationOutput
+        from vllm_mlx.server import (
+            ChatCompletionRequest,
+            Message,
+            stream_chat_completion,
+        )
+        import vllm_mlx.server as server
+
+        class FakeEngine:
+            model_name = "fake-engine"
+            tokenizer = None
+
+            async def stream_chat(self, messages, **kwargs):
+                for text in (
+                    "<|tool_call>",
+                    "call:f{a:1}",
+                    "<tool_call|>",
+                    "<|tool_call>",
+                    "call:f{a:2}",
+                    "<tool_call|>",
+                ):
+                    yield GenerationOutput(text="", new_text=text, finished=False)
+                yield GenerationOutput(
+                    text="", new_text="", finished=True, finish_reason="stop"
+                )
+
+        monkeypatch.setattr(server, "_model_name", "served-model")
+        monkeypatch.setattr(server, "_reasoning_parser", None)
+        monkeypatch.setattr(server, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(server, "_tool_call_parser", parser_name)
+        monkeypatch.setattr(server, "_tool_parser_instance", None)
+
+        request = ChatCompletionRequest(
+            model="request-model",
+            messages=[Message(role="user", content="hi")],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer"}},
+                        },
+                    },
+                }
+            ],
+            stream=True,
+        )
+
+        arguments: dict[int, str] = {}
+        async for chunk in stream_chat_completion(
+            FakeEngine(), request.messages, request
+        ):
+            if chunk == "data: [DONE]\n\n":
+                continue
+            for choice in json.loads(chunk.removeprefix("data: "))["choices"]:
+                for call in choice["delta"].get("tool_calls") or []:
+                    index = call["index"]
+                    arguments.setdefault(index, "")
+                    arguments[index] += call["function"].get("arguments") or ""
+
+        assert {i: json.loads(text) for i, text in arguments.items()} == {
+            0: {"a": 1},
+            1: {"a": 2},
+        }
+
+    @pytest.mark.anyio
     async def test_stream_terminal_finish_reason_when_engine_emits_none(
         self, monkeypatch
     ):
