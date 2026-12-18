@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from vllm_mlx.tool_parsers.auto_tool_parser import AutoToolParser
 from vllm_mlx.tool_parsers.gemma4_tool_parser import Gemma4ToolParser
 
 
@@ -68,6 +69,19 @@ class TestGemma4ToolParserExtract:
         args1 = json.loads(result.tool_calls[1]["arguments"])
         assert args0 == {"pattern": "README*.md"}
         assert args1 == {"pattern": "CONTRIBUTING.md"}
+
+    def test_multiple_tool_call_blocks(self):
+        """The chat template writes every call in its own block."""
+        output = (
+            "Two things.\n"
+            "<|tool_call>call:first{a:1}<tool_call|>"
+            '<|tool_call>call:second{text:<|"|>a <|tool_call> tag<|"|>}<tool_call|>'
+        )
+        result = self.parser.extract_tool_calls(output)
+        assert [
+            (tc["name"], json.loads(tc["arguments"])) for tc in result.tool_calls
+        ] == [("first", {"a": 1}), ("second", {"text": "a <|tool_call> tag"})]
+        assert result.content == "Two things."
 
     def test_content_before_tool_call(self):
         output = 'Let me read that file for you.\n<|tool_call>call:read_file{path:<|"|>/tmp/foo<|"|>}<tool_call|>'
@@ -394,6 +408,42 @@ class TestGemma4ToolParserStreaming:
         assert tc["type"] == "function"
         assert tc["index"] == 0
 
+    @pytest.mark.parametrize("parser_cls", [Gemma4ToolParser, AutoToolParser])
+    @pytest.mark.parametrize("separator", ["", "\n"])
+    @pytest.mark.parametrize(
+        "calls",
+        [
+            ("call:f{a:1}", "call:f{a:1}", "call:g{a:2}"),
+            ("call:f(a=1)", "call:f(a=1)", "call:g(a=2)"),
+        ],
+        ids=["braces", "parentheses"],
+    )
+    def test_streaming_sends_each_call_once_under_its_own_index(
+        self, parser_cls, separator, calls
+    ):
+        parser = parser_cls()
+        parser.reset()
+        deltas = []
+        for call in calls:
+            deltas += ["<|tool_call>", call[:-2], call[-2:], "<tool_call|>", separator]
+
+        sent = []
+        text = ""
+        for delta in filter(None, deltas):
+            result = parser.extract_tool_calls_streaming(text, text + delta, delta)
+            text += delta
+            sent += (result or {}).get("tool_calls", [])
+
+        assert [
+            (
+                tc["index"],
+                tc["function"]["name"],
+                json.loads(tc["function"]["arguments"]),
+            )
+            for tc in sent
+        ] == [(0, "f", {"a": 1}), (1, "f", {"a": 1}), (2, "g", {"a": 2})]
+        assert len({tc["id"] for tc in sent}) == 3
+
     def test_streaming_paren_form_emits_when_complete(self):
         """e4b paren form has no end delimiter — emit when parens balance."""
         # Partial: parens not yet closed -> suppress.
@@ -516,6 +566,18 @@ def _stream_tool_text(pieces):
         ("Use ```tool_code\nf(a=1)\n```", ("Use ", ["f"])),
         ("tool_code = f(a=1)\nprint(tool_code)", ("", ["f"])),
         ("<|tool_call>call:f(a=1)<tool_call|>", ("", ["f"])),
+        (
+            "Hi <|tool_call>call:f{a:1}<tool_call|>\n<|tool_call>call:g{a:2}<tool_call|>",
+            ("Hi ", ["f", "g"]),
+        ),
+        (
+            "<|tool_call>call:f(a=1)<tool_call|><|tool_call>call:g(a=2)<tool_call|>",
+            ("", ["f", "g"]),
+        ),
+        ("Hi call:f(a=1)\ncall:g(a=2) bye", ("Hi ", ["f", "g"])),
+        ("call:f(a=1) call:g(a=x) call:f(a=1)", ("", ["f", "f"])),
+        ("call:f(a=1)\n```tool_code\ng(a=2)\nh()\n```", ("", ["f", "g", "h"])),
+        ("call:f(a=1) then call:g(a=", ("", ["f"])),
         ("A ```tool_code block. Done", ("A ```tool_code block. Done", [])),
         ("```py\nprint(1)\n``` call: me", ("```py\nprint(1)\n``` call: me", [])),
     ],
