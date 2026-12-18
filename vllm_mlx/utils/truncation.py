@@ -21,6 +21,10 @@ MAX_LENGTH_DEFAULT = 512
 # config values.
 TOKENIZER_SENTINEL_THRESHOLD = 1_000_000
 
+# These models number positions from pad_token_id + 1, so the first rows of
+# their position table are reserved and that many fewer tokens fit in it.
+ROBERTA_MODEL_TYPES = frozenset({"roberta", "xlm-roberta", "xlm_roberta"})
+
 
 def _config_get(config: Any, key: str) -> Any:
     """Read ``key`` from a model config that may be a dict or an object."""
@@ -55,10 +59,10 @@ def resolve_max_length(
 
     Source order:
       1. ``config.max_position_embeddings`` — an explicit value supplied by
-         the model's own architecture.
+         the model's own architecture, less the reserved rows of a
+         RoBERTa-family position table.
       2. A finite ``tokenizer.model_max_length`` further constrains the
-         architecture value. This matters for RoBERTa-family models, whose
-         position table includes reserved padding positions.
+         architecture value.
       3. ``default``, when neither source yields a usable value.
       4. ``ceiling`` — when set, clamps the resolved value down (never up),
          letting an operator impose a lower deployment-wide limit than a
@@ -77,6 +81,11 @@ def resolve_max_length(
         The truncation length to pass as ``max_length``.
     """
     config_val = _positive_int(_config_get(config, "max_position_embeddings"))
+    model_type = str(_config_get(config, "model_type") or "").lower()
+    if config_val is not None and model_type in ROBERTA_MODEL_TYPES:
+        padding_idx = _config_get(config, "pad_token_id")
+        padding_idx = padding_idx if isinstance(padding_idx, int) else 1
+        config_val = _positive_int(config_val - padding_idx - 1)
     tok_val = _positive_int(
         getattr(inner_tokenizer(tokenizer), "model_max_length", None)
     )

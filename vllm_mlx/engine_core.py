@@ -18,7 +18,17 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import cast, Any, AsyncIterator, Dict, List, Optional, Tuple, Union
+from typing import (
+    cast,
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import mlx.core as mx
 
@@ -789,25 +799,28 @@ class EngineCore:
         return self.scheduler.load_cache_from_disk(cache_dir)
 
     def clear_runtime_caches(self) -> Dict[str, Any] | None:
-        """Clear scheduler-managed runtime caches."""
-        return self.scheduler.clear_runtime_caches()
+        """Clear runtime caches on the generation worker, waiting for writes."""
+        return self._run_cache_clear(self.scheduler.clear_runtime_caches)
 
     def clear_prefix_cache(self) -> None:
         """Clear the prefix cache on the generation worker, waiting for writes."""
         if hasattr(self.scheduler, "clear_prefix_cache"):
-            active = getattr(self, "_active_generation_worker", None)
-            if active is not None and threading.get_ident() != active[1]:
-                worker = active[0]
-                try:
-                    future = worker.submit(self.scheduler.clear_prefix_cache)
-                except RuntimeError:
-                    # The worker shut down after we read it. Wait for its last
-                    # task, then clear here like any stopped engine.
-                    worker.shutdown(wait=True)
-                else:
-                    future.result()
-                    return
-            self.scheduler.clear_prefix_cache()
+            self._run_cache_clear(self.scheduler.clear_prefix_cache)
+
+    def _run_cache_clear(self, clear: Callable[[], Any]) -> Any:
+        """Run a clear on the active generation worker, or here without one."""
+        active = getattr(self, "_active_generation_worker", None)
+        if active is not None and threading.get_ident() != active[1]:
+            worker = active[0]
+            try:
+                future = worker.submit(clear)
+            except RuntimeError:
+                # The worker shut down after we read it. Wait for its last
+                # task, then clear here like any stopped engine.
+                worker.shutdown(wait=True)
+            else:
+                return future.result()
+        return clear()
 
     def _release_model(self) -> None:
         """Release model ownership."""

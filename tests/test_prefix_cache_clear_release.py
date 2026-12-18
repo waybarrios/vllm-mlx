@@ -180,9 +180,10 @@ def test_mllm_clear_runtime_caches_without_caches_does_not_touch_allocator(event
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("method", ["clear_prefix_cache", "clear_runtime_caches"])
 @pytest.mark.parametrize("supplied_worker", [False, True])
 async def test_standalone_clear_waits_for_legacy_prefix_cache_write(
-    monkeypatch, supplied_worker
+    monkeypatch, supplied_worker, method
 ):
     """A clear during an existing-entry write must not invalidate its LRU key."""
     write_started = threading.Event()
@@ -239,7 +240,7 @@ async def test_standalone_clear_waits_for_legacy_prefix_cache_write(
 
     def track_submit(worker, operation, *args, **kwargs):
         future = submit(worker, operation, *args, **kwargs)
-        if operation == scheduler.clear_prefix_cache:
+        if operation == getattr(scheduler, method):
             clear_dispatched.set()
         return future
 
@@ -250,10 +251,10 @@ async def test_standalone_clear_waits_for_legacy_prefix_cache_write(
     clear_task = None
     try:
         assert await asyncio.to_thread(write_started.wait, 5)
-        clear_task = asyncio.create_task(asyncio.to_thread(core.clear_prefix_cache))
+        clear_task = asyncio.create_task(asyncio.to_thread(getattr(core, method)))
         assert await asyncio.to_thread(clear_dispatched.wait, 5)
         release_write.set()
-        await asyncio.wait_for(clear_task, timeout=5)
+        result = await asyncio.wait_for(clear_task, timeout=5)
         await asyncio.wait_for(loop_task, timeout=5)
     finally:
         release_write.set()
@@ -265,6 +266,8 @@ async def test_standalone_clear_waits_for_legacy_prefix_cache_write(
             worker.shutdown(wait=True)
 
     assert write_errors == []
+    if method == "clear_runtime_caches":
+        assert result["prefix_cache"] is True
     assert clear_threads == write_threads
     assert clear_threads[0] != threading.get_ident()
     assert len(cache) == 0
@@ -272,7 +275,8 @@ async def test_standalone_clear_waits_for_legacy_prefix_cache_write(
 
 
 @pytest.mark.anyio
-async def test_clear_on_idle_generation_worker_does_not_resubmit(monkeypatch):
+@pytest.mark.parametrize("method", ["clear_prefix_cache", "clear_runtime_caches"])
+async def test_clear_on_idle_generation_worker_does_not_resubmit(monkeypatch, method):
     """Owner-thread clears must complete even before the first scheduler step."""
     parked = asyncio.Event()
 
@@ -310,7 +314,7 @@ async def test_clear_on_idle_generation_worker_does_not_resubmit(monkeypatch):
     try:
         await asyncio.wait_for(parked.wait(), timeout=5)
         await asyncio.wait_for(
-            asyncio.wrap_future(worker.submit(core.clear_prefix_cache)), timeout=5
+            asyncio.wrap_future(worker.submit(getattr(core, method))), timeout=5
         )
         assert len(cache) == 0
     finally:
@@ -349,8 +353,9 @@ def _idle_engine(monkeypatch, events, worker=None):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("method", ["clear_prefix_cache", "clear_runtime_caches"])
 async def test_clear_racing_worker_shutdown_waits_for_the_last_write(
-    monkeypatch, events
+    monkeypatch, events, method
 ):
     """A clear that read the worker just before shutdown must still succeed."""
     clear_has_worker = threading.Event()
@@ -372,7 +377,7 @@ async def test_clear_racing_worker_shutdown_waits_for_the_last_write(
         events.append("write")
 
     def racing_submit(executor, operation, *args, **kwargs):
-        if operation == engine.scheduler.clear_prefix_cache:
+        if operation == getattr(engine.scheduler, method):
             clear_has_worker.set()
             assert shutdown_started.wait(timeout=5)
         return submit(executor, operation, *args, **kwargs)
@@ -394,9 +399,7 @@ async def test_clear_racing_worker_shutdown_waits_for_the_last_write(
         clear_task = None
         try:
             await asyncio.wait_for(parked.wait(), timeout=5)
-            clear_task = asyncio.create_task(
-                asyncio.to_thread(engine.clear_prefix_cache)
-            )
+            clear_task = asyncio.create_task(asyncio.to_thread(getattr(engine, method)))
             assert await asyncio.to_thread(clear_has_worker.wait, 5)
         finally:
             engine._running = False

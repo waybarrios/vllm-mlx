@@ -2013,3 +2013,51 @@ if __name__ == "__main__":
             print("=" * 70)
 
     asyncio.run(run_cache_test())
+
+
+@pytest.mark.parametrize("kind", ["legacy", "memory"])
+def test_eviction_waits_for_a_lookup_on_another_thread(kind):
+    """A standalone EngineCore looks up and stores on different threads."""
+    from collections import OrderedDict
+
+    from vllm_mlx.memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
+
+    looked_up = threading.Event()
+    evicted = threading.Event()
+
+    class PausedLRU(OrderedDict):
+        def move_to_end(self, key, last=True):
+            # The entry was found. Give the other thread time to evict it.
+            looked_up.set()
+            evicted.wait(timeout=0.2)
+            super().move_to_end(key, last)
+
+    if kind == "legacy":
+        cache = PrefixCacheManager(object(), max_entries=1)
+        fetch, store, lru = cache.fetch_cache, cache.store_cache, "_lru"
+    else:
+        cache = MemoryAwarePrefixCache(
+            object(),
+            MemoryCacheConfig(max_memory_mb=1, max_entries=1, min_prefix_tokens=1),
+        )
+        fetch, store, lru = cache.fetch, cache.store, "_entries"
+    state = [SimpleNamespace()]
+    store([1, 2, 3], state)
+    setattr(cache, lru, PausedLRU(getattr(cache, lru)))
+
+    def evict():
+        assert looked_up.wait(timeout=5)
+        store([4, 5, 6], state)
+        evicted.set()
+
+    writer = threading.Thread(target=evict)
+    writer.start()
+    try:
+        found, remaining = fetch([1, 2, 3])
+    finally:
+        writer.join(timeout=5)
+
+    assert found is not None
+    assert remaining == []
+    assert evicted.is_set()
+    assert fetch([1, 2, 3])[0] is None

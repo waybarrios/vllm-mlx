@@ -33,6 +33,7 @@ from .batch_compat import (
 from .memory_cache import (
     MemoryAwarePrefixCache,
     MemoryCacheConfig,
+    _detach_cache_for_storage,
     _is_cache_layer_trimmable,
     _trim_cache_offset,
 )
@@ -2322,6 +2323,8 @@ class Scheduler:
             # Release cache references so Metal buffers can be freed
             request.prompt_cache = None
             request._extracted_cache = None
+        if self.block_aware_cache is not None:
+            self.block_aware_cache.release_unstored(request_id)
         self.finished_req_ids.add(request_id)
         self._cleanup_detokenizer(request_id)
 
@@ -2352,13 +2355,13 @@ class Scheduler:
         """Own and rewind a proven full-coverage cache before last-token replay."""
         tokens = request.prompt_token_ids
         cache = request.prompt_cache
-        if (
-            self.memory_aware_cache is None
-            or not cache
-            or not tokens
-            or len(tokens) < 2
-        ):
+        if not cache or not tokens or len(tokens) < 2:
             return False
+        clone = (
+            _detach_cache_for_storage
+            if self.memory_aware_cache is None
+            else self.memory_aware_cache.clone_for_replay
+        )
         try:
             for layer in cache:
                 offset = getattr(layer, "offset", None)
@@ -2372,7 +2375,7 @@ class Scheduler:
                     shape: Any = getattr(getattr(layer, name, None), "shape", ())
                     if len(shape) < 3 or shape[-2] < len(tokens):
                         return False
-            owned = self.memory_aware_cache.clone_for_replay(cache)
+            owned = clone(cache)
             if not owned:
                 return False
             rewound = _trim_cache_offset(owned, 1)
@@ -2427,6 +2430,7 @@ class Scheduler:
                 # last token. Leave stored snapshots untouched and fall back
                 # to cold prefill when safe rewind cannot be established.
                 if getattr(request, "cache_hit_type", None) in {
+                    "hit",
                     "exact",
                     "supersequence",
                     "ssd_hit",
@@ -3101,8 +3105,9 @@ class Scheduler:
                                 f"Failed to store paged cache for {request_id}: {e}"
                             )
                     # NOTE: Do NOT call release_cache here - blocks should persist
-                    # for future requests to share. The LRU eviction will clean up
-                    # unused blocks when under memory pressure.
+                    # for future requests to share. store_cache evicts the least
+                    # recently used requests when it runs out of blocks.
+                    self.block_aware_cache.release_unstored(request_id)
 
                 elif self.memory_aware_cache is not None:
                     # Keep mid-prefill entry as prefix cache for future
@@ -3274,6 +3279,8 @@ class Scheduler:
             request = self.running.get(request_id)
             if request is not None:
                 request.set_finished(RequestStatus.FINISHED_ABORTED)
+            if self.block_aware_cache is not None:
+                self.block_aware_cache.release_unstored(request_id)
             aborted_ids.add(request_id)
             self.finished_req_ids.add(request_id)
         self.running.clear()

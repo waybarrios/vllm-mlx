@@ -315,6 +315,39 @@ class TestRerankEngine:
         # tokenizer called once per document (for budget estimation + scoring)
         assert call_count == 3
 
+    def test_score_pairs_token_budget_counts_padding(self):
+        """A long pair must not be batched with short pairs padded to its length."""
+        import mlx.core as mx
+        import numpy as np
+
+        from vllm_mlx.rerank import RerankEngine, SigmoidAdapter
+
+        engine = RerankEngine("test-model", token_budget=20)
+        shapes = []
+
+        def mock_tokenize(query, doc, **kwargs):
+            ids = np.array([[1] * int(doc)])
+            return {"input_ids": ids, "attention_mask": np.ones_like(ids)}
+
+        def mock_forward(input_ids, **kwargs):
+            shapes.append(tuple(input_ids.shape))
+            return MagicMock(logits=mx.sum(input_ids, axis=1, keepdims=True))
+
+        engine._model = MagicMock(side_effect=mock_forward)
+        engine._model.config = {}
+        engine._tokenizer = MagicMock(side_effect=mock_tokenize)
+        engine._adapter = SigmoidAdapter()
+
+        lengths = [2, 2, 10, 2, 2, 2, 30, 3]
+        scores, total_tokens = engine.score_pairs("q", [str(n) for n in lengths])
+
+        assert all(rows == 1 or rows * width <= 20 for rows, width in shapes), shapes
+        assert sum(rows for rows, _ in shapes) == len(lengths)
+        assert len(shapes) < len(lengths)
+        assert total_tokens == sum(lengths)
+        adapter = engine._adapter
+        assert scores == pytest.approx([adapter.normalize(n) for n in lengths])
+
     def test_score_pairs_returns_token_count(self):
         """Test that score_pairs returns total_tokens consistent with scoring."""
         import numpy as np

@@ -836,6 +836,7 @@ class SimpleEngine(BaseEngine):
                 trust_remote_code=self._trust_remote_code,
                 mtp=self._mtp,
                 mtp_num_draft_tokens=self._mtp_num_draft_tokens,
+                max_kv_size=self._max_kv_size,
             )
 
         self._model.load()
@@ -1108,13 +1109,14 @@ class SimpleEngine(BaseEngine):
             not self._is_mllm
             or mllm_draft_requested
             or self._mllm_draft_model_path is None
-            or self._text_model is not None
-            or self._text_model_initialization_attempted
         ):
             return
 
+        # Check under the lock: both fields are set before the route is ready.
         async with self._text_model_init_lock:
-            if not self._text_model_initialization_attempted:
+            if self._text_model is None and (
+                not self._text_model_initialization_attempted
+            ):
                 await self._run_blocking_serialized(self._initialize_text_model)
 
     async def _run_blocking_serialized(
@@ -2519,6 +2521,7 @@ class SimpleEngine(BaseEngine):
             from mlx_lm.models.cache import make_prompt_cache
             from mlx_lm.sample_utils import make_sampler
 
+            from ..models.llm import make_bounded_prompt_cache
             from ..specprefill import (
                 cleanup_rope,
                 score_tokens,
@@ -2526,7 +2529,11 @@ class SimpleEngine(BaseEngine):
                 sparse_prefill,
             )
 
-            cache = make_prompt_cache(model, max_kv_size=self._max_kv_size or None)
+            cache = (
+                make_bounded_prompt_cache(model, self._max_kv_size)
+                if self._max_kv_size
+                else make_prompt_cache(model)
+            )
 
             try:
                 # Phase 1: Score with draft model
@@ -3090,6 +3097,10 @@ class SimpleEngine(BaseEngine):
                 gen_kwargs["logits_processors"] = all_processors
             if use_mtp:
                 gen_kwargs["num_draft_tokens"] = self._mtp_num_draft_tokens
+            if prompt_cache is None and self._max_kv_size:
+                from ..models.llm import make_bounded_prompt_cache
+
+                prompt_cache = make_bounded_prompt_cache(model, self._max_kv_size)
             if prompt_cache is not None:
                 gen_kwargs["prompt_cache"] = prompt_cache
             if can_retire_processors and not use_mtp:
@@ -3155,6 +3166,7 @@ class SimpleEngine(BaseEngine):
             from mlx_lm import stream_generate as mlx_stream_generate
             from mlx_lm.models.cache import make_prompt_cache
 
+            from ..models.llm import make_bounded_prompt_cache
             from ..specprefill import (
                 cleanup_rope,
                 score_tokens,
@@ -3164,7 +3176,11 @@ class SimpleEngine(BaseEngine):
 
             # Create backbone cache if not already from system KV
             if bc is None:
-                bc = make_prompt_cache(model, max_kv_size=self._max_kv_size or None)
+                bc = (
+                    make_bounded_prompt_cache(model, self._max_kv_size)
+                    if self._max_kv_size
+                    else make_prompt_cache(model)
+                )
 
             try:
                 # Phase 1: Score with draft model

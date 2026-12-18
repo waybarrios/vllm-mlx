@@ -1310,6 +1310,7 @@ class ModelManager:
                 specprefill_keep_pct=config.specprefill_keep_pct,
                 specprefill_backbone_pct=config.specprefill_backbone_pct,
                 specprefill_draft_model=config.specprefill_draft_model,
+                max_kv_size=getattr(config.scheduler_config, "max_kv_size", 0),
                 prefix_trie_cache=config.prefix_trie_cache,
                 prefix_trie_cache_size=config.prefix_trie_cache_size,
                 prefix_trie_cache_memory_mb=config.prefix_trie_cache_memory_mb,

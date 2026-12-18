@@ -18,6 +18,7 @@ Keep this file in its own CI invocation (see _mlx_stub.py's docstring).
 import sys
 import threading
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -222,6 +223,20 @@ def test_no_checkpoint_without_think_suffix(generator):
     _prefill(generator, prompt)
 
     assert generator.calls == [[10, 11, 12, 13, 14]]
+    assert _keys(generator) == [tuple(prompt)]
+    assert generator.prefix_cache.fetch_exact_auxiliary(prompt) is not None
+
+
+def test_exact_resend_after_a_restart_regains_its_prompt_logits(generator):
+    # Entries loaded from disk have no logits. This state cannot be rewound, so
+    # the resend prefills again, and that prefill has to store the logits.
+    prompt = [10, 11, 12, 13, 14]
+    _prefill(generator, prompt)
+    entries = generator.prefix_cache._entries
+    entries[tuple(prompt)] = replace(entries[tuple(prompt)], auxiliary=None)
+
+    _prefill(generator, prompt, request_id="resend")
+
     assert _keys(generator) == [tuple(prompt)]
     assert generator.prefix_cache.fetch_exact_auxiliary(prompt) is not None
 

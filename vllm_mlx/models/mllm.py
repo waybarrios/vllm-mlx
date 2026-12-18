@@ -2386,6 +2386,18 @@ class MLXMultimodalLM:
         else:
             formatted_prompt = prompt
 
+        # Bound the cache as generate() does; mlx-vlm builds an unbounded one.
+        if (
+            self.max_kv_size
+            and self.model is not None
+            and kwargs.get("prompt_cache") is None
+        ):
+            from mlx_vlm.models import cache as vlm_cache
+
+            kwargs["prompt_cache"] = vlm_cache.make_prompt_cache(
+                self.model.language_model, max_kv_size=self.max_kv_size
+            )
+
         for chunk in stream_generate(
             self.model,
             self.processor,

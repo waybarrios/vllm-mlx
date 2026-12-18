@@ -1301,3 +1301,41 @@ class TestFailClosedPostcondition:
                 resident += extra.nbytes
 
         assert estimate_kv_cache_memory([ac]) == resident
+
+    def test_prompt_logits_are_added_to_an_entry_restored_without_them(self, tmp_path):
+        """Disk entries carry no logits, so the next cold prefill must add them."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache
+
+        tokens = [1, 2, 3]
+
+        def prompt_state():
+            layer = ArraysCache(1)
+            layer[0] = mx.ones((1, 4))
+            return [layer]
+
+        logits = {"last_logits": mx.ones((1, 8))}
+        saved = self._make_cache()
+        assert saved.commit_prepared(
+            saved.prepare_store(tokens, prompt_state(), logits)
+        )
+        logits_bytes = saved._current_memory
+        assert saved.save_to_disk(str(tmp_path))
+
+        restored = self._make_cache()
+        assert restored.load_from_disk(str(tmp_path)) == 1
+        assert restored.fetch_exact_auxiliary(tokens) is None
+
+        entry = restored.prepare_store(tokens, prompt_state(), logits)
+        assert restored.commit_prepared(entry)
+
+        auxiliary = restored.fetch_exact_auxiliary(tokens)
+        assert auxiliary is not None
+        assert auxiliary["last_logits"].tolist() == logits["last_logits"].tolist()
+        assert len(restored) == 1
+        assert restored._sorted_keys == [tuple(tokens)]
+        assert restored._current_memory == logits_bytes
+
+        # A later store without logits keeps the ones already there.
+        assert restored.store(tokens, prompt_state())
+        assert restored.fetch_exact_auxiliary(tokens) is not None
