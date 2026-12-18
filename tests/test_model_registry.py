@@ -356,6 +356,93 @@ def test_get_metrics_engine_returns_none_when_idle(tmp_path):
     assert manager.get_metrics_engine() is None
 
 
+def test_is_mllm_keeps_the_loaded_route_after_unloading(tmp_path):
+    """A repo ID says nothing about its route until the model is loaded."""
+
+    class MultimodalEngine(FakeEngine):
+        is_mllm = True
+
+    async def _run():
+        manager = ModelManager(
+            _manager_config(budget_gb=8),
+            _registry(tmp_path, {"alpha": 4}),
+            _defaults(),
+            engine_factory=lambda config: MultimodalEngine(config),
+        )
+        assert manager.is_mllm is False
+
+        await (await manager.acquire("alpha")).release()
+        assert manager.is_mllm is True
+
+        await manager.shutdown()
+        assert not manager._loaded
+        assert manager.is_mllm is True
+
+    asyncio.run(_run())
+
+
+def _hub_snapshot(cache: Path, repo_id: str, config: dict) -> None:
+    """Lay out a Hugging Face cache entry holding only config.json."""
+    import json
+
+    repo = cache / ("models--" + repo_id.replace("/", "--"))
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs" / "main").write_text("0" * 40)
+    snapshot = repo / "snapshots" / ("0" * 40)
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "config", "expected"),
+    [
+        # The name matches a vision pattern but the checkpoint is text only.
+        (
+            "mlx-community/gemma-3-1b-it-4bit",
+            {"model_type": "gemma3_text", "architectures": ["Gemma3ForCausalLM"]},
+            False,
+        ),
+        # The name matches no vision pattern but the checkpoint is multimodal.
+        (
+            "mlx-community/Llama-3.2-11B-Vision-Instruct-4bit",
+            {
+                "model_type": "mllama",
+                "architectures": ["MllamaForConditionalGeneration"],
+                "vision_config": {"image_size": 560},
+            },
+            True,
+        ),
+        # Not downloaded yet: the name alone does not decide the route.
+        ("mlx-community/gemma-3-27b-it-4bit", None, False),
+    ],
+)
+def test_is_mllm_reads_cached_checkpoints_before_loading(
+    tmp_path, monkeypatch, repo_id, config, expected
+):
+    from huggingface_hub import constants
+
+    cache = tmp_path / "hub"
+    cache.mkdir()
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(cache))
+    if config is not None:
+        _hub_snapshot(cache, repo_id, config)
+
+    manager = ModelManager(
+        _manager_config(budget_gb=8),
+        {
+            "candidate": RegisteredModel(
+                name="candidate",
+                source=repo_id,
+                estimated_memory_bytes=2 * 1024**3,
+            )
+        },
+        _defaults(),
+        engine_factory=lambda config: FakeEngine(config),
+    )
+
+    assert manager.is_mllm is expected
+
+
 def test_get_metrics_engine_returns_sole_loaded_engine(tmp_path):
     async def _run():
         registry = _registry(tmp_path, {"alpha": 4})

@@ -26,8 +26,10 @@ _ANALYSIS_PATTERN = re.compile(
 )
 
 # Final channel content: <|channel|>final<|message|>...<|return|>
+# A reply cut by the token limit has no terminator.
 _FINAL_PATTERN = re.compile(
-    r"<\|channel\|>final\s*<\|message\|>(.*?)<\|return\|>",
+    r"<\|channel\|>final[^<]*(?:<\|constrain\|>[^<]*)?<\|message\|>"
+    r"(.*?)(?:<\|return\|>|<\|end\|>|\Z)",
     re.DOTALL,
 )
 

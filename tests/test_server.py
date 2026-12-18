@@ -1392,6 +1392,35 @@ class TestHelperFunctions:
             '<|message|>{"path":"/etc/hosts"}<|call|>'
         ]
 
+    @pytest.mark.parametrize(
+        "reasoning_name, tool_name, raw",
+        [
+            ("gemma4", "gemma4", "<|channel>thought\nPrivate thought"),
+            ("gemma4", "gemma4", "<|channel>thought\nPrivate thought<channel|>"),
+            ("deepseek_r1", "auto", "Private thought</think>"),
+        ],
+    )
+    def test_reasoning_without_a_reply_is_not_content_when_tools_are_declared(
+        self, monkeypatch, reasoning_name, tool_name, raw
+    ):
+        import vllm_mlx.server as server
+        from vllm_mlx.reasoning import get_parser
+
+        function = {"name": "f", "parameters": {"type": "object"}}
+        request = server.ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[{"type": "function", "function": function}],
+        )
+        monkeypatch.setattr(server, "_reasoning_parser", get_parser(reasoning_name)())
+        monkeypatch.setattr(server, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(server, "_tool_call_parser", tool_name)
+        monkeypatch.setattr(server, "_tool_parser_instance", None)
+
+        result = server._extract_reasoning_and_tool_calls(raw, request)
+
+        assert result == ("Private thought", "", None)
+
 
 # =============================================================================
 # Security and Reliability Tests (PR #4)

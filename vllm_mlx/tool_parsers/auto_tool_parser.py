@@ -6,6 +6,7 @@ Automatically detects and parses tool calls from various model formats.
 """
 
 import json
+import math
 import re
 import uuid
 from collections.abc import Sequence
@@ -22,6 +23,98 @@ from .deepseek_v4_tool_parser import (
 from .deepseek_v4_tool_parser import DeepSeekV4ToolParser
 from .gemma4_tool_parser import Gemma4ToolParser
 from .glm47_tool_parser import Glm47ToolParser
+
+_NEMOTRON_PARAM_PATTERN = re.compile(r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL)
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number: {value}")
+    return number
+
+
+def _resolve_ref(ref: Any, root: dict[str, Any]) -> Any:
+    """Return the target of a local ``#/$defs/Name`` reference, or None."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    target: Any = root
+    for part in ref[2:].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part.replace("~1", "/").replace("~0", "~"))
+    return target
+
+
+def _schema_allows(
+    schema: Any, kind: str, root: dict[str, Any], seen: tuple[str, ...] = ()
+) -> bool:
+    """Whether a parameter schema accepts a JSON type, also when composed."""
+    if not isinstance(schema, dict):
+        return False
+    declared = schema.get("type")
+    if declared == kind or (isinstance(declared, list) and kind in declared):
+        return True
+    if declared is None and kind == "string":
+        # An enum without a type still tells that its values are text.
+        values = schema.get("enum")
+        values = values if isinstance(values, list) else [schema.get("const")]
+        if any(isinstance(value, str) for value in values):
+            return True
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref not in seen:
+        if _schema_allows(_resolve_ref(ref, root), kind, root, (*seen, ref)):
+            return True
+    return any(
+        _schema_allows(option, kind, root, seen)
+        for group in ("anyOf", "oneOf", "allOf")
+        if isinstance(schema.get(group), list)
+        for option in schema[group]
+    )
+
+
+def parse_nemotron_parameters(
+    name: str, params_block: str, request: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Decode XML parameters for the auto parser and the generic API fallback."""
+    properties = {}
+    root: dict[str, Any] = {}
+    for tool in (request or {}).get("tools") or ():
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(function, dict) or function.get("name") != name:
+            continue
+        parameters = function.get("parameters")
+        if isinstance(parameters, dict):
+            root = parameters
+            parameters = _resolve_ref(root.get("$ref"), root) or root
+        if isinstance(parameters, dict) and isinstance(
+            parameters.get("properties"), dict
+        ):
+            properties = parameters["properties"]
+        break
+
+    arguments = {}
+    for key, value in _NEMOTRON_PARAM_PATTERN.findall(params_block):
+        key = key.strip()
+        # Multiline calls frame parameter values with one newline on each side.
+        # A lone newline cannot be both of them.
+        if len(value) >= 2 and value.startswith("\n") and value.endswith("\n"):
+            value = value[1:-1]
+        schema = properties.get(key)
+        stripped = value.strip()
+        if _schema_allows(schema, "string", root):
+            is_null = stripped == "null" and _schema_allows(schema, "null", root)
+            arguments[key] = None if is_null else value
+            continue
+
+        try:
+            arguments[key] = json.loads(
+                stripped, parse_float=_finite_float, parse_constant=_finite_float
+            )
+        except ValueError:
+            # Not JSON, or a non-finite number that JSON cannot represent.
+            arguments[key] = stripped
+    return arguments
 
 
 def generate_tool_id() -> str:
@@ -71,9 +164,6 @@ class AutoToolParser(ToolParser):
     NEMOTRON_PATTERN = re.compile(
         r"<tool_call>\s*<function=([^>]+)>(.*?)</function>\s*</tool_call>", re.DOTALL
     )
-    NEMOTRON_PARAM_PATTERN = re.compile(
-        r"<parameter=([^>]+)>\s*(.*?)\s*</parameter>", re.DOTALL
-    )
     BARE_BRACKET_PATTERN = re.compile(r"\[(\w+)\((\{.*?\})\)\]", re.DOTALL)
     BARE_BRACKET_PARTIAL_PATTERN = re.compile(r"\[\w+\($")
     # Auto includes DSML, whose opening marker must be buffered from its first
@@ -84,11 +174,13 @@ class AutoToolParser(ToolParser):
         super().__init__(tokenizer)
         self._dsml_parser = DeepSeekV4ToolParser(tokenizer)
         self._legacy_stream_text = ""
+        self._legacy_stream_request: dict[str, Any] | None = None
 
     def reset(self) -> None:
         super().reset()
         self._dsml_parser.reset()
         self._legacy_stream_text = ""
+        self._legacy_stream_request = None
 
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
@@ -243,12 +335,12 @@ class AutoToolParser(ToolParser):
         # 5. Try Nemotron pattern (before Qwen XML as it's more specific)
         nemotron_matches = self.NEMOTRON_PATTERN.findall(cleaned_text)
         for name, params_block in nemotron_matches:
-            params = self.NEMOTRON_PARAM_PATTERN.findall(params_block)
-            arguments = {p_name.strip(): p_value.strip() for p_name, p_value in params}
+            name = name.strip()
+            arguments = parse_nemotron_parameters(name, params_block, request)
             tool_calls.append(
                 {
                     "id": generate_tool_id(),
-                    "name": name.strip(),
+                    "name": name,
                     "arguments": json.dumps(arguments, ensure_ascii=False),
                 }
             )
@@ -454,7 +546,7 @@ class AutoToolParser(ToolParser):
         # Check for completion markers
         end_markers = ["<tool_call|>", "</tool_call>", "</function>", ")]"]
         if any(m in delta_text for m in end_markers):
-            result = self.extract_tool_calls(current_text)
+            result = self.extract_tool_calls(current_text, request)
             if result.tools_called:
                 return self._new_streaming_tool_calls(result.tool_calls)
 
@@ -471,6 +563,8 @@ class AutoToolParser(ToolParser):
         request: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Run DSML buffering before the legacy auto-detection formats."""
+        if request is not None:
+            self._legacy_stream_request = request
         dsml_result = self._dsml_parser.extract_tool_calls_streaming(
             previous_text,
             current_text,
@@ -493,7 +587,7 @@ class AutoToolParser(ToolParser):
             previous_token_ids,
             current_token_ids,
             delta_token_ids,
-            request,
+            self._legacy_stream_request,
         )
 
     def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
@@ -509,7 +603,10 @@ class AutoToolParser(ToolParser):
             safe_previous = self._legacy_stream_text
             self._legacy_stream_text += safe_delta
             legacy = self._extract_legacy_tool_calls_streaming(
-                safe_previous, self._legacy_stream_text, safe_delta
+                safe_previous,
+                self._legacy_stream_text,
+                safe_delta,
+                request=self._legacy_stream_request,
             )
 
         # Mistral calls have no closing marker, so the streaming path above may
@@ -522,7 +619,9 @@ class AutoToolParser(ToolParser):
             and (legacy is None or "tool_calls" not in legacy)
             and self.MISTRAL_TOKEN in self._legacy_stream_text
         ):
-            final = self.extract_tool_calls(self._legacy_stream_text)
+            final = self.extract_tool_calls(
+                self._legacy_stream_text, self._legacy_stream_request
+            )
             if final.tools_called:
                 new_calls = self._new_streaming_tool_calls(final.tool_calls)
                 if new_calls is not None:
