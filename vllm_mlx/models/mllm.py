@@ -16,6 +16,7 @@ Features:
 import atexit
 import base64
 from importlib.metadata import PackageNotFoundError, version
+import inspect
 import json
 import ipaddress
 import logging
@@ -1411,6 +1412,42 @@ def floor_by_factor(x: float, factor: int) -> int:
     return math.floor(x / factor) * factor
 
 
+def _processor_handles_video(processor: Any) -> bool:
+    """Whether the processor really turns a ``videos`` argument into inputs."""
+    if getattr(processor, "video_processor", None) is None:
+        return False
+    try:
+        parameters = inspect.signature(
+            getattr(processor, "process", processor)
+        ).parameters
+    except (TypeError, ValueError):
+        return False
+    return "videos" in parameters
+
+
+def _video_sampling_kwargs(
+    videos: list[str], fps: float, max_frames: int
+) -> dict[str, Any]:
+    """Return the frame sampling options for mlx-vlm's ``video`` input."""
+    from mlx_vlm import utils as vlm_utils
+
+    if hasattr(vlm_utils, "VideoSampling"):
+        return {"fps": fps, "max_frames": max_frames}
+
+    # mlx-vlm before 0.7.0 only takes one fps for all videos, so lower it until
+    # the longest one stays within max_frames.
+    import cv2
+
+    for path in videos:
+        capture = cv2.VideoCapture(path)
+        total_frames = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        source_fps = capture.get(cv2.CAP_PROP_FPS)
+        capture.release()
+        if total_frames > 0 and source_fps > 0:
+            fps = min(fps, max_frames * source_fps / total_frames)
+    return {"fps": fps}
+
+
 def smart_nframes(
     total_frames: int,
     video_fps: float,
@@ -1614,9 +1651,12 @@ class MLXMultimodalLM:
 
             self._loaded = True
             assert self.model is not None
-            self._video_native = hasattr(
-                self.model.config, "video_token_id"
-            ) or hasattr(self.model.config, "video_token_index")
+            # A processor that ignores videos would drop them silently, so those
+            # models take the frames-as-images path.
+            self._video_native = (
+                hasattr(self.model.config, "video_token_id")
+                or hasattr(self.model.config, "video_token_index")
+            ) and _processor_handles_video(self.processor)
             # Omni models expose a sound_encoder; for these, a video_url
             # without a paired audio_url should auto-extract the video's
             # audio track so the model can fuse A/V in one forward pass.
@@ -1838,123 +1878,51 @@ class MLXMultimodalLM:
         video_fps: float = DEFAULT_FPS,
         video_max_frames: int = MAX_FRAMES,
         tools: list | None = None,
-    ) -> tuple[str, dict]:
-        """Preprocess messages into prompt + generation kwargs for native video.
+        chat_template_kwargs: dict | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Turn messages into a prompt and mlx-vlm's media arguments.
 
-        Mirrors the preprocessing in mlx_vlm.video_generate.main() so that
-        upstream improvements are easy to adopt. Returns the formatted prompt
-        text and a dict of kwargs ready to pass to video_generate.generate().
-
-        Currently Qwen-family-specific (video_token_id / video_token_index).
+        mlx-vlm decodes the media and runs the processor itself, so this only
+        renders the prompt and collects the local paths in message order.
         """
-        import mlx.core as mx
-
-        try:
-            from mlx_vlm.video_generate import process_vision_info
-        except ImportError:
-            raise ImportError(
-                "mlx_vlm.video_generate is required for native video support. "
-                "Upgrade with: pip install --upgrade mlx-vlm"
-            )
-
-        # Translate OpenAI API messages into process_vision_info format
         native_messages = self._translate_messages_for_native_video(
             messages, video_fps, video_max_frames
         )
 
         assert self.processor is not None
 
-        # Use HF processor's chat template (handles timestamp interleaving)
-        template_kwargs: dict = {}
+        template_kwargs = {
+            "add_generation_prompt": True,
+            **(chat_template_kwargs or {}),
+            "tokenize": False,
+        }
         if tools:
             template_kwargs["tools"] = tools
 
-        text = self.processor.apply_chat_template(
-            native_messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            **template_kwargs,
-        )
+        # The model's own chat template places the video and image tokens.
+        text = self.processor.apply_chat_template(native_messages, **template_kwargs)
 
-        # Extract vision inputs via mlx-vlm's process_vision_info
-        image_inputs, video_inputs, fps_info = process_vision_info(
-            native_messages, return_video_kwargs=True
-        )
-
-        # Collect audio paths emitted by the translation step
-        # (explicit audio_url, or auto-extracted from video_url for omni
-        # models).
-        audio_inputs: list[str] = []
-        for nmsg in native_messages:
-            ncontent = nmsg.get("content", [])
-            if not isinstance(ncontent, list):
+        paths: dict[str, list[str]] = {"image": [], "video": [], "audio": []}
+        for message in native_messages:
+            content = message.get("content", [])
+            if not isinstance(content, list):
                 continue
-            for nitem in ncontent:
-                if isinstance(nitem, dict) and nitem.get("type") == "audio":
-                    apath = nitem.get("audio")
-                    if apath:
-                        audio_inputs.append(apath)
+            for item in content:
+                kind = item.get("type") if isinstance(item, dict) else None
+                if kind in paths and item.get(kind):
+                    paths[kind].append(item[kind])
 
-        # Process through HF processor to get input_ids, pixel_values, grid_thw
-        # and (for omni models) sound_clips / input_features.
-        processor_kwargs: dict = {
-            "text": [text],
-            "images": image_inputs,
-            "videos": video_inputs,
-            "padding": True,
-            "return_tensors": "pt",
-        }
-        if audio_inputs:
-            processor_kwargs["audio"] = audio_inputs
-        inputs = self.processor(**processor_kwargs)
-
-        input_ids = mx.array(inputs["input_ids"])
-        pixel_values = inputs.get(
-            "pixel_values_videos", inputs.get("pixel_values", None)
+        media: dict[str, Any] = {kind: value or None for kind, value in paths.items()}
+        media.update(
+            _video_sampling_kwargs(paths["video"], video_fps, video_max_frames)
         )
-        if pixel_values is not None:
-            pixel_values = mx.array(pixel_values)
-        mask = mx.array(inputs["attention_mask"])
-
-        gen_kwargs: dict = {}
-        if inputs.get("video_grid_thw", None) is not None:
-            gen_kwargs["video_grid_thw"] = mx.array(inputs["video_grid_thw"])
-        if inputs.get("image_grid_thw", None) is not None:
-            gen_kwargs["image_grid_thw"] = mx.array(inputs["image_grid_thw"])
-
-        # Forward audio embeddings/clips from the processor so the omni
-        # model's sound encoder gets fed alongside the visual stream.
-        for audio_key in (
-            "sound_clips",
-            "input_features",
-            "feature_attention_mask",
-            "audio_feature_lengths",
-            "sound_feature_lengths",
-            "sound_attention_mask",
-        ):
-            val = inputs.get(audio_key, None)
-            if val is not None:
-                gen_kwargs[audio_key] = val
-        if audio_inputs:
-            logger.info(
-                f"Native video: forwarding audio ({len(audio_inputs)} clip(s)) "
-                f"to omni model via "
-                f"{[k for k in gen_kwargs if k in ('sound_clips', 'input_features')]}"
-            )
-
-        gen_kwargs["input_ids"] = input_ids
-        gen_kwargs["pixel_values"] = pixel_values
-        gen_kwargs["mask"] = mask
-
-        grid_thw_info = gen_kwargs.get("video_grid_thw")
         logger.info(
-            f"Native video: {input_ids.size} input tokens, "
-            f"video_grid_thw={grid_thw_info.tolist() if grid_thw_info is not None else None}"
+            f"Native video: {len(paths['video'])} video(s), "
+            f"{len(paths['image'])} image(s), {len(paths['audio'])} audio clip(s)"
         )
+        return text, media
 
-        return text, gen_kwargs
-
-    def _generate_native_video(
+    def _stream_native_video(
         self,
         messages: list[dict],
         max_tokens: int = 256,
@@ -1962,44 +1930,51 @@ class MLXMultimodalLM:
         video_fps: float = DEFAULT_FPS,
         video_max_frames: int = MAX_FRAMES,
         tools: list | None = None,
+        chat_template_kwargs: dict | None = None,
+        stop: list[str] | None = None,
         **kwargs,
-    ) -> MLLMOutput:
-        """Generate using native video pipeline (Qwen-family models).
+    ) -> Iterator[MLLMOutput]:
+        """Generate from mlx-vlm's native video input."""
+        from mlx_vlm import stream_generate
 
-        Delegates preprocessing to _prepare_native_video_inputs and generation
-        to mlx_vlm.video_generate.generate(), keeping our code aligned with
-        upstream's video pipeline so improvements are easy to adopt.
-        """
-        try:
-            from mlx_vlm.video_generate import generate
-        except ImportError:
-            raise ImportError(
-                "mlx_vlm.video_generate is required for native video support. "
-                "Upgrade with: pip install --upgrade mlx-vlm"
-            )
-
-        text, gen_kwargs = self._prepare_native_video_inputs(
-            messages, video_fps, video_max_frames, tools
+        text, media = self._prepare_native_video_inputs(
+            messages, video_fps, video_max_frames, tools, chat_template_kwargs
         )
-        gen_kwargs["temperature"] = temperature
-
-        result = generate(
-            self.model,
-            self.processor,
-            prompt=text,
+        generation_kwargs = _generation_kwargs_with_stop(kwargs, stop)
+        # Drops the drafter controls: speculative decoding is not used for video.
+        self._draft_generation_kwargs(generation_kwargs)
+        yield from _stream_mllm_generated_outputs(
+            stream_generate_fn=stream_generate,
+            model=self.model,
+            processor=self.processor,
+            formatted_prompt=text,
+            images=media.pop("image"),
+            audio=media.pop("audio"),
             max_tokens=max_tokens,
-            verbose=False,
-            **gen_kwargs,
+            temperature=temperature,
+            prompt_cache=None,
+            draft_kwargs={},
+            generation_kwargs={
+                "max_kv_size": self.max_kv_size or None,
+                **generation_kwargs,
+                **media,
+            },
+            stop=stop,
+            draft_metrics=dict,
         )
 
-        if hasattr(result, "text"):
-            return MLLMOutput(
-                text=result.text,
-                finish_reason="stop",
-                prompt_tokens=getattr(result, "prompt_tokens", 0),
-                completion_tokens=getattr(result, "generation_tokens", 0),
-            )
-        return MLLMOutput(text=str(result), finish_reason="stop")
+    def _generate_native_video(
+        self, messages: list[dict], tools: list | None = None, **kwargs
+    ) -> MLLMOutput:
+        """Generate a complete reply from mlx-vlm's native video input."""
+        outputs = list(self._stream_native_video(messages, tools=tools, **kwargs))
+        last = outputs[-1]
+        return MLLMOutput(
+            text="".join(output.text for output in outputs),
+            finish_reason=last.finish_reason,
+            prompt_tokens=last.prompt_tokens,
+            completion_tokens=last.completion_tokens,
+        )
 
     def _translate_messages_for_native_video(
         self,
@@ -2007,10 +1982,10 @@ class MLXMultimodalLM:
         video_fps: float,
         video_max_frames: int,
     ) -> list[dict]:
-        """Translate OpenAI API format messages to process_vision_info format.
+        """Translate OpenAI API format messages to native video format.
 
         Converts video_url/video types and resolves remote/base64 inputs to local paths.
-        Images are preserved as-is (process_vision_info handles them).
+        Images are preserved as-is (mlx-vlm loads them).
         """
         translated = []
         for msg in messages:
@@ -2066,7 +2041,7 @@ class MLXMultimodalLM:
                         if isinstance(img_url, dict)
                         else img_url
                     )
-                    # Resolve to local path for process_vision_info
+                    # Resolve to local path for mlx-vlm
                     local_path = process_image_input(url)
                     new_content.append({"type": "image", "image": local_path})
 
@@ -2476,6 +2451,10 @@ class MLXMultimodalLM:
                 video_fps=video_fps,
                 video_max_frames=video_max_frames,
                 tools=tools,
+                chat_template_kwargs={
+                    "enable_thinking": enable_thinking,
+                    **chat_template_kwargs,
+                },
                 **kwargs,
             )
 
@@ -2868,23 +2847,22 @@ class MLXMultimodalLM:
         _msg_video_inputs = self._collect_video_inputs(messages)
         _msg_audio_inputs = self._collect_audio_inputs(messages)
 
-        # Use native video pipeline for supported models.
-        # NOTE: Native video yields a single chunk (not incremental streaming)
-        # because mlx_vlm.video_generate has no streaming API. The event loop
-        # is NOT blocked at the server level — SimpleEngine wraps this in
-        # asyncio.to_thread(). True token-level streaming requires upstream
-        # mlx-vlm support for video stream_generate.
+        # Use native video pipeline for supported models
         if self._video_native and _msg_video_inputs:
-            output = self._generate_native_video(
+            yield from self._stream_native_video(
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 video_fps=video_fps,
                 video_max_frames=video_max_frames,
                 tools=tools,
+                chat_template_kwargs={
+                    "enable_thinking": enable_thinking,
+                    **chat_template_kwargs,
+                },
+                stop=stop,
                 **kwargs,
             )
-            yield output
             return
 
         # Fallback: frames as images

@@ -1886,137 +1886,89 @@ class SimpleEngine(BaseEngine):
             token_count = 0
             completion_tokens = 0
             request_id = str(kwargs.pop("request_id", "") or f"simple-{id(messages):x}")
-            native_video_request = bool(
-                getattr(self._model, "_video_native", False) is True
-                and getattr(self._model, "_collect_video_inputs")(messages)
-            )
 
-            if not native_video_request:
-                # Incremental mlx_vlm streams must stay on the model-owner
-                # thread. Moving them through to_thread can raise a
-                # Stream(gpu, N) ownership mismatch.
-                local_kwargs = mllm_call_kwargs()
+            # Incremental mlx_vlm streams must stay on the model-owner
+            # thread. Moving them through to_thread can raise a
+            # Stream(gpu, N) ownership mismatch.
+            local_kwargs = mllm_call_kwargs()
 
-                # Same thread rule as the text route: the MLLM model was loaded
-                # on the generation worker, so stream_chat has to be pumped
-                # there too. Running it on the event loop thread and rebinding
-                # the module-level stream cannot work, because the model
-                # buffers already carry the stream they were built on.
-                worker = self._generation_worker()
-                iterator = None
+            # Same thread rule as the text route: the MLLM model was loaded
+            # on the generation worker, so stream_chat has to be pumped
+            # there too. Running it on the event loop thread and rebinding
+            # the module-level stream cannot work, because the model
+            # buffers already carry the stream they were built on.
+            worker = self._generation_worker()
+            iterator = None
 
-                def _next_chat_chunk():
-                    self._bind_generation_streams_once()
-                    try:
-                        return next(iterator)
-                    except StopIteration:
-                        return _STREAM_DONE
+            def _next_chat_chunk():
+                self._bind_generation_streams_once()
+                try:
+                    return next(iterator)
+                except StopIteration:
+                    return _STREAM_DONE
 
-                async with (
-                    self._acquire_generation_slot(request_id),
-                    self._generation_worker_in_use(),
-                ):
-                    iterator = getattr(self._model, "stream_chat")(
-                        messages=messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        tools=template_tools,
-                        **local_kwargs,
-                    )
-                    try:
-                        while True:
-                            if not self._generation_worker_is_live(worker):
-                                # stop() ran; close the response out instead of
-                                # submitting to a dead executor mid-stream.
-                                yield GenerationOutput(
-                                    text=accumulated_text,
-                                    new_text="",
-                                    prompt_tokens=0,
-                                    completion_tokens=completion_tokens,
-                                    finished=True,
-                                    finish_reason="abort",
-                                )
-                                break
-                            chunk = await self._submit_to_generation_worker(
-                                worker, _next_chat_chunk
-                            )
-                            if chunk is _STREAM_DONE:
-                                break
-
-                            token_count += 1
-                            completion_tokens = _mllm_chunk_completion_tokens(
-                                chunk, token_count
-                            )
-                            new_text = (
-                                chunk.text if hasattr(chunk, "text") else str(chunk)
-                            )
-                            accumulated_text += new_text
-
-                            finished = chunk.finish_reason is not None
-
+            async with (
+                self._acquire_generation_slot(request_id),
+                self._generation_worker_in_use(),
+            ):
+                iterator = getattr(self._model, "stream_chat")(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    tools=template_tools,
+                    **local_kwargs,
+                )
+                try:
+                    while True:
+                        if not self._generation_worker_is_live(worker):
+                            # stop() ran; close the response out instead of
+                            # submitting to a dead executor mid-stream.
                             yield GenerationOutput(
                                 text=accumulated_text,
-                                new_text=new_text,
-                                prompt_tokens=getattr(chunk, "prompt_tokens", 0),
+                                new_text="",
+                                prompt_tokens=0,
                                 completion_tokens=completion_tokens,
-                                finished=finished,
-                                finish_reason=(
-                                    chunk.finish_reason if finished else None
-                                ),
-                                mtp_drafts=getattr(chunk, "mtp_drafts", 0),
-                                mtp_accepted=getattr(chunk, "mtp_accepted", 0),
+                                finished=True,
+                                finish_reason="abort",
                             )
+                            break
+                        chunk = await self._submit_to_generation_worker(
+                            worker, _next_chat_chunk
+                        )
+                        if chunk is _STREAM_DONE:
+                            break
 
-                            if finished:
-                                break
-                    finally:
-                        try:
-                            await self._submit_to_generation_worker(
-                                worker, iterator.close, during_shutdown=True
-                            )
-                        except EngineStopped:
-                            logger.debug(
-                                "stream_chat close skipped: worker already down"
-                            )
-                        except Exception:
-                            logger.warning("stream_chat close failed", exc_info=True)
-                return
+                        token_count += 1
+                        completion_tokens = _mllm_chunk_completion_tokens(
+                            chunk, token_count
+                        )
+                        new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
+                        accumulated_text += new_text
 
-            # mlx_vlm's native-video path is non-streaming and performs
-            # blocking preprocessing and generation. Keep it off the event
-            # loop while preserving serialized admission.
-            def run_native_video():
-                local_kwargs = mllm_call_kwargs()
-                return list(
-                    self._model.stream_chat(
-                        messages=messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        tools=template_tools,
-                        **local_kwargs,
-                    )
-                )
+                        finished = chunk.finish_reason is not None
 
-            chunks = await self._run_blocking_serialized(
-                run_native_video,
-                request_id=request_id,
-            )
-            for chunk in chunks:
-                token_count += 1
-                completion_tokens = _mllm_chunk_completion_tokens(chunk, token_count)
-                new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
-                accumulated_text += new_text
-                finished = chunk.finish_reason is not None
-                yield GenerationOutput(
-                    text=accumulated_text,
-                    new_text=new_text,
-                    prompt_tokens=getattr(chunk, "prompt_tokens", 0),
-                    completion_tokens=completion_tokens,
-                    finished=finished,
-                    finish_reason=chunk.finish_reason if finished else None,
-                    mtp_drafts=getattr(chunk, "mtp_drafts", 0),
-                    mtp_accepted=getattr(chunk, "mtp_accepted", 0),
-                )
+                        yield GenerationOutput(
+                            text=accumulated_text,
+                            new_text=new_text,
+                            prompt_tokens=getattr(chunk, "prompt_tokens", 0),
+                            completion_tokens=completion_tokens,
+                            finished=finished,
+                            finish_reason=(chunk.finish_reason if finished else None),
+                            mtp_drafts=getattr(chunk, "mtp_drafts", 0),
+                            mtp_accepted=getattr(chunk, "mtp_accepted", 0),
+                        )
+
+                        if finished:
+                            break
+                finally:
+                    try:
+                        await self._submit_to_generation_worker(
+                            worker, iterator.close, during_shutdown=True
+                        )
+                    except EngineStopped:
+                        logger.debug("stream_chat close skipped: worker already down")
+                    except Exception:
+                        logger.warning("stream_chat close failed", exc_info=True)
             return
 
         # For LLM, apply chat template and stream

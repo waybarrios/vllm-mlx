@@ -246,6 +246,7 @@ jobs:
             tests/test_mllm_continuous_batching.py \
             tests/test_mllm_cache.py \
             tests/test_mllm_sampling.py \
+            tests/test_native_video.py \
             tests/test_mllm_assistant_images.py \
             tests/test_mllm_steps_executed_stat.py \
             tests/test_mllm_scheduler_stop_release.py \
