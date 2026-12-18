@@ -17,6 +17,7 @@ from vllm_mlx.tool_parsers import (
     KimiToolParser,
     LlamaToolParser,
     MistralToolParser,
+    MuseGlimmerToolParser,
     NemotronToolParser,
     QwenToolParser,
     ToolParserManager,
@@ -3001,6 +3002,338 @@ class TestGLM47ToolParser:
                 assert args == {}
 
         assert tool_calls_found, "Zero-argument tool call should have been detected"
+
+
+def _fail_on_constant(name: str) -> None:
+    """``json.loads`` hook that rejects non-standard ``NaN``/``Infinity``."""
+    raise AssertionError(f"non-finite JSON constant: {name}")
+
+
+class TestMuseGlimmerToolParser:
+    """Tests for the Muse Glimmer ATEM tool parser (content after the reasoning parser)."""
+
+    SINGLE = (
+        '<atem:function_calls>\n<atem:invoke name="weather.get">\n'
+        '<atem:parameter name="city">Paris</atem:parameter>\n'
+        '<atem:parameter name="units">celsius</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>"
+    )
+
+    def test_single_call(self):
+        result = MuseGlimmerToolParser().extract_tool_calls(self.SINGLE)
+        assert result.tools_called is True
+        assert result.content is None
+        [call] = result.tool_calls
+        assert call["name"] == "weather.get"
+        assert json.loads(call["arguments"]) == {"city": "Paris", "units": "celsius"}
+
+    def test_json_values_and_string_fallback(self):
+        output = (
+            '<atem:function_calls><atem:invoke name="f">'
+            '<atem:parameter name="payload">{"nested": [1, 2, 3]}</atem:parameter>'
+            '<atem:parameter name="flag">true</atem:parameter>'
+            '<atem:parameter name="word">bare</atem:parameter>'
+            "</atem:invoke></atem:function_calls>"
+        )
+        [call] = MuseGlimmerToolParser().extract_tool_calls(output).tool_calls
+        assert json.loads(call["arguments"]) == {
+            "payload": {"nested": [1, 2, 3]},
+            "flag": True,
+            "word": "bare",
+        }
+
+    @pytest.mark.parametrize("chunk", [1, 7])
+    def test_streaming_emits_the_call_once_when_its_block_closes(self, chunk):
+        parser = MuseGlimmerToolParser()
+        accumulated, calls = "", []
+        for i in range(0, len(self.SINGLE), chunk):
+            delta = self.SINGLE[i : i + chunk]
+            previous, accumulated = accumulated, accumulated + delta
+            result = parser.extract_tool_calls_streaming(previous, accumulated, delta)
+            if result is not None:
+                assert "content" not in result
+                calls.extend(result["tool_calls"])
+        [call] = calls
+        assert call["index"] == 0
+        assert json.loads(call["function"]["arguments"]) == {
+            "city": "Paris",
+            "units": "celsius",
+        }
+
+    @pytest.mark.parametrize("one_delta", [False, True])
+    def test_streaming_withholds_split_marker(self, one_delta):
+        """Text before the block is content; no fragment of the marker leaks."""
+        parser = MuseGlimmerToolParser()
+        text = "Sure. " + self.SINGLE
+        accumulated, content, calls = "", "", []
+        for delta in [text] if one_delta else text:
+            previous, accumulated = accumulated, accumulated + delta
+            result = parser.extract_tool_calls_streaming(previous, accumulated, delta)
+            if result is not None:
+                content += result.get("content", "")
+                calls.extend(result.get("tool_calls", []))
+        assert content == "Sure. "
+        assert [c["function"]["name"] for c in calls] == ["weather.get"]
+
+    def test_channel_header_and_parallel_separator_removed_with_block(self):
+        """Complete output keeps nothing of the non-reply channels in content."""
+        channel = "assistant to=user_lookup" + self.SINGLE.replace(
+            "weather.get", "user_lookup"
+        )
+        output = "to=selfR<|eom|>" + channel + "<|eom|>" + channel
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert [c["name"] for c in result.tool_calls] == ["user_lookup"] * 2
+        # The reasoning channel is parsed separately (reasoning parser /
+        # reasoning_text in _run_responses_request), so tool-parser content
+        # carries only reply text -- none here.
+        assert result.content is None
+
+    def test_call_example_opening_the_self_channel_is_not_a_call(self):
+        """``to=self`` is the reasoning channel whatever follows it.
+
+        The tool parser runs before the reasoning parser in ``/v1/responses``
+        (``_run_responses_request``), so an ``<atem:function_calls>`` example
+        that opens the ``to=self`` channel must not be returned as a call.
+        """
+        output = (
+            "to=self<|message|><atem:function_calls>\n"
+            '<atem:invoke name="get_weather">\n'
+            '<atem:parameter name="city">Paris</atem:parameter>\n'
+            "</atem:invoke>\n"
+            "</atem:function_calls> but no call is needed."
+            "<|eom|>assistant to=user<|message|>No action needed."
+        )
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert result.tools_called is False
+        assert result.tool_calls == []
+
+    def test_self_prefixed_tool_channel_is_still_a_call(self):
+        """``to=self_check`` continues the name: a real tool channel."""
+        output = "to=self_check<|message|>" + self.SINGLE.replace(
+            "weather.get", "self_check"
+        )
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert result.tools_called is True
+        [call] = result.tool_calls
+        assert call["name"] == "self_check"
+
+    @pytest.mark.parametrize(
+        "header,is_reasoning_channel",
+        [
+            ("to=self<|message|>", True),
+            ("to=self<|message|>I could call ", True),
+            ("to=self_check<|message|>", False),
+            ("to=user_lookup<|message|>", False),
+            ("to=user<|message|>", False),
+        ],
+    )
+    def test_tool_and_reasoning_parsers_agree_on_the_channel(
+        self, header, is_reasoning_channel
+    ):
+        """Both parsers must read a channel header the same way.
+
+        Which one runs first depends on the endpoint, so a header one of them
+        takes for a tool channel while the other takes it for reasoning turns
+        an example into a call -- or loses a real call.
+        """
+        from vllm_mlx.reasoning import get_parser as get_reasoning_parser
+
+        text = (
+            header + '<atem:function_calls><atem:invoke name="f"></atem:invoke>'
+            "</atem:function_calls>"
+        )
+        tool_result = MuseGlimmerToolParser().extract_tool_calls(text)
+        reasoning, content = get_reasoning_parser("muse_glimmer")().extract_reasoning(
+            text
+        )
+        if is_reasoning_channel:
+            assert tool_result.tools_called is False
+            assert reasoning is not None
+        elif header.startswith("to=user<|message|>"):
+            assert not tool_result.tools_called
+            assert tool_result.content == content
+            assert content.startswith("<atem:function_calls>")
+        else:
+            assert [call["name"] for call in tool_result.tool_calls] == ["f"]
+            assert content.startswith("<atem:function_calls>")
+
+    def test_bare_invoke_outside_a_block_is_not_a_call(self):
+        """An ``<atem:invoke>`` outside ``<atem:function_calls>`` is prose.
+
+        Complete extraction is scoped to recognized call blocks, matching
+        streaming, which only ever waits for the ``<atem:function_calls>``
+        wrapper. A quoted XML example must not become a call.
+        """
+        example = (
+            "to=user<|message|>Call it like "
+            '<atem:invoke name="ghost"><atem:parameter name="x">1</atem:parameter>'
+            "</atem:invoke>"
+        )
+        result = MuseGlimmerToolParser().extract_tool_calls(example)
+        assert result.tools_called is False
+        assert result.tool_calls == []
+        assert '<atem:invoke name="ghost">' in result.content
+
+    def test_bare_invoke_after_a_real_block_is_ignored(self):
+        """Only the wrapped block is a call; a trailing example is not."""
+        output = (
+            "to=weather.get<|message|>" + self.SINGLE + " example "
+            '<atem:invoke name="ghost"><atem:parameter name="x">1</atem:parameter>'
+            "</atem:invoke>"
+        )
+        [call] = MuseGlimmerToolParser().extract_tool_calls(output).tool_calls
+        assert call["name"] == "weather.get"
+
+    @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+    def test_nonfinite_literals_are_kept_as_strings(self, literal):
+        """``NaN``/``Infinity`` never reach ``arguments`` as non-finite floats.
+
+        ``json.dumps`` would emit them as bare ``NaN``/``Infinity``, which is
+        not valid JSON; the raw text is preserved as a string instead.
+        """
+        output = (
+            '<atem:function_calls><atem:invoke name="f">'
+            f'<atem:parameter name="n">{literal}</atem:parameter>'
+            "</atem:invoke></atem:function_calls>"
+        )
+        [call] = MuseGlimmerToolParser().extract_tool_calls(output).tool_calls
+        assert json.loads(call["arguments"], parse_constant=_fail_on_constant) == {
+            "n": literal
+        }
+
+    def test_overflow_to_infinity_is_kept_as_string(self):
+        """``1e400`` parses to ``inf``; it is kept as the raw string too."""
+        output = (
+            '<atem:function_calls><atem:invoke name="f">'
+            '<atem:parameter name="n">1e400</atem:parameter>'
+            "</atem:invoke></atem:function_calls>"
+        )
+        [call] = MuseGlimmerToolParser().extract_tool_calls(output).tool_calls
+        assert json.loads(call["arguments"]) == {"n": "1e400"}
+
+    @pytest.mark.parametrize("leaf", ["1", "1e400"])
+    def test_deeply_nested_parameter(self, leaf):
+        value = "[" * 600 + leaf + "]" * 600
+        output = (
+            '<atem:function_calls><atem:invoke name="lookup">'
+            f'<atem:parameter name="n">{value}</atem:parameter>'
+            "</atem:invoke></atem:function_calls>"
+        )
+        [call] = MuseGlimmerToolParser().extract_tool_calls(output).tool_calls
+        actual = json.loads(call["arguments"])["n"]
+        if leaf == "1e400":
+            assert actual == value
+        else:
+            for _ in range(600):
+                [actual] = actual
+            assert actual == 1
+
+    def test_reply_channel_keeps_call_example(self):
+        reply = "Example: " + self.SINGLE
+        output = "to=user<|message|>" + reply
+        parser = MuseGlimmerToolParser()
+        result = parser.extract_tool_calls(output)
+        assert not result.tools_called
+        assert result.content == reply
+
+        accumulated, content = "", ""
+        for delta in ("to=us", "er", "<|message|>", "Example: ", self.SINGLE):
+            previous, accumulated = accumulated, accumulated + delta
+            result = parser.extract_tool_calls_streaming(previous, accumulated, delta)
+            if result:
+                assert not result.get("tool_calls")
+                content += result["content"]
+        assert parser.finalize_streaming(accumulated) is None
+        assert content == reply
+
+    @pytest.mark.parametrize("reasoning", ["", "to=self<|message|>Plan.<|eom|>"])
+    @pytest.mark.parametrize("cut", [None, "<atem:function_", "</atem:invoke>"])
+    def test_reply_then_tool_channel_at_every_split(self, reasoning, cut):
+        header = "assistant " if reasoning else ""
+        output = (
+            reasoning
+            + header
+            + "to=user<|message|>Sure.<|eom|><|start|>assistant to=weather.get"
+            + (self.SINGLE.split(cut)[0] if cut else self.SINGLE)
+        )
+        expected_calls = [] if cut else ["weather.get"]
+        for deltas in (
+            [output],
+            list(output),
+            *([output[:i], output[i:]] for i in range(1, len(output))),
+        ):
+            parser = MuseGlimmerToolParser()
+            accumulated, content, calls = "", "", []
+            for delta in deltas:
+                previous, accumulated = accumulated, accumulated + delta
+                result = (
+                    parser.extract_tool_calls_streaming(previous, accumulated, delta)
+                    or {}
+                )
+                content += result.get("content", "")
+                calls.extend(result.get("tool_calls", []))
+            final = parser.finalize_streaming(accumulated) or {}
+            assert content + final.get("content", "") == "Sure."
+            calls.extend(final.get("tool_calls", []))
+            assert [c["function"]["name"] for c in calls] == expected_calls
+
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert result.content == "Sure."
+        assert [c["name"] for c in result.tool_calls] == expected_calls
+
+    def test_tool_channel_cut_in_opening_marker(self):
+        output = "to=lookup<|message|><atem:function_"
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert not result.tools_called
+        assert result.content == ""
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_streaming_tool_channel_cut_in_opening_marker(self, split):
+        deltas = ["to=lookup", "<|message|>", "<atem:function_"]
+        parser = MuseGlimmerToolParser()
+        accumulated = ""
+        for delta in deltas if split else ["".join(deltas)]:
+            previous, accumulated = accumulated, accumulated + delta
+            assert (
+                parser.extract_tool_calls_streaming(previous, accumulated, delta)
+                is None
+            )
+        assert parser.finalize_streaming(accumulated) is None
+
+    def test_truncated_invoke_keeps_visible_prefix(self):
+        output = 'Sure. <atem:function_calls><atem:invoke name="lookup">'
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert not result.tools_called
+        assert result.content == "Sure."
+
+    def test_finalize_releases_partial_marker(self):
+        parser = MuseGlimmerToolParser()
+        assert parser.extract_tool_calls_streaming("", "a <atem", "a <atem") == {
+            "content": "a "
+        }
+        assert parser.finalize_streaming("a <atem") == {"content": "<atem"}
+
+    @pytest.mark.parametrize(
+        "output",
+        [
+            "to=lookup<|message|><atem:function_calls>"
+            '<atem:invoke name="lookup"><atem:parameter name="city">Par',
+            " to=selfCheck.<|eom|>assistant to=lookup<|message|>"
+            "<atem:function_calls>"
+            '<atem:invoke name="lookup"><atem:parameter name="city">Par',
+        ],
+    )
+    def test_truncated_call_block_content_is_empty_not_none(self, output):
+        """A block cut before its invoke closes reports "" as its content.
+
+        Returning None makes the server treat the result as "nothing
+        extracted" and fall back to the raw output, leaking the reasoning and
+        ATEM framing the parser deliberately suppressed.
+        """
+        result = MuseGlimmerToolParser().extract_tool_calls(output)
+        assert result.tools_called is False
+        assert result.tool_calls == []
+        assert result.content == ""
 
 
 class TestStreamingTwoToolCalls:
