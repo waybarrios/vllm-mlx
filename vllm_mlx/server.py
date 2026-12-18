@@ -198,7 +198,12 @@ from .metrics import metrics as _metrics
 from .models.mllm import UnsafeRemoteURLError, _validate_url_safety, is_url
 from .reasoning import DeltaMessage, get_parser as get_reasoning_parser
 from .reasoning.base import ReasoningParser
+from .reasoning.gemma4_parser import Gemma4ReasoningParser
 from .tool_parsers import ToolParserManager, get_parser_stop_tokens
+from .tool_parsers.gemma4_tool_parser import (
+    TOOL_CALL_START as GEMMA4_TOOL_CALL_START,
+    split_tool_call_text,
+)
 
 if TYPE_CHECKING:
     from .tool_parsers.abstract_tool_parser import ToolParserTokenizer
@@ -1619,6 +1624,9 @@ def _prepare_streaming_reasoning_parser(
     parser = _build_reasoning_parser(engine)
     if parser is not None:
         parser.reset_state(implicit_mode=_detect_implicit_thinking(engine, chat_kwargs))
+        parser.recover_tool_calls = bool(
+            getattr(request, "tools", None)
+        ) and not _tool_choice_disabled(request)
     return parser
 
 
@@ -3275,13 +3283,28 @@ async def _run_responses_request(
         reasoning_text, remaining_text = _reasoning_parser.extract_reasoning(
             output.text
         )
+        suppress_orphan = _thinking_disabled(
+            chat_request, chat_kwargs
+        ) and _has_gemma4_bare_channel_end(output.text)
         if not tool_calls:
             cleaned_text = remaining_text
+        elif (
+            suppress_orphan
+            and reasoning_text
+            and not _has_gemma4_bare_channel_end(cleaned_text)
+        ):
+            # The tool parser kept only the prefix before the closing marker.
+            cleaned_text = ""
         else:
             # Tool parser already stripped tool markup from cleaned_text,
             # but reasoning markers (e.g. <|channel>thought...<channel|>)
             # remain. Run reasoning parser on cleaned_text to strip them.
             _, cleaned_text = _reasoning_parser.extract_reasoning(cleaned_text or "")
+        if suppress_orphan or (
+            _thinking_disabled(chat_request, chat_kwargs)
+            and _explicit_reasoning_markers_present(output.text)
+        ):
+            reasoning_text = None
 
     output_items = _build_responses_output_items(
         clean_output_text(cleaned_text) if cleaned_text else None,
@@ -3590,6 +3613,8 @@ async def _stream_responses_request(
                     )
                 content = _tool_result_content(tool_result)
 
+            if thinking_off:
+                content = SPECIAL_TOKENS_PATTERN.sub("", content)
             if content:
                 for event in _start_text_item():
                     yield event
@@ -3873,14 +3898,28 @@ def _explicit_reasoning_markers_present(text: str, parser=None) -> bool:
     active_parser = parser if parser is not None else _reasoning_parser
     if not active_parser:
         return False
+    # A parser may know model-specific shapes of a reasoning block written
+    # without its opener (Gemma 4), which the check below cannot see.
+    own_check = getattr(active_parser, "thinking_off_markers_present", None)
+    if callable(own_check) and own_check(text):
+        return True
     start = getattr(active_parser, "start_token", None)
     if start and start in text:
         return True
     end = getattr(active_parser, "end_token", None)
     # Think-tag parsers accept a closing tag without an opening tag when the
-    # prompt seeded reasoning. Gemma's <channel|> can also be ordinary text,
-    # so require a channel opener before activating that parser.
+    # prompt seeded reasoning. <channel|> can also be ordinary text, so it
+    # does not activate a parser here; Gemma 4 decides through
+    # thinking_off_markers_present() above.
     return bool(end and end != "<channel|>" and end in text)
+
+
+def _has_gemma4_bare_channel_end(text: str) -> bool:
+    return (
+        isinstance(_reasoning_parser, Gemma4ReasoningParser)
+        and _reasoning_parser.start_token not in text
+        and _reasoning_parser.end_token in text
+    )
 
 
 _HARMONY_ANALYSIS_BLOCK_RE = re.compile(
@@ -3919,6 +3958,7 @@ def _extract_reasoning_and_tool_calls(
     only_reasoning = False
     reasoning_text = None
     text_for_tool_parse = output_text
+    recovered_call = ""
 
     suppress_reasoning = not allow_reasoning
     if _reasoning_parser and suppress_reasoning:
@@ -3933,6 +3973,20 @@ def _extract_reasoning_and_tool_calls(
         )
         if cleaned_reasoning_text is not None:
             text_for_tool_parse = cleaned_reasoning_text
+            # A late closing marker can put a tool call inside the orphan
+            # thought. Recover it without exposing the rest of the thought.
+            if (
+                request is not None
+                and getattr(request, "tools", None)
+                and GEMMA4_TOOL_CALL_START not in cleaned_reasoning_text
+                and _has_gemma4_bare_channel_end(output_text)
+            ):
+                _, call, native = split_tool_call_text(
+                    output_text.rpartition("<channel|>")[0]
+                )
+                # A fallback form can be a draft, so it needs an empty answer.
+                if native or not cleaned_reasoning_text.strip():
+                    recovered_call = call
         elif reasoning_text is not None:
             # Reasoning extracted but no final content channel - gpt-oss
             # jumped from <|channel|>analysis straight into
@@ -3953,9 +4007,10 @@ def _extract_reasoning_and_tool_calls(
     # Skip tool parsing when the request defines no tools — otherwise the
     # parser can misinterpret JSON output (e.g. response_format) as tool calls.
     if request is not None and getattr(request, "tools", None):
+        tool_input = recovered_call or text_for_tool_parse
         try:
             cleaned_text, tool_calls = _parse_tool_calls_with_parser(
-                text_for_tool_parse or "",
+                tool_input,
                 request,
                 engine=engine,
             )
@@ -3963,9 +4018,12 @@ def _extract_reasoning_and_tool_calls(
             if "unexpected keyword argument 'engine'" not in str(exc):
                 raise
             cleaned_text, tool_calls = _parse_tool_calls_with_parser(
-                text_for_tool_parse or "",
+                tool_input,
                 request,
             )
+        if recovered_call:
+            # Text after a recovered call is dropped, as Gemma's tool parser does.
+            cleaned_text = "" if tool_calls else text_for_tool_parse
     else:
         cleaned_text, tool_calls = text_for_tool_parse, None
 
@@ -4108,6 +4166,15 @@ def _extract_streaming_tool_delta(
         delta_text,
         request=request_context,
     )
+    if (
+        not (result or {}).get("content")
+        and GEMMA4_TOOL_CALL_START in delta_text
+        and GEMMA4_TOOL_CALL_START not in previous_text
+    ):
+        # Text can arrive in the same delta as the marker.
+        before = delta_text.partition(GEMMA4_TOOL_CALL_START)[0]
+        if before:
+            result = {**(result or {}), "content": before}
     return current_text, result
 
 
@@ -6368,7 +6435,9 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
 
         # Process response_format if specified (after reasoning parser cleaned the text)
         if prepared.response_format and not tool_calls:
-            json_input = cleaned_text or output.text
+            json_input = cleaned_text or (
+                "" if _has_gemma4_bare_channel_end(output.text) else output.text
+            )
             try:
                 cleaned_text = _apply_response_format_or_raise(
                     json_input,
@@ -6822,7 +6891,9 @@ async def create_anthropic_message(
         )
 
         if prepared.response_format and not tool_calls:
-            json_input = cleaned_text or output.text
+            json_input = cleaned_text or (
+                "" if _has_gemma4_bare_channel_end(output.text) else output.text
+            )
             try:
                 cleaned_text = _apply_response_format_or_raise(
                     json_input,
@@ -7165,8 +7236,11 @@ async def _stream_anthropic_messages(
             if hasattr(output, "completion_tokens") and output.completion_tokens:
                 completion_tokens = output.completion_tokens
 
+            finalize_reasoning = output_finished and (
+                use_reasoning or disabled_reasoning_latched
+            )
             if not delta_text and not (
-                (use_reasoning and output_finished)
+                finalize_reasoning
                 or (tool_parser and tool_markup_possible and output_finished)
             ):
                 continue
@@ -7174,7 +7248,7 @@ async def _stream_anthropic_messages(
             # Filter special tokens
             filtered = SPECIAL_TOKENS_PATTERN.sub("", delta_text)
             if not filtered and not (
-                (use_reasoning and output_finished)
+                finalize_reasoning
                 or (tool_parser and tool_markup_possible and output_finished)
             ):
                 continue
@@ -7658,7 +7732,14 @@ async def stream_chat_completion(
                 # to the content stream so the tool parser can handle it.
                 if tool_parser and reasoning and not content:
                     _check = tool_accumulated_text + reasoning
-                    if _streaming_tool_markup_possible(_check, tool_parser):
+                    if isinstance(reasoning_parser, Gemma4ReasoningParser):
+                        # Only the call leaves the thought, not the text before it.
+                        start = _check.find(GEMMA4_TOOL_CALL_START)
+                        if start >= 0:
+                            start = max(0, start - len(tool_accumulated_text))
+                            content = reasoning[start:]
+                            reasoning = reasoning[:start] or None
+                    elif _streaming_tool_markup_possible(_check, tool_parser):
                         content = reasoning
                         reasoning = None
 
@@ -7666,7 +7747,9 @@ async def stream_chat_completion(
                     # The request disabled thinking — surface only parsed
                     # content; drop reasoning the model emitted anyway.
                     reasoning = None
-                    if not content:
+                    if not content and not (
+                        output_finished and tool_parser and tool_markup_possible
+                    ):
                         continue
 
                 # Tool call parsing on content portion
@@ -7804,6 +7887,9 @@ async def stream_chat_completion(
                         # Strip any leaked tool markup tags
                         if content:
                             content = _TOOL_MARKUP_PATTERN.sub("", content)
+
+                if thinking_off and content:
+                    content = SPECIAL_TOKENS_PATTERN.sub("", content)
 
                 # Strip markdown code fences when response_format is set.
                 if fence_stripper is not None and not tool_calls_detected:
