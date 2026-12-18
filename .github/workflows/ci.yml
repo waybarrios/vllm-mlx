@@ -249,6 +249,10 @@ jobs:
             tests/test_mllm_assistant_images.py \
             tests/test_mllm_steps_executed_stat.py \
             tests/test_mllm_scheduler_stop_release.py \
+            tests/test_gemma4_mllm_patch.py \
+            tests/test_mllm_glm_positions.py \
+            tests/test_mllm_tiny_hybrid_model.py \
+            tests/test_qwen35_mllm_patch.py \
             tests/test_metrics.py \
             tests/test_optimizations.py \
             tests/test_batched_engine.py \
