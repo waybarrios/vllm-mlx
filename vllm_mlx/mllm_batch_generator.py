@@ -527,6 +527,24 @@ class MLLMBatchStats:
         }
 
 
+def _use_request_positions(
+    language_model: Any, rope_deltas: Optional[mx.array]
+) -> None:
+    """Make a decode step follow ``rope_deltas``, not an earlier prompt.
+
+    mRoPE models remember the positions of the last prompt they computed. We
+    prefill with explicit positions, so that memory is empty or belongs to
+    another request. Several models (GLM-4V, GLM-4.6V, GLM-OCR) then ignore the
+    ``rope_deltas`` argument and decode at the wrong position.
+    """
+    if rope_deltas is None:
+        return
+    if hasattr(language_model, "_rope_deltas"):
+        language_model._rope_deltas = rope_deltas
+    if hasattr(language_model, "_position_ids"):
+        language_model._position_ids = None
+
+
 def _left_pad_prompts(
     prompts: List[List[int]], max_length: Optional[int] = None
 ) -> mx.array:
@@ -702,6 +720,11 @@ class MLLMBatchGenerator:
         self.uid_counter = 0
         self._require_uniform_mllm_draft = False
         self._allow_mid_batch_extend = True
+        # Prefix-cache result that chunked prefill already fetched for the
+        # request (by UID) it hands to the normal prefill in the same step.
+        self._handed_prefix_lookup: Optional[
+            Tuple[int, Tuple[Optional[List[Any]], List[int]]]
+        ] = None
 
         # Statistics
         self._stats = MLLMBatchStats()
@@ -2278,7 +2301,14 @@ class MLLMBatchGenerator:
                         # matching by stripping the generated think suffix.
                         S = self._think_suffix_len
                         lookup_ids = input_ids_list[:-S] if S > 0 else input_ids_list
-                        cached_kv, remaining_ids = self.prefix_cache.fetch(lookup_ids)
+                        handed = getattr(self, "_handed_prefix_lookup", None)
+                        if handed is not None and handed[0] == req.uid:
+                            # A second fetch would count this request twice.
+                            cached_kv, remaining_ids = handed[1]
+                        else:
+                            cached_kv, remaining_ids = self.prefix_cache.fetch(
+                                lookup_ids
+                            )
                         if cached_kv is not None and S > 0:
                             remaining_ids = list(remaining_ids) + input_ids_list[-S:]
 
@@ -2638,6 +2668,7 @@ class MLLMBatchGenerator:
             and len(self.active_batch) == int(input_tokens.shape[0])
         ):
             model_kwargs["rope_deltas"] = self.active_batch.decode_rope_deltas
+        _use_request_positions(self.language_model, model_kwargs.get("rope_deltas"))
         output = self.language_model(input_tokens, cache=cache, **model_kwargs)
 
         # Handle LanguageModelOutput or plain tensor
@@ -4040,6 +4071,14 @@ def install_chunked_prefill_mllm(
                         if r.input_ids is not None and r.input_ids.size <= _budget:
                             short_reqs.append(r)
                     if short_reqs:
+                        # Take them off the queue first, or the next chunk
+                        # would process the same requests again.
+                        short_uids = {r.uid for r in short_reqs}
+                        batch_gen.unprocessed_requests = [
+                            r
+                            for r in batch_gen.unprocessed_requests
+                            if r.uid not in short_uids
+                        ]
                         try:
                             new_batch = batch_gen._process_prompts(short_reqs)
                             if new_batch is not None:
@@ -4052,6 +4091,18 @@ def install_chunked_prefill_mllm(
                                 f"[chunked-prefill-mllm] Failed to process "
                                 f"inline short requests: {e}"
                             )
+                            for r in short_reqs:
+                                batch_gen._discard_prefill_checkpoint(r.request_id)
+                                batch_gen._pending_error_responses.append(
+                                    MLLMBatchResponse(
+                                        uid=r.uid,
+                                        request_id=r.request_id,
+                                        token=0,
+                                        logprobs=mx.zeros(1),
+                                        finish_reason="error",
+                                        specprefill_outcome=r.specprefill_outcome,
+                                    )
+                                )
 
                 # Deliver preprocessing errors even with no active decode batch.
                 return _generation_step()
@@ -4305,6 +4356,7 @@ def install_chunked_prefill_mllm(
 
                 cached_kv = None
                 remaining_ids = None
+                prefix_lookup = None
                 cached_count = 0
                 total_tokens = input_ids.shape[1]
 
@@ -4326,7 +4378,8 @@ def install_chunked_prefill_mllm(
                         return _generation_step()
                     S = batch_gen._think_suffix_len
                     lookup_ids = input_ids_list[:-S] if S > 0 else input_ids_list
-                    cached_kv, remaining_ids = batch_gen.prefix_cache.fetch(lookup_ids)
+                    prefix_lookup = batch_gen.prefix_cache.fetch(lookup_ids)
+                    cached_kv, remaining_ids = prefix_lookup
                     if cached_kv is not None and S > 0:
                         remaining_ids = list(remaining_ids) + input_ids_list[-S:]
 
@@ -4471,10 +4524,20 @@ def install_chunked_prefill_mllm(
                     else:
                         # Idle server — yield to event loop between chunks
                         return []
-                # else: SHORT prompt — fall through to _orig_next.
+                # SHORT prompt — hand it to _orig_next.
                 # _preprocess_request is idempotent for text-only (sets
                 # input_ids if not already set); _process_prompts checks
                 # input_ids and skips redundant preprocessing.
+                if prefix_lookup is not None:
+                    batch_gen._handed_prefix_lookup = (
+                        text_only_req.uid,
+                        prefix_lookup,
+                    )
+                    try:
+                        return _orig_next()
+                    finally:
+                        # Do not keep cached arrays alive past this step.
+                        batch_gen._handed_prefix_lookup = None
 
         # === Phase 3: No partial, no long prompt — original behavior ===
         return _orig_next()

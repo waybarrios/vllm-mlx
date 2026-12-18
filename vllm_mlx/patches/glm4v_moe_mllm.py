@@ -74,7 +74,8 @@ def patch_glm4v_moe_for_batching() -> bool:
         position_embeddings = self.rotary_emb(h, position_ids)
 
         if mask is None:
-            mask = create_attention_mask(h, cache)
+            # Before 0.7.9 mlx-vlm ignores a list here, which unmasks the padding.
+            mask = create_attention_mask(h, cache[0] if cache else None)
 
         if cache is None:
             cache = [None] * self.num_layers
