@@ -1061,3 +1061,381 @@ def test_harmony_stream_keeps_final_content_alongside_calls(
             and e["delta"]["type"] == "input_json_delta"
         )
         assert json.loads(arguments) == {"city": "Paris"}
+
+
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss"])
+@pytest.mark.parametrize("header", [[], ["<|channel|>", "final", "<|message|>"]])
+def test_harmony_anthropic_stream_keeps_a_last_literal_bracket(
+    harmony_api, reasoning, header
+):
+    """The scheduler ends with an empty chunk, which must release held text."""
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = [*header, "1 ", "<"]
+    response = _harmony_request(
+        client,
+        "anthropic",
+        True,
+        tools=False,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert _stream_fields(response, "anthropic") == ("1 <", "")
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss", None])
+def test_lone_channel_marker_does_not_cut_a_plain_reply(
+    harmony_api, api, stream, tools, reasoning
+):
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = ["Write ", "<|channel|>", " before", " the name."]
+    response = _harmony_request(client, api, stream, tools=tools)
+    assert _response_fields(response, api, stream) == ("Write  before the name.", "")
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss", None])
+def test_incomplete_channel_header_is_not_harmony_framing(harmony_api, api, reasoning):
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = ["The reply starts with <|channel|>final"]
+    response = _harmony_request(client, api, False, tools=False)
+    assert _response_fields(response, api, False) == (
+        "The reply starts with final",
+        "",
+    )
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+@pytest.mark.parametrize("tools", [False, True])
+def test_lone_channel_marker_keeps_the_reasoning_of_other_models(
+    harmony_api, monkeypatch, api, tools
+):
+    import vllm_mlx.server as server
+
+    client, engine, configure = harmony_api
+    configure("qwen3")
+    monkeypatch.setattr(server, "_tool_call_parser", "qwen3")
+    engine.chunks = ["<think>Private.</think>Write <|channel|> before the name."]
+    response = _harmony_request(client, api, False, tools=tools)
+    assert _response_fields(response, api, False) == (
+        "Write  before the name.",
+        "Private.",
+    )
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+@pytest.mark.parametrize("tools", [False, True])
+def test_quoted_harmony_header_does_not_expose_the_reasoning_of_other_models(
+    harmony_api, monkeypatch, api, tools
+):
+    import vllm_mlx.server as server
+
+    client, engine, configure = harmony_api
+    configure("qwen3")
+    monkeypatch.setattr(server, "_tool_call_parser", "qwen3")
+    engine.chunks = [
+        "<think>Private.</think>Example ",
+        "<|channel|>final<|message|>Hi",
+    ]
+    content, _ = _response_fields(
+        _harmony_request(client, api, False, tools=tools), api, False
+    )
+    assert content == "Hi"
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("enable_thinking", [None, False])
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss"])
+def test_harmony_stream_keeps_a_reply_without_channels(
+    harmony_api, api, tools, enable_thinking, reasoning
+):
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = ["The answer", " is 4"]
+    extra = (
+        {}
+        if enable_thinking is None
+        else {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
+    )
+    response = _harmony_request(client, api, True, tools=tools, **extra)
+    assert _stream_fields(response, api) == ("The answer is 4", "")
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+def test_harmony_call_unknown_to_the_tool_parser_is_not_content(
+    harmony_api, monkeypatch, api
+):
+    import vllm_mlx.server as server
+
+    client, engine, configure = harmony_api
+    configure("harmony")
+    monkeypatch.setattr(server, "_tool_call_parser", "auto")
+    response = _harmony_request(client, api, False)
+    assert _response_fields(response, api, False) == ("", "Need weather.")
+
+
+def test_non_harmony_anthropic_stream_skips_chunks_with_only_controls(harmony_api):
+    client, engine, configure = harmony_api
+    configure("qwen3")
+    engine.chunks = ["Hello", "<|im_end|>"]
+    response = _harmony_request(
+        client,
+        "anthropic",
+        True,
+        tools=False,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    texts = [
+        event["delta"]["text"]
+        for event in _sse_data(response)
+        if event["type"] == "content_block_delta"
+    ]
+    assert texts == ["Hello"]
+
+
+def _responses_request(client, stream, *, tools=True, **extra):
+    body = {"model": "test-model", "input": "Weather?", "stream": stream, **extra}
+    if tools:
+        body["tools"] = [{"type": "function", **_WEATHER_TOOL}]
+    response = client.post("/v1/responses", json=body)
+    assert response.status_code == 200, response.text
+    if not stream:
+        return response.json()
+    return next(
+        event["response"]
+        for event in _sse_data(response)
+        if event["type"] == "response.completed"
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss"])
+@pytest.mark.parametrize("enable_thinking", [None, False])
+def test_harmony_responses_api_returns_the_call_and_the_preamble(
+    harmony_api, stream, reasoning, enable_thinking
+):
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    preamble = [
+        "<|start|>",
+        "assistant",
+        "<|channel|>",
+        "commentary",
+        "<|message|>",
+        "Checking now.",
+        "<|end|>",
+    ]
+    engine.chunks = [*_HARMONY_CHUNKS[:5], *preamble, *_HARMONY_CHUNKS[5:]]
+    extra = (
+        {}
+        if enable_thinking is None
+        else {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
+    )
+    body = _responses_request(client, stream, **extra)
+
+    assert body["output_text"] == "Checking now."
+    calls = [item for item in body["output"] if item["type"] == "function_call"]
+    assert [(c["name"], json.loads(c["arguments"])) for c in calls] == [
+        ("get_weather", {"city": "Paris"})
+    ]
+    thoughts = [
+        part["text"]
+        for item in body["output"]
+        if item["type"] == "reasoning"
+        for part in item["content"]
+    ]
+    assert thoughts == ([] if enable_thinking is False else ["Need weather."])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss"])
+def test_harmony_responses_api_hides_channels_with_thinking_off(
+    harmony_api, stream, reasoning
+):
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = [
+        *_HARMONY_CHUNKS[:8],
+        "final",
+        "<|message|>",
+        "Safe answer.",
+    ]
+    body = _responses_request(
+        client, stream, tools=False, chat_template_kwargs={"enable_thinking": False}
+    )
+    assert body["output_text"] == "Safe answer."
+    assert [item["type"] for item in body["output"]] == ["message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss"])
+def test_harmony_responses_api_keeps_a_reply_without_channels(
+    harmony_api, stream, reasoning
+):
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = ["The answer", " is 4"]
+    body = _responses_request(client, stream, tools=False)
+    assert body["output_text"] == "The answer is 4"
+
+
+def _anthropic_blocks(response):
+    """Return the streamed blocks and check the order of their events."""
+    blocks, open_index = [], None
+    for event in _sse_data(response):
+        if event["type"] == "content_block_start":
+            assert open_index is None
+            open_index = event["index"]
+            assert open_index == len(blocks)
+            block = event["content_block"]
+            blocks.append([block["type"], block.get("name", "")])
+        elif event["type"] == "content_block_delta":
+            assert event["index"] == open_index
+            delta = event["delta"]
+            kind = {"thinking_delta": "thinking", "text_delta": "text"}.get(
+                delta["type"], "partial_json"
+            )
+            expected = "tool_use" if kind == "partial_json" else kind
+            assert blocks[-1][0] == expected
+            blocks[-1][1] += delta[kind]
+        elif event["type"] == "content_block_stop":
+            assert event["index"] == open_index
+            open_index = None
+    assert open_index is None
+    return [tuple(block) for block in blocks]
+
+
+@pytest.mark.parametrize("reasoning", ["harmony", "gpt_oss"])
+@pytest.mark.parametrize(
+    "ending, last_blocks",
+    [
+        (_HARMONY_CHUNKS[5:], [("tool_use", 'get_weather{"city": "Paris"}')]),
+        (
+            ["<|channel|>final<|message|>", "Safe answer."],
+            [("text", "Safe answer.")],
+        ),
+    ],
+    ids=["call", "final"],
+)
+def test_harmony_anthropic_stream_opens_a_new_block_for_later_reasoning(
+    harmony_api, reasoning, ending, last_blocks
+):
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = [
+        *_HARMONY_CHUNKS[:5],
+        "<|start|>assistant<|channel|>commentary<|message|>",
+        "Checking now.",
+        "<|end|>",
+        "<|start|>assistant<|channel|>analysis<|message|>",
+        "City is",
+        " Paris.",
+        "<|end|>",
+        *ending,
+    ]
+    response = _harmony_request(client, "anthropic", True)
+    assert _anthropic_blocks(response) == [
+        ("thinking", "Need weather."),
+        ("text", "Checking now."),
+        ("thinking", "City is Paris."),
+        *last_blocks,
+    ]
+
+
+@pytest.mark.parametrize("recovery", [None, "none", "buffered"])
+@pytest.mark.parametrize("ending", [[], ["<|call|>"], ["<|call|>", "<|return|>"]])
+@pytest.mark.parametrize("reasoning", ["harmony", None])
+def test_harmony_stream_gives_arguments_their_declared_type(
+    harmony_api, recovery, ending, reasoning
+):
+    """A Harmony call is sent whole, so its place in the stream must not matter."""
+    client, engine, configure = harmony_api
+    configure(reasoning)
+    engine.chunks = [
+        "<|channel|>commentary to=functions.forecast<|message|>",
+        '{"days":"3","zip":"08001"}',
+        *ending,
+    ]
+    parameters = {
+        "type": "object",
+        "properties": {"days": {"type": "integer"}, "zip": {"type": "string"}},
+    }
+    extra = {} if recovery is None else {"tool_argument_recovery": recovery}
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Forecast?"}],
+            "stream": True,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "forecast", "parameters": parameters},
+                }
+            ],
+            **extra,
+        },
+    )
+    arguments = "".join(
+        call["function"].get("arguments") or ""
+        for event in _sse_data(response)
+        for choice in event["choices"]
+        for call in choice["delta"].get("tool_calls") or []
+    )
+    assert json.loads(arguments) == {"days": 3, "zip": "08001"}
+
+
+def _reply_texts(client, engine, raw, *, tools=False):
+    """Return the complete reply of the three endpoints for one raw output."""
+    engine.chunks = [raw]
+    return [
+        _response_fields(_harmony_request(client, api, False, tools=tools), api, False)[
+            0
+        ]
+        for api in ("openai", "anthropic")
+    ] + [_responses_request(client, False, tools=tools)["output_text"]]
+
+
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("tool_parser", [None, "qwen3"])
+def test_quoted_harmony_header_is_text_for_other_models(
+    harmony_api, monkeypatch, tools, tool_parser
+):
+    import vllm_mlx.server as server
+
+    client, engine, configure = harmony_api
+    configure(None)
+    monkeypatch.setattr(server, "_tool_call_parser", tool_parser)
+    monkeypatch.setattr(server, "_enable_auto_tool_choice", bool(tool_parser))
+    raw = "<|channel|>analysis<|message|>Checking the weather."
+    assert (
+        _reply_texts(client, engine, raw, tools=tools) == ["Checking the weather."] * 3
+    )
+
+
+@pytest.mark.parametrize("tools", [False, True])
+def test_gpt_oss_without_parsers_still_hides_private_channels(
+    harmony_api, monkeypatch, tools
+):
+    from types import SimpleNamespace
+
+    import vllm_mlx.server as server
+
+    client, engine, configure = harmony_api
+    configure(None)
+    monkeypatch.setattr(server, "_tool_call_parser", None)
+    monkeypatch.setattr(server, "_enable_auto_tool_choice", False)
+    template = "<|start|>assistant<|channel|>analysis<|message|>{{ thinking }}<|end|>"
+    engine.tokenizer = SimpleNamespace(chat_template=template)
+    thought = "<|channel|>analysis<|message|>Private.<|end|><|start|>assistant"
+    preamble = "<|channel|>commentary<|message|>Checking now.<|end|>"
+    call = "".join(_HARMONY_CHUNKS[5:])
+    assert (
+        _reply_texts(client, engine, thought + preamble + call, tools=tools)
+        == ["Checking now."] * 3
+    )

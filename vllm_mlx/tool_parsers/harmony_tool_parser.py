@@ -22,11 +22,12 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from ..reasoning.harmony_parser import HarmonyReasoningParser
+from ..reasoning.harmony_parser import HarmonyReasoningParser, public_harmony_text
 from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    ToolParserTokenizer,
 )
 
 
@@ -48,6 +49,10 @@ _COMMENTARY_BLOCK_PATTERN = re.compile(
     re.DOTALL,
 )
 
+# Tokens that can end a commentary block.
+_BLOCK_END_PATTERN = re.compile(r"<\|(?:call|end|return|start)\|>|<\|channel\|>final")
+_MAX_BLOCK_END_LENGTH = len("<|channel|>final")
+
 _TOOL_RECIPIENT_PATTERN = re.compile(r"(?:^|\s)to=functions\.([A-Za-z0-9_-]+)(?=\s|$)")
 
 
@@ -65,6 +70,12 @@ class HarmonyToolParser(ToolParser):
     """
 
     SUPPORTS_NATIVE_TOOL_FORMAT = False
+
+    def __init__(self, tokenizer: ToolParserTokenizer | None = None):
+        super().__init__(tokenizer)
+        self._channels = HarmonyReasoningParser()
+        # (position, name, arguments) of every call already streamed.
+        self._emitted_calls: set[tuple[int, str, str]] = set()
 
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
@@ -122,23 +133,20 @@ class HarmonyToolParser(ToolParser):
                     }
                 )
 
-        # Public commentary and final bodies share the same projection as
-        # streaming, including a final body whose EOS token was not decoded.
-        _, content = HarmonyReasoningParser(include_plain=True).extract_reasoning(
-            model_output
-        )
+        # Streaming reads public text with the same parser, so both agree.
+        content = public_harmony_text(model_output)
 
         if tool_calls:
             return ExtractedToolCallInformation(
                 tools_called=True,
                 tool_calls=tool_calls,
-                content=content,
+                content=content or None,
             )
 
         return ExtractedToolCallInformation(
             tools_called=False,
             tool_calls=[],
-            content=content or "",
+            content=content,
         )
 
     def extract_tool_calls_streaming(
@@ -160,50 +168,28 @@ class HarmonyToolParser(ToolParser):
         (deduplicated by block index, name and arguments). Final-channel content
         is emitted as regular content deltas and plain text passes unchanged.
         """
-        # No harmony channel at all: plain text passes through
-        if "<|channel|>" not in current_text:
-            return {"content": delta_text}
-
-        # A commentary block completed: an explicit terminator arrived in this
-        # delta, or the model moved on to the final channel.
-        block_completed = any(
-            tok in delta_text
-            for tok in ("<|call|>", "<|end|>", "<|return|>", "<|start|>")
-        ) or (
-            "<|channel|>final" in current_text
-            and "<|channel|>final" not in previous_text
+        result: dict[str, Any] = {}
+        delta = self._channels.extract_reasoning_streaming(
+            previous_text, current_text, delta_text
         )
+        if delta and delta.content:
+            result["content"] = delta.content
 
-        if block_completed:
-            result = self._extract_unemitted_tool_calls(current_text)
-            if result:
-                return result
-
-        # In the final channel, emit content
-        if "<|channel|>final" in current_text and "<|call|>" not in current_text:
-            # Only emit content after <|message|> in the final channel
-            if "<|message|>" in current_text:
-                final_start = current_text.rfind("<|channel|>final")
-                msg_start = current_text.find("<|message|>", final_start)
-                if msg_start >= 0:
-                    msg_content = current_text[msg_start + len("<|message|>") :]
-                    # Strip trailing control tokens
-                    msg_content = msg_content.replace("<|return|>", "").strip()
-                    if msg_content and not _is_control_token(delta_text):
-                        return {"content": delta_text}
-
-        # Building tool call or in analysis channel, suppress output
-        return None
+        # Look only at the end of the text, with enough of the previous chunks
+        # to see a token that was split between them.
+        tail = current_text[-(len(delta_text) + _MAX_BLOCK_END_LENGTH - 1) :]
+        seen = len(tail) - len(delta_text)
+        if any(match.end() > seen for match in _BLOCK_END_PATTERN.finditer(tail)):
+            result.update(self._extract_unemitted_tool_calls(current_text) or {})
+        return result or None
 
     def _extract_unemitted_tool_calls(self, current_text: str) -> dict[str, Any] | None:
-        if not hasattr(self, "_emitted_streaming_signatures"):
-            self._emitted_streaming_signatures: set[tuple[int, str, str]] = set()
         result = self.extract_tool_calls(current_text)
         emitted = []
         for i, tc in enumerate(result.tool_calls):
             signature = (i, tc["name"], tc["arguments"])
-            if signature not in self._emitted_streaming_signatures:
-                self._emitted_streaming_signatures.add(signature)
+            if signature not in self._emitted_calls:
+                self._emitted_calls.add(signature)
                 emitted.append(
                     {
                         "index": i,
@@ -218,23 +204,16 @@ class HarmonyToolParser(ToolParser):
         return {"tool_calls": emitted} if emitted else None
 
     def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
-        """Emit pending valid EOS calls without replaying earlier call blocks."""
-        return self._extract_unemitted_tool_calls(current_text)
+        """Release held text and emit a valid call that ended with the stream."""
+        result: dict[str, Any] = {}
+        delta = self._channels.finalize_stream()
+        if delta and delta.content:
+            result["content"] = delta.content
+        result.update(self._extract_unemitted_tool_calls(current_text) or {})
+        return result or None
 
     def reset(self) -> None:
         """Reset parser state for a new request."""
         super().reset()
-        self._emitted_streaming_signatures = set()
-
-
-def _is_control_token(text: str) -> bool:
-    """Check if text is a Harmony control token."""
-    return text.strip() in {
-        "<|start|>",
-        "<|end|>",
-        "<|message|>",
-        "<|channel|>",
-        "<|constrain|>",
-        "<|return|>",
-        "<|call|>",
-    }
+        self._channels.reset_state()
+        self._emitted_calls = set()

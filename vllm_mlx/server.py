@@ -187,7 +187,11 @@ from .metrics import metrics as _metrics
 from .models.mllm import UnsafeRemoteURLError, _validate_url_safety, is_url
 from .reasoning import DeltaMessage, get_parser as get_reasoning_parser
 from .reasoning.base import ReasoningParser
-from .reasoning.harmony_parser import HarmonyReasoningParser
+from .reasoning.harmony_parser import (
+    HarmonyReasoningParser,
+    has_harmony_framing,
+    public_harmony_text,
+)
 from .tool_parsers import ToolParserManager, get_parser_stop_tokens
 from .tool_parsers.harmony_tool_parser import HarmonyToolParser
 
@@ -1604,7 +1608,7 @@ def _prepare_streaming_reasoning_parser(
     if parser is None and _tool_call_parser in ("harmony", "gpt-oss"):
         # Harmony routing remains private even when reasoning/tool extraction
         # is disabled for this request. Project only public assistant bodies.
-        parser = HarmonyReasoningParser(include_plain=True, include_reasoning=False)
+        parser = HarmonyReasoningParser(include_reasoning=False)
     if parser is not None:
         parser.reset_state(implicit_mode=_detect_implicit_thinking(engine, chat_kwargs))
     return parser
@@ -2505,6 +2509,26 @@ def _finalize_streaming_tool_calls(
     return finalized
 
 
+def _typed_whole_tool_calls(calls: list[dict], tools: list[dict] | None) -> list[dict]:
+    """Give the arguments of calls that a parser sends whole their declared types.
+
+    ``tool_argument_recovery`` is about fragments, whose types are unknown until
+    the call ends. A whole call has no reason to wait.
+    """
+    return [
+        {
+            **call,
+            "function": {
+                **call["function"],
+                "arguments": _coerce_tool_arguments(
+                    call["function"]["arguments"], call["function"]["name"], tools
+                ),
+            },
+        }
+        for call in calls
+    ]
+
+
 def _validate_model_name(request_model: str) -> None:
     """Validate that the request model name matches the served model."""
     if _model_manager is not None:
@@ -3146,9 +3170,21 @@ async def _run_responses_request(
     _raise_if_generation_error(output)
 
     cleaned_text: str | None
-    cleaned_text, tool_calls = _parse_tool_calls_with_parser(output.text, chat_request)
-    reasoning_text = None
-    if _reasoning_parser:
+    parser_input = _parser_input(output, engine)
+    harmony = has_harmony_framing(parser_input)
+    if harmony:
+        reasoning_text, cleaned_text, tool_calls = _extract_reasoning_and_tool_calls(
+            parser_input,
+            chat_request,
+            allow_reasoning=not _thinking_disabled(chat_request, chat_kwargs),
+            engine=engine,
+        )
+    else:
+        cleaned_text, tool_calls = _parse_tool_calls_with_parser(
+            output.text, chat_request
+        )
+        reasoning_text = None
+    if _reasoning_parser and not harmony:
         reasoning_text, remaining_text = _reasoning_parser.extract_reasoning(
             output.text
         )
@@ -3320,7 +3356,7 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
     # output. Parsed reasoning is suppressed — the request disabled
     # thinking, so only cleaned content is emitted.
     thinking_off = _thinking_disabled(request, chat_kwargs)
-    disabled_reasoning_latched = False
+    disabled_reasoning_latched = isinstance(reasoning_parser, HarmonyReasoningParser)
 
     tool_parser = _get_streaming_tool_parser(chat_request, engine)
     tool_accumulated_text = ""
@@ -3712,6 +3748,32 @@ def _strip_harmony_analysis_blocks(text: str) -> str:
     return _HARMONY_ANALYSIS_BLOCK_RE.sub("", text)
 
 
+def _writes_harmony(engine: BaseEngine | None) -> bool:
+    """True when a configured parser or the chat template says so."""
+    if isinstance(_reasoning_parser, HarmonyReasoningParser):
+        return True
+    if _tool_call_parser in ("harmony", "gpt-oss"):
+        return True
+    template = getattr(_get_engine_tokenizer(engine), "chat_template", None)
+    return "<|channel|>analysis<|message|>" in str(template)
+
+
+def _parser_input(output: GenerationOutput, engine: BaseEngine | None) -> str:
+    """Return the text to parse: raw for Harmony models, cleaned for the rest.
+
+    ``output.text`` has lost the channel tokens that separate reasoning, calls
+    and the reply. In the output of any other model a channel header is a quote.
+    """
+    raw_text = getattr(output, "raw_text", None)
+    if (
+        isinstance(raw_text, str)
+        and has_harmony_framing(raw_text)
+        and _writes_harmony(engine)
+    ):
+        return raw_text
+    return output.text
+
+
 def _extract_reasoning_and_tool_calls(
     output_text: str,
     request: ChatCompletionRequest | None = None,
@@ -3730,6 +3792,7 @@ def _extract_reasoning_and_tool_calls(
     """
     reasoning_text = None
     text_for_tool_parse = output_text
+    harmony = has_harmony_framing(output_text)
     tools_enabled = bool(
         request is not None
         and getattr(request, "tools", None)
@@ -3769,7 +3832,7 @@ def _extract_reasoning_and_tool_calls(
     # parser can misinterpret JSON output (e.g. response_format) as tool calls.
     cleaned_text: str | None
     if tools_enabled:
-        if "<|channel|>" in output_text:
+        if harmony:
             # Channel metadata belongs to the tool parser, not the reasoning
             # parser's final-content projection. Never feed analysis JSON to
             # the generic fallback, even when reasoning parsing is disabled.
@@ -3789,16 +3852,10 @@ def _extract_reasoning_and_tool_calls(
             )
     else:
         cleaned_text, tool_calls = text_for_tool_parse, None
-        if "<|channel|>" in output_text:
-            _, cleaned_text = HarmonyReasoningParser(
-                include_plain=True
-            ).extract_reasoning(output_text)
-            cleaned_text = cleaned_text or ""
 
-    if reasoning_text:
-        # Raw framing is internal parser input, not public reasoning. Preserve
-        # whitespace and never run this cleanup over structured tool arguments.
-        reasoning_text = SPECIAL_TOKENS_PATTERN.sub("", reasoning_text)
+    if harmony and not tool_calls:
+        # A tool parser that does not know channels returns them as text.
+        cleaned_text = public_harmony_text(output_text)
     return reasoning_text, cleaned_text, tool_calls
 
 
@@ -3935,19 +3992,6 @@ def _extract_streaming_tool_delta(
         delta_text,
         request=request_context,
     )
-    if isinstance(parser, HarmonyToolParser):
-        # Project public bodies independently from tool detection. This keeps
-        # whitespace and held literal prefixes intact without exposing headers.
-        projection = getattr(parser, "_harmony_content_projection", None)
-        if projection is None:
-            projection = HarmonyReasoningParser(include_plain=True)
-            setattr(parser, "_harmony_content_projection", projection)
-        delta = projection.extract_reasoning_streaming(
-            previous_text, current_text, delta_text
-        )
-        content = SPECIAL_TOKENS_PATTERN.sub("", delta.content or "") if delta else ""
-        if result is not None or content:
-            result = {**(result or {}), "content": content}
     return current_text, result
 
 
@@ -4083,14 +4127,6 @@ def _finalize_streaming_tool_result(
     tool_parser, current_text: str, result: dict | None = None
 ):
     """Let parsers resolve an ambiguous prefix at end of generation."""
-    projection = getattr(tool_parser, "_harmony_content_projection", None)
-    if isinstance(projection, HarmonyReasoningParser):
-        delta = projection.finalize_stream()
-        if delta and delta.content:
-            result = {
-                **(result or {}),
-                "content": (result or {}).get("content", "") + delta.content,
-            }
     finalize = getattr(tool_parser, "finalize_streaming", None)
     if finalize is None:
         return result
@@ -6199,7 +6235,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         )
 
         reasoning_text, cleaned_text, tool_calls = _extract_reasoning_and_tool_calls(
-            getattr(output, "raw_text", None) or output.text,
+            _parser_input(output, engine),
             request,
             allow_reasoning=not _thinking_disabled(request, prepared.chat_kwargs),
             engine=engine,
@@ -6644,7 +6680,7 @@ async def create_anthropic_message(
         )
 
         reasoning_text, cleaned_text, tool_calls = _extract_reasoning_and_tool_calls(
-            getattr(output, "raw_text", None) or output.text,
+            _parser_input(output, engine),
             openai_request,
             allow_reasoning=(
                 not _thinking_disabled(openai_request, prepared.chat_kwargs)
@@ -6961,7 +6997,8 @@ async def _stream_anthropic_messages(
     # block. Parsed reasoning is suppressed — the request disabled
     # thinking, so only cleaned content is emitted into the already-open
     # text block (no thinking block is started).
-    disabled_reasoning_latched = isinstance(reasoning_parser, HarmonyReasoningParser)
+    harmony_channels = isinstance(reasoning_parser, HarmonyReasoningParser)
+    disabled_reasoning_latched = harmony_channels
 
     # Block index tracking: with reasoning parser we use index 0 for
     # thinking and index 1 for text; without parser, index 0 for text.
@@ -6969,6 +7006,7 @@ async def _stream_anthropic_messages(
     text_block_started = False
     thinking_index = 0
     text_index = 1 if use_reasoning else 0
+    has_text_block = not use_reasoning
 
     if not use_reasoning:
         # No reasoning parser — start text block immediately
@@ -7004,16 +7042,24 @@ async def _stream_anthropic_messages(
             if hasattr(output, "completion_tokens") and output.completion_tokens:
                 completion_tokens = output.completion_tokens
 
+            finalize_reasoning = output_finished and (
+                use_reasoning or disabled_reasoning_latched
+            )
             if not delta_text and not (
-                (use_reasoning and output_finished)
+                finalize_reasoning
                 or (tool_parser and tool_markup_possible and output_finished)
             ):
                 continue
 
-            # Filter special tokens
-            filtered = SPECIAL_TOKENS_PATTERN.sub("", delta_text)
+            # Filter special tokens. The Harmony parser needs them, and consumes
+            # them, to tell the channels apart.
+            filtered = (
+                delta_text
+                if harmony_channels
+                else SPECIAL_TOKENS_PATTERN.sub("", delta_text)
+            )
             if not filtered and not (
-                reasoning_parser
+                finalize_reasoning
                 or harmony_tools
                 or (tool_parser and tool_markup_possible and output_finished)
             ):
@@ -7024,7 +7070,7 @@ async def _stream_anthropic_messages(
                 and thinking_off
                 and not disabled_reasoning_latched
                 and _explicit_reasoning_markers_present(
-                    accumulated_text + delta_text, reasoning_parser
+                    accumulated_text + filtered, reasoning_parser
                 )
             ):
                 disabled_reasoning_latched = True
@@ -7083,13 +7129,13 @@ async def _stream_anthropic_messages(
 
             # Reasoning parser path
             previous_text = accumulated_text
-            accumulated_text += delta_text
+            accumulated_text += filtered
             assert reasoning_parser is not None
             delta_msg = _extract_streaming_reasoning_delta(
                 reasoning_parser,
                 previous_text,
                 accumulated_text,
-                delta_text,
+                filtered,
                 finished=output_finished,
             )
 
@@ -7101,15 +7147,14 @@ async def _stream_anthropic_messages(
                 else:
                     continue
 
-            # Non-Harmony parsers do not consume Harmony/ChatML controls from
-            # raw transport. Sanitize public projections without trimming them.
-            if delta_msg.content:
-                delta_msg.content = SPECIAL_TOKENS_PATTERN.sub("", delta_msg.content)
-            if delta_msg.reasoning:
-                delta_msg.reasoning = SPECIAL_TOKENS_PATTERN.sub(
-                    "", delta_msg.reasoning
-                )
             if delta_msg.reasoning and not thinking_off:
+                if text_block_started:
+                    # Reasoning can resume after visible text, as a new block.
+                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': text_index})}\n\n"
+                    text_block_started = False
+                    thinking_block_started = False
+                    thinking_index = text_index + 1
+                    text_index = thinking_index + 1
                 if not thinking_block_started:
                     yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': thinking_index, 'content_block': {'type': 'thinking', 'thinking': ''}})}\n\n"
                     thinking_block_started = True
@@ -7177,15 +7222,18 @@ async def _stream_anthropic_messages(
                     text_index = 0
                     yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': text_index, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
                     text_block_started = True
+                has_text_block = True
                 yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': text_index, 'delta': {'type': 'text_delta', 'text': content_to_emit}})}\n\n"
 
         # Close any open thinking block that was never followed by text
+        next_index = thinking_index + 1 if thinking_block_started else 0
         if thinking_block_started and not text_block_started:
             yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': thinking_index})}\n\n"
-            # Emit empty text block so response always has text content
-            text_index = thinking_index + 1
-            yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': text_index, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
-            text_block_started = True
+            if not has_text_block:
+                # Emit empty text block so response always has text content
+                text_index = thinking_index + 1
+                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': text_index, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+                text_block_started = True
 
         # Check for tool calls in the raw tool accumulation (harmony control
         # tokens intact) so a commentary block that ended at EOS still yields
@@ -7202,7 +7250,8 @@ async def _stream_anthropic_messages(
             yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': text_index})}\n\n"
 
         # If there are tool calls, emit tool_use blocks
-        next_index = (text_index + 1) if text_block_started else 0
+        if text_block_started:
+            next_index = text_index + 1
         if tool_calls:
             for i, tc in enumerate(tool_calls):
                 tool_index = next_index + i
@@ -7615,6 +7664,10 @@ async def stream_chat_completion(
                             # Emit structured tool calls
                             tool_calls_detected = True
                             emitted_tool_calls = tool_result["tool_calls"]
+                            if harmony_tools and not buffer_typed_tool_calls:
+                                emitted_tool_calls = _typed_whole_tool_calls(
+                                    emitted_tool_calls, tools_dict
+                                )
                             if buffer_typed_tool_calls:
                                 emitted_tool_calls = (
                                     _merge_streaming_tool_call_fragments(
