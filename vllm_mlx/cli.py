@@ -386,6 +386,12 @@ def serve_command(args):
         elif enable_prefix_cache:
             print(f"Prefix cache: max_entries={args.prefix_cache_size}")
     else:
+        if max_kv_size:
+            # SimpleEngine reads only this field of the scheduler config.
+            from .scheduler import SchedulerConfig
+
+            scheduler_config = SchedulerConfig(max_kv_size=max_kv_size)
+
         print("Mode: Simple (maximum throughput)")
         if args.enable_mtp:
             print("MTP: enabled (native speculative decoding)")

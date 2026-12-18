@@ -2087,6 +2087,42 @@ class TestSimpleEngineConcurrency:
         assert len(initialized) == 1
 
     @pytest.mark.anyio
+    async def test_concurrent_first_requests_wait_for_the_text_model(self):
+        """A second request must not use a text route that is half built."""
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        engine = SimpleEngine(
+            "laguna-test",
+            force_mllm=True,
+            mllm_draft_model="/models/laguna-dflash",
+        )
+        half_built = threading.Event()
+        finish = threading.Event()
+
+        def initialize_text_model():
+            # Same order as the real method: the tokenizer is set last.
+            engine._text_model_initialization_attempted = True
+            engine._text_model = object()
+            half_built.set()
+            assert finish.wait(timeout=5)
+            engine._text_tokenizer = object()
+
+        engine._initialize_text_model = initialize_text_model  # type: ignore[method-assign]
+
+        async def request():
+            await engine._ensure_text_model_for_request(mllm_draft_requested=False)
+            return engine._text_tokenizer
+
+        first = asyncio.create_task(request())
+        assert await asyncio.to_thread(half_built.wait, 5)
+        second = asyncio.create_task(request())
+        await asyncio.sleep(0.05)
+        finish.set()
+
+        assert await first is not None
+        assert await second is not None
+
+    @pytest.mark.anyio
     async def test_mllm_nonstream_text_only_routes_without_mtp(self):
         """Non-stream text-only MLLM chat must aggregate the TextModel route."""
         from vllm_mlx.engine.simple import SimpleEngine

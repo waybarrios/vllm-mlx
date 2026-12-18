@@ -283,17 +283,19 @@ class RerankEngine:
             )
             pair_token_counts.append(seq_len)
 
-        # Build batches by token budget
+        # Build batches by token budget. Every pair in a batch is padded to the
+        # longest one, so a batch costs rows * longest, not the sum of lengths.
         batches = []
         current_batch: list[tuple[int, dict[str, Any]]] = []
-        current_tokens = 0
+        longest = 0
         for i, (enc, tok_count) in enumerate(zip(pair_encodings, pair_token_counts)):
-            if current_batch and current_tokens + tok_count > self.token_budget:
+            padded_tokens = (len(current_batch) + 1) * max(longest, tok_count)
+            if current_batch and padded_tokens > self.token_budget:
                 batches.append(current_batch)
                 current_batch = []
-                current_tokens = 0
+                longest = 0
             current_batch.append((i, enc))
-            current_tokens += tok_count
+            longest = max(longest, tok_count)
         if current_batch:
             batches.append(current_batch)
 

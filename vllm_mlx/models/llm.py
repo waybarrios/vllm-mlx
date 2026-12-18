@@ -17,6 +17,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def make_bounded_prompt_cache(model: Any, max_kv_size: int) -> list[Any]:
+    """Build a prompt cache that keeps at most ``max_kv_size`` tokens per layer.
+
+    mlx-lm ignores ``max_kv_size`` for models with their own ``make_cache``
+    (Llama, Gemma and others), so bound those layers as the scheduler does.
+    """
+    from mlx_lm.models.cache import make_prompt_cache
+
+    from ..scheduler import Scheduler
+
+    cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+    bounded: list[Any] = Scheduler._bound_cache_layers(cache, max_kv_size)
+    return bounded
+
+
 @dataclass
 class GenerationOutput:
     """Output from text generation."""
@@ -58,6 +73,7 @@ class MLXLanguageModel:
         mtp: bool = False,
         mtp_num_draft_tokens: int = 1,
         model_id: str | None = None,
+        max_kv_size: int = 0,
     ):
         """
         Initialize the MLX language model.
@@ -71,6 +87,7 @@ class MLXLanguageModel:
             model_id: The model's identity when ``model_name`` is a resolved
                 local snapshot; name-based fixes key on it. Defaults to
                 ``model_name``.
+            max_kv_size: Maximum KV cache size per sequence (0 = unbounded)
         """
         self.model_name = model_name
         self.model_id = model_id or model_name
@@ -78,6 +95,7 @@ class MLXLanguageModel:
         self.trust_remote_code = trust_remote_code
         self._mtp = mtp
         self._mtp_num_draft_tokens = mtp_num_draft_tokens
+        self.max_kv_size = max_kv_size
 
         self.model: Any | None = None
         self.tokenizer: Any | None = None
@@ -206,6 +224,11 @@ class MLXLanguageModel:
         # Generate text
         assert self.model is not None
         assert self.tokenizer is not None
+        cache_kwargs: dict[str, Any] = {}
+        if self.max_kv_size > 0:
+            cache_kwargs["prompt_cache"] = make_bounded_prompt_cache(
+                self.model, self.max_kv_size
+            )
         output_text = generate(
             self.model,
             self.tokenizer,
@@ -214,6 +237,7 @@ class MLXLanguageModel:
             sampler=sampler,
             logits_processors=all_processors if all_processors else None,
             verbose=False,
+            **cache_kwargs,
         )
 
         # Tokenize output to get token IDs
@@ -291,6 +315,8 @@ class MLXLanguageModel:
         mtp_kwargs: dict[str, Any] = {}
         if self._mtp:
             mtp_kwargs["num_draft_tokens"] = self._mtp_num_draft_tokens
+        if prompt_cache is None and self.max_kv_size > 0:
+            prompt_cache = make_bounded_prompt_cache(self.model, self.max_kv_size)
         if prompt_cache is not None:
             mtp_kwargs["prompt_cache"] = prompt_cache
 
