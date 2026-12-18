@@ -8,6 +8,7 @@ performance when serving a single user at a time.
 
 import asyncio
 import contextvars
+import gc
 import hashlib
 import logging
 import os
@@ -53,6 +54,7 @@ from .chat_template_safety import (
     build_system_prompt_cache_prefix,
     normalize_messages_for_chat_template,
 )
+from .drafter_capabilities import continuous_batching_capability
 from ..mlx_streams import (
     bind_generation_streams,
     restore_generation_streams,
@@ -999,6 +1001,11 @@ class SimpleEngine(BaseEngine):
                 executor.shutdown(wait=False, cancel_futures=True)
                 if pre_bind is not None:
                     restore_generation_streams(pre_bind)
+        # mlx-vlm's processor loader points tokenizer.stopping_criteria back
+        # at the tokenizer, so dropping _model above frees nothing until a
+        # cyclic GC pass, which an idle server may not run for a long time.
+        # Collect now, then hand the freed buffers back to the OS.
+        gc.collect()
         mx.clear_cache()
         logger.info("SimpleEngine stopped")
 
@@ -3285,7 +3292,6 @@ class SimpleEngine(BaseEngine):
                     prefill_step_size=self._prefill_step_size,
                     logits_processors=seeded_processors,
                     prompt_cache=prompt_cache,
-                    mtp=use_mtp,
                 ):
                     if abort_event.is_set():
                         logger.info(
@@ -3467,6 +3473,7 @@ class SimpleEngine(BaseEngine):
             }
 
         if self._mllm_draft_model_path is not None:
+            loaded_drafter = getattr(self._model, "_draft_model", None)
             stats["mtp"] = {
                 "enabled": True,
                 "implementation": "mlx_vlm_assistant",
@@ -3474,7 +3481,9 @@ class SimpleEngine(BaseEngine):
                 "draft_kind": self._mllm_draft_kind,
                 "draft_block_size": self._mllm_draft_block_size,
                 "default_enabled": self._default_mllm_draft,
-                "continuous_batching_supported": True,
+                "continuous_batching_supported": continuous_batching_capability(
+                    loaded_drafter
+                ),
             }
 
         # System KV cache stats (LRU over multiple system prefixes)
