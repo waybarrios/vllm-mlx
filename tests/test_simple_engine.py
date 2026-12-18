@@ -4068,3 +4068,101 @@ def test_mlx_language_model_name_fixes_use_identity_not_path():
     assert load.call_args.args[0] == "/models/snapshots/abc123"
     assert load.call_args.kwargs["tokenizer_config"]["eos_token"] == "<|im_end|>"
     assert load.call_args.kwargs["model_id"] == "mlx-community/Qwen3-8B-4bit"
+
+
+def test_prompt_probe_uses_the_tokenizer_of_a_multimodal_processor():
+    """The server reads the prompt to see whether the template opens <think>."""
+    from types import SimpleNamespace
+
+    from vllm_mlx.engine.simple import SimpleEngine
+
+    tokenizer = SimpleNamespace(
+        apply_chat_template=lambda _messages, **_kwargs: "assistant\n<think>\n"
+    )
+    engine = SimpleEngine("test-model", force_mllm=True)
+    engine._model = SimpleNamespace(processor=SimpleNamespace(tokenizer=tokenizer))
+    engine._loaded = True
+
+    prompt = engine._apply_chat_template([{"role": "user", "content": "Hi"}])
+
+    assert prompt.endswith("<think>\n")
+
+
+@pytest.mark.parametrize("text_model", [object(), None], ids=["built", "pending"])
+@pytest.mark.parametrize("value, expected", [("false", False), (None, True)])
+def test_prompt_probe_follows_the_thinking_default_of_the_text_route(
+    monkeypatch, value, expected, text_model
+):
+    from types import SimpleNamespace
+
+    from vllm_mlx.engine.simple import SimpleEngine
+
+    if value is None:
+        monkeypatch.delenv("VLLM_MLX_ENABLE_THINKING", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_MLX_ENABLE_THINKING", value)
+    seen = []
+    tokenizer = SimpleNamespace(
+        apply_chat_template=lambda _messages, **kwargs: seen.append(
+            kwargs["enable_thinking"]
+        )
+        or ""
+    )
+    engine = SimpleEngine("test-model", force_mllm=True)
+    engine._model = SimpleNamespace(processor=SimpleNamespace(tokenizer=tokenizer))
+    engine._text_model = text_model
+    engine._loaded = True
+
+    engine._apply_chat_template([{"role": "user", "content": "Hi"}])
+
+    assert seen == [expected]
+
+
+async def test_prompt_probe_while_the_text_route_is_built_follows_that_route(
+    monkeypatch,
+):
+    """A stream that starts while another request builds the text route."""
+    import vllm_mlx.server as server
+    from vllm_mlx.engine.simple import SimpleEngine
+
+    monkeypatch.setenv("VLLM_MLX_ENABLE_THINKING", "false")
+    monkeypatch.setattr(server, "_implicit_thinking_cache", {})
+    building = threading.Event()
+    release = threading.Event()
+    text_model = MagicMock()
+    text_model.mtp = None
+
+    def build_text_model(*_args, **_kwargs):
+        building.set()
+        release.wait(timeout=10)
+        return text_model
+
+    tokenizer = SimpleNamespace(
+        chat_template="template",
+        apply_chat_template=lambda _messages, **kwargs: (
+            "assistant\n<think>\n" if kwargs["enable_thinking"] else "assistant\n"
+        ),
+    )
+    engine = SimpleEngine(
+        "vl-test", force_mllm=True, mtp=False, mllm_draft_model="/models/draft"
+    )
+    engine._model = MagicMock(processor=SimpleNamespace(tokenizer=tokenizer))
+    engine._loaded = True
+
+    with (
+        patch("vllm_mlx.text_model_from_vlm.build_text_model", build_text_model),
+        patch("vllm_mlx.utils.tokenizer.collect_eos_token_ids", return_value={1}),
+    ):
+        first = asyncio.create_task(
+            engine._ensure_text_model_for_request(mllm_draft_requested=False)
+        )
+        try:
+            assert await asyncio.to_thread(building.wait, 10)
+            during = server._detect_implicit_thinking(engine, {})
+        finally:
+            release.set()
+            await first
+        after = server._detect_implicit_thinking(engine, {})
+
+    assert engine._text_model is text_model
+    assert (during, after) == (False, False)
