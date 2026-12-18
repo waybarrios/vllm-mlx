@@ -89,6 +89,48 @@ _FALLBACK_MARKER_RE = re.compile(
 )
 
 
+# The same forms, and the start delimiter, cut at the end of the text so far.
+_PARTIAL_CALL_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        boundary + re.escape(marker[:size])
+        for boundary, marker in (
+            ("", TOOL_CALL_START),
+            ("(?<!`)", "```tool_code"),
+            (r"\b", "tool_code"),
+            (r"\b", "call:"),
+        )
+        for size in range(1, len(marker) + 1)
+    )
+    + r"|\btool_code\s*=\s*\w*\s*|\btool_code\s+|\bcall:\w+\s*)\Z"
+)
+_CANONICAL_BLOCK_RE = re.compile(
+    re.escape(TOOL_CALL_START) + ".*?" + re.escape(TOOL_CALL_END), re.DOTALL
+)
+
+
+def split_tool_call_text(text: str) -> tuple[str, str, bool]:
+    """Separate the tool calls written inside a thought from the thought.
+
+    Returns the thought, the call text, and whether the calls use the native
+    delimiters instead of one of the fallback forms.
+    """
+    blocks = _CANONICAL_BLOCK_RE.findall(text)
+    if blocks:
+        return _CANONICAL_BLOCK_RE.sub("", text), "".join(blocks), True
+    marker = _FALLBACK_MARKER_RE.search(text)
+    if marker and Gemma4ToolParser().extract_tool_calls(text).tools_called:
+        return text[: marker.start()], text[marker.start() :], False
+    return text, "", False
+
+
+def _fallback_is_open(text: str, marker: re.Match[str]) -> bool:
+    """Whether the form that starts at ``marker`` can still become a call."""
+    if marker.group().startswith("```"):
+        return "```" not in text[marker.end() :]
+    return _find_balanced_paren(text, marker.end() - 1) == -1
+
+
 def _find_balanced_brace(text: str, start: int) -> int:
     """Find the index of the closing } that balances the { at `start`.
 
@@ -297,6 +339,34 @@ class Gemma4ToolParser(ToolParser):
     # Ref: llama.cpp PR #21418.
     extra_stop_tokens = ["<|tool_response>"]
 
+    # The fallback forms have no special token, so the server must be told to
+    # send the text here when one of them starts.
+    STREAMING_MARKERS = ("```", "tool", "call")
+    # Text that may start a call is held, so the parser must see every delta and
+    # the end of the stream to give it back.
+    REQUIRES_EAGER_STREAMING = True
+
+    def __init__(self, tokenizer=None):
+        super().__init__(tokenizer)
+        self._reset_position()
+
+    def reset(self) -> None:
+        super().reset()
+        self._reset_position()
+
+    def _reset_position(self) -> None:
+        self._sent: int | None = None  # Characters already returned as content.
+        self._search_from = 0  # Text before this holds no call.
+        self._fallback_called = False
+
+    def _release(self, text: str, end: int) -> str:
+        """Return the text up to ``end`` that has not been sent yet."""
+        assert self._sent is not None
+        released = text[self._sent : end]
+        self._sent = max(self._sent, end)
+        self._search_from = max(self._search_from, end)
+        return released
+
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
     ) -> ExtractedToolCallInformation:
@@ -489,25 +559,60 @@ class Gemma4ToolParser(ToolParser):
         delta_token_ids: Sequence[int] | None = None,
         request: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """Extract tool calls from streaming Gemma 4 model output."""
-        has_canonical = TOOL_CALL_START in current_text
-        has_fallback = bool(_FALLBACK_MARKER_RE.search(current_text))
+        """Extract tool calls from streaming Gemma 4 model output.
 
-        if not has_canonical and not has_fallback:
-            return {"content": delta_text}
-
-        # Canonical brace form: emit when the end delimiter arrives in this delta.
-        if has_canonical and TOOL_CALL_END in delta_text:
-            result = self.extract_tool_calls(current_text)
-            if result.tools_called:
-                return self._format_streaming(result)
+        Text that may turn into a call is held back, and returned as content if
+        it does not.
+        """
+        if self._sent is None:
+            self._sent = len(previous_text)
+            self._fallback_called = bool(
+                _FALLBACK_MARKER_RE.search(previous_text)
+                and self.extract_tool_calls(previous_text).tools_called
+            )
+        if self._fallback_called:
             return None
 
-        # Fallback forms (`call:fn(...)` / ```tool_code```) have no end delimiter.
-        # Emit once, on the delta that first makes the call parseable.
-        if has_fallback and not self.extract_tool_calls(previous_text).tools_called:
-            result = self.extract_tool_calls(current_text)
-            if result.tools_called:
-                return self._format_streaming(result)
+        result: dict[str, Any] = {}
+        native = current_text.find(TOOL_CALL_START, self._search_from)
+        if native >= 0:
+            content = self._release(current_text, native)
+            # Emit when the end delimiter arrives in this delta. A fallback form
+            # after the start delimiter may never get one.
+            fallback = _FALLBACK_MARKER_RE.search(current_text, native)
+            boundary = max(native, len(previous_text) - len(TOOL_CALL_END) + 1)
+            if fallback or current_text.find(TOOL_CALL_END, boundary) >= 0:
+                extracted = self.extract_tool_calls(current_text)
+                if extracted.tools_called:
+                    result = self._format_streaming(extracted)
+                    self._fallback_called = fallback is not None
+        else:
+            # Fallback forms (`call:fn(...)` / ```tool_code```) have no end
+            # delimiter. Emit once, when the call first becomes parseable.
+            marker = _FALLBACK_MARKER_RE.search(current_text, self._search_from)
+            while marker and not _fallback_is_open(current_text, marker):
+                extracted = self.extract_tool_calls(current_text[marker.start() :])
+                if extracted.tools_called:
+                    result = self._format_streaming(extracted)
+                    self._fallback_called = True
+                    break
+                self._search_from = marker.end()
+                marker = _FALLBACK_MARKER_RE.search(current_text, self._search_from)
+            marker = marker or _PARTIAL_CALL_RE.search(current_text, self._search_from)
+            end = marker.start() if marker else len(current_text)
+            content = self._release(current_text, end)
 
-        return None
+        if content:
+            result["content"] = content
+        return result or None
+
+    def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
+        """Return text held for a fallback call that never completed."""
+        if (
+            self._sent is None
+            or self._fallback_called
+            or current_text.find(TOOL_CALL_START, self._search_from) >= 0
+        ):
+            return None
+        content = self._release(current_text, len(current_text))
+        return {"content": content} if content else None

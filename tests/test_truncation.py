@@ -3,6 +3,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from vllm_mlx.utils.truncation import (
     MAX_LENGTH_DEFAULT,
     TOKENIZER_SENTINEL_THRESHOLD,
@@ -93,6 +95,22 @@ def test_resolve_tokenizer_value_rejected_at_sentinel_threshold():
 def test_resolve_honors_default_override():
     """default is a caller-supplied override."""
     assert resolve_max_length(None, _Tok(), default=256) == 256
+
+
+@pytest.mark.parametrize("model_type", ["roberta", "xlm-roberta", "xlm_roberta"])
+def test_resolve_leaves_room_for_roberta_position_offset(model_type):
+    """RoBERTa positions start at pad_token_id + 1, so fewer tokens fit."""
+    cfg = {
+        "model_type": model_type,
+        "max_position_embeddings": 514,
+        "pad_token_id": 1,
+    }
+    assert resolve_max_length(cfg, _Tok()) == 512
+    assert resolve_max_length(cfg, _Tok(model_max_length=int(1e30))) == 512
+    assert resolve_max_length(cfg, _Tok(model_max_length=514)) == 512
+    assert resolve_max_length(cfg, _Tok(model_max_length=256)) == 256
+    cfg["pad_token_id"] = None
+    assert resolve_max_length(cfg, _Tok()) == 512
 
 
 def test_resolve_ceiling_clamps_config_value():

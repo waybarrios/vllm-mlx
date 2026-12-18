@@ -922,3 +922,106 @@ class TestBlockAwarePrefixCache:
         recon_b = cache.reconstruct_cache(bt_b)
         assert recon_b is not None
         assert recon_b[1].state[0].tolist() == recurrent_b[0].tolist()
+
+    @staticmethod
+    def _positional_state(tokens):
+        """KV state where every value depends on all the tokens before it."""
+        import mlx.core as mx
+
+        kv = mx.cumsum(mx.array(tokens, dtype=mx.float32)).reshape(1, 1, -1, 1)
+        return [{"state": (kv, kv + 1000)}], kv
+
+    @pytest.mark.parametrize(
+        "seed, prompt",
+        [
+            pytest.param([1, 2, 5, 6], [3, 4, 5, 6], id="other-earlier-block"),
+            pytest.param([1, 2, 5, 6], [5, 6, 7, 8], id="other-position"),
+            pytest.param([5, 6, 1, 2], [5, 6, 5, 6], id="repeated-block"),
+        ],
+    )
+    def test_blocks_are_shared_only_after_the_same_prefix(self, seed, prompt):
+        """The same tokens after a different prefix have different KV state."""
+        from vllm_mlx.paged_cache import PagedCacheManager
+        from vllm_mlx.prefix_cache import BlockAwarePrefixCache
+
+        cache = BlockAwarePrefixCache(None, PagedCacheManager(2, max_blocks=20))
+        cache.store_cache("seed", seed, self._positional_state(seed)[0])
+
+        # Fetching must not match a block that followed other tokens.
+        state, kv = self._positional_state(prompt)
+        table, remaining = cache.fetch_cache("request", prompt)
+        covered = len(prompt) - len(remaining)
+        if table is not None:
+            restored = cache.reconstruct_cache(table)
+            assert restored[0].keys.tolist() == kv[:, :, :covered].tolist()
+
+        # Storing must not reuse such a block either.
+        cache.store_cache("request", prompt, state)
+        table, remaining = cache.fetch_cache("repeat", prompt)
+        assert remaining == []
+        assert cache.reconstruct_cache(table)[0].keys.tolist() == kv.tolist()
+
+    def test_blocks_are_still_shared_after_the_same_prefix(self):
+        """Requests with a common prefix keep using the same blocks."""
+        from vllm_mlx.paged_cache import PagedCacheManager
+        from vllm_mlx.prefix_cache import BlockAwarePrefixCache
+
+        cache = BlockAwarePrefixCache(None, PagedCacheManager(2, max_blocks=20))
+        first = [1, 2, 3, 4, 5, 6]
+        second = [1, 2, 3, 4, 7, 8]
+        stored = cache.store_cache("a", first, self._positional_state(first)[0])
+        table, remaining = cache.fetch_cache("b", second)
+        assert table.block_ids == stored.block_ids[:2]
+        assert remaining == [7, 8]
+
+        # A request that extends its fetched blocks hashes from where they end.
+        cache.store_cache("b", second, self._positional_state(second)[0])
+        table, remaining = cache.fetch_cache("c", second)
+        assert remaining == []
+        assert table.block_ids[:2] == stored.block_ids[:2]
+
+        # A request that stores without fetching first finds the same blocks.
+        direct = cache.store_cache("d", first, self._positional_state(first)[0])
+        assert direct.block_ids == stored.block_ids
+
+    def test_released_blocks_are_never_found_again(self):
+        """A reused block must not answer for the tokens it held before."""
+        from vllm_mlx.paged_cache import PagedCacheManager
+        from vllm_mlx.prefix_cache import BlockAwarePrefixCache
+
+        cache = BlockAwarePrefixCache(None, PagedCacheManager(2, max_blocks=3))
+        old, new = [1, 2, 3, 4], [5, 6, 7, 8]
+        cache.store_cache("old", old, self._positional_state(old)[0])
+        cache.release_cache("old")
+        cache.store_cache("new", new, self._positional_state(new)[0])
+
+        assert cache.fetch_cache("old-again", old) == (None, old)
+        table, remaining = cache.fetch_cache("new-again", new)
+        assert remaining == []
+        expected = self._positional_state(new)[1]
+        assert cache.reconstruct_cache(table)[0].keys.tolist() == expected.tolist()
+
+    def test_prompt_larger_than_the_cache_stores_what_fits(self):
+        """One long prompt must not fail or loop when it needs every block."""
+        from vllm_mlx.paged_cache import PagedCacheManager
+        from vllm_mlx.prefix_cache import BlockAwarePrefixCache
+
+        cache = BlockAwarePrefixCache(None, PagedCacheManager(2, max_blocks=4))
+        small, long = [9, 9, 9, 9], list(range(1, 13))
+        cache.store_cache("small", small, self._positional_state(small)[0])
+        table = cache.store_cache("long", long, self._positional_state(long)[0])
+
+        assert table.num_tokens == 6
+        assert cache.fetch_cache("again", long)[1] == long[6:]
+
+    def test_repeats_that_need_no_new_block_do_not_pile_up(self):
+        """Entries without blocks of their own are bounded too."""
+        from vllm_mlx.paged_cache import PagedCacheManager
+        from vllm_mlx.prefix_cache import BlockAwarePrefixCache
+
+        cache = BlockAwarePrefixCache(None, PagedCacheManager(2, max_blocks=4))
+        tokens = [1, 2, 3, 4]
+        for index in range(20):
+            cache.store_cache(f"r{index}", tokens, self._positional_state(tokens)[0])
+        assert len(cache) <= 4
+        assert cache.fetch_cache("again", tokens)[1] == []

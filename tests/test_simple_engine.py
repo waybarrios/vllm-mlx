@@ -1608,6 +1608,174 @@ class TestSimpleEngineConcurrency:
             finally:
                 await engine.stop()
 
+    @staticmethod
+    def _mllm_text_route_patches(text_model, cache_factory):
+        tokenizer = MagicMock()
+        tokenizer.convert_tokens_to_ids.return_value = 42
+        mock_mllm = MagicMock()
+        mock_mllm.model = MagicMock()
+        mock_mllm.get_tokenizer.return_value = tokenizer
+        return (
+            patch("vllm_mlx.models.mllm.MLXMultimodalLM", return_value=mock_mllm),
+            patch(
+                "vllm_mlx.text_model_from_vlm.build_text_model", return_value=text_model
+            ),
+            patch("vllm_mlx.utils.tokenizer.collect_eos_token_ids", return_value={1}),
+            patch("mlx_lm.models.cache.make_prompt_cache", side_effect=cache_factory),
+        )
+
+    @pytest.mark.anyio
+    async def test_mllm_text_route_keeps_system_kv_cache_for_hybrid_models(self):
+        """Hybrid TextModels (ArraysCache + KVCache, e.g. Qwen3.5/3.6) keep the
+        system KV cache on the MLLM text route, as they do on the LLM route.
+        A KVCache-only re-probe used to override the shared probe here and
+        send every text request down the uncached path."""
+        from mlx_lm.models.cache import ArraysCache, KVCache
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        text_model = MagicMock()
+        text_model.mtp = None
+        patches = self._mllm_text_route_patches(
+            text_model, lambda *_a, **_k: [ArraysCache(size=2), KVCache()]
+        )
+        with patches[0], patches[1], patches[2], patches[3]:
+            engine = SimpleEngine("qwen3.6-test", force_mllm=True, mtp=False)
+            try:
+                await engine.start()
+                assert engine._text_model is text_model
+                assert engine._supports_system_kv_cache is True
+            finally:
+                await engine.stop()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("model_ignores_bound", [False, True])
+    async def test_mllm_text_route_skips_snapshots_under_bounded_kv(
+        self, model_ignores_bound
+    ):
+        """--max-kv-size disables snapshots, also for models whose own
+        make_cache ignores the bound and returns an unbounded KVCache."""
+        from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        def cache_factory(*_args, max_kv_size=None, **_kwargs):
+            if max_kv_size and not model_ignores_bound:
+                return [ArraysCache(size=2), RotatingKVCache(max_size=max_kv_size)]
+            return [ArraysCache(size=2), KVCache()]
+
+        text_model = MagicMock()
+        text_model.mtp = None
+        patches = self._mllm_text_route_patches(text_model, cache_factory)
+        with patches[0], patches[1], patches[2], patches[3]:
+            engine = SimpleEngine(
+                "qwen3.6-test", force_mllm=True, mtp=False, max_kv_size=4096
+            )
+            try:
+                await engine.start()
+                assert engine._text_model is text_model
+                assert engine._supports_system_kv_cache is False
+            finally:
+                await engine.stop()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("hybrid", [False, True])
+    async def test_mllm_text_route_system_kv_cache_works_with_mtp(self, hybrid):
+        """An MTP cache is empty after the system prefill, and mlx-lm reads the
+        state of every cache it gets while it prefills a multi-token suffix."""
+        import string
+
+        from mlx_lm.models import llama, qwen3_5
+        from mlx_lm.models.cache import KVCache
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        chars = string.printable
+        char_tokenizer = Tokenizer(
+            models.WordLevel({c: i for i, c in enumerate(chars)}, unk_token=".")
+        )
+        char_tokenizer.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+        char_tokenizer.decoder = decoders.Fuse()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=char_tokenizer)
+        tokenizer.chat_template = (
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+            "{{ m.content }}<|im_end|>\n{% endfor %}"
+        )
+
+        config = {
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": len(chars),
+            "tie_word_embeddings": False,
+        }
+        if hybrid:
+            base = qwen3_5.TextModel
+            args = qwen3_5.TextModelArgs.from_dict(
+                {
+                    **config,
+                    "model_type": "qwen3_5_text",
+                    "full_attention_interval": 2,
+                    "linear_num_value_heads": 4,
+                    "linear_num_key_heads": 4,
+                    "linear_key_head_dim": 16,
+                    "linear_value_head_dim": 16,
+                    "linear_conv_kernel_dim": 4,
+                }
+            )
+        else:
+            base = llama.Model
+            args = llama.ModelArgs.from_dict({**config, "model_type": "llama"})
+
+        class TinyMTPModel(base):
+            mtp = object()
+
+            def make_mtp_cache(self):
+                return [KVCache()]
+
+        mx.random.seed(0)
+        model = TinyMTPModel(args)
+        mx.eval(model.parameters())
+
+        engine = SimpleEngine("test-model", force_mllm=True, mtp=True)
+        engine._loaded = True
+        engine._text_model = model
+        engine._text_tokenizer = tokenizer
+
+        async def generate(supported, question):
+            engine._supports_system_kv_cache = supported
+            return "".join(
+                [
+                    chunk.new_text
+                    async for chunk in engine._stream_generate_text(
+                        messages=[
+                            {"role": "system", "content": "You are helpful"},
+                            {"role": "user", "content": question},
+                        ],
+                        max_tokens=8,
+                        temperature=0.0,
+                        top_p=1.0,
+                    )
+                ]
+            )
+
+        supported = engine._probe_system_kv_cache_support(model, "test")
+        assert supported is True
+
+        uncached = [await generate(False, q) for q in ("hello there", "what is 2")]
+        cached = [await generate(True, q) for q in ("hello there", "what is 2")]
+
+        assert uncached[0] != uncached[1]
+        assert cached == uncached
+        assert engine._system_kv_cache_stats["misses"] == 1
+        assert engine._system_kv_cache_stats["hits"] == 1
+
     @pytest.mark.anyio
     async def test_mllm_media_stream_stays_on_owner_thread_with_text_route(self):
         """Media requests must not move mlx_vlm generation to a worker thread."""
@@ -1917,6 +2085,42 @@ class TestSimpleEngineConcurrency:
         engine._text_model_initialization_attempted = True
         await engine._ensure_text_model_for_request(mllm_draft_requested=False)
         assert len(initialized) == 1
+
+    @pytest.mark.anyio
+    async def test_concurrent_first_requests_wait_for_the_text_model(self):
+        """A second request must not use a text route that is half built."""
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        engine = SimpleEngine(
+            "laguna-test",
+            force_mllm=True,
+            mllm_draft_model="/models/laguna-dflash",
+        )
+        half_built = threading.Event()
+        finish = threading.Event()
+
+        def initialize_text_model():
+            # Same order as the real method: the tokenizer is set last.
+            engine._text_model_initialization_attempted = True
+            engine._text_model = object()
+            half_built.set()
+            assert finish.wait(timeout=5)
+            engine._text_tokenizer = object()
+
+        engine._initialize_text_model = initialize_text_model  # type: ignore[method-assign]
+
+        async def request():
+            await engine._ensure_text_model_for_request(mllm_draft_requested=False)
+            return engine._text_tokenizer
+
+        first = asyncio.create_task(request())
+        assert await asyncio.to_thread(half_built.wait, 5)
+        second = asyncio.create_task(request())
+        await asyncio.sleep(0.05)
+        finish.set()
+
+        assert await first is not None
+        assert await second is not None
 
     @pytest.mark.anyio
     async def test_mllm_nonstream_text_only_routes_without_mtp(self):
@@ -3900,3 +4104,101 @@ def test_mlx_language_model_name_fixes_use_identity_not_path():
     assert load.call_args.args[0] == "/models/snapshots/abc123"
     assert load.call_args.kwargs["tokenizer_config"]["eos_token"] == "<|im_end|>"
     assert load.call_args.kwargs["model_id"] == "mlx-community/Qwen3-8B-4bit"
+
+
+def test_prompt_probe_uses_the_tokenizer_of_a_multimodal_processor():
+    """The server reads the prompt to see whether the template opens <think>."""
+    from types import SimpleNamespace
+
+    from vllm_mlx.engine.simple import SimpleEngine
+
+    tokenizer = SimpleNamespace(
+        apply_chat_template=lambda _messages, **_kwargs: "assistant\n<think>\n"
+    )
+    engine = SimpleEngine("test-model", force_mllm=True)
+    engine._model = SimpleNamespace(processor=SimpleNamespace(tokenizer=tokenizer))
+    engine._loaded = True
+
+    prompt = engine._apply_chat_template([{"role": "user", "content": "Hi"}])
+
+    assert prompt.endswith("<think>\n")
+
+
+@pytest.mark.parametrize("text_model", [object(), None], ids=["built", "pending"])
+@pytest.mark.parametrize("value, expected", [("false", False), (None, True)])
+def test_prompt_probe_follows_the_thinking_default_of_the_text_route(
+    monkeypatch, value, expected, text_model
+):
+    from types import SimpleNamespace
+
+    from vllm_mlx.engine.simple import SimpleEngine
+
+    if value is None:
+        monkeypatch.delenv("VLLM_MLX_ENABLE_THINKING", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_MLX_ENABLE_THINKING", value)
+    seen = []
+    tokenizer = SimpleNamespace(
+        apply_chat_template=lambda _messages, **kwargs: seen.append(
+            kwargs["enable_thinking"]
+        )
+        or ""
+    )
+    engine = SimpleEngine("test-model", force_mllm=True)
+    engine._model = SimpleNamespace(processor=SimpleNamespace(tokenizer=tokenizer))
+    engine._text_model = text_model
+    engine._loaded = True
+
+    engine._apply_chat_template([{"role": "user", "content": "Hi"}])
+
+    assert seen == [expected]
+
+
+async def test_prompt_probe_while_the_text_route_is_built_follows_that_route(
+    monkeypatch,
+):
+    """A stream that starts while another request builds the text route."""
+    import vllm_mlx.server as server
+    from vllm_mlx.engine.simple import SimpleEngine
+
+    monkeypatch.setenv("VLLM_MLX_ENABLE_THINKING", "false")
+    monkeypatch.setattr(server, "_implicit_thinking_cache", {})
+    building = threading.Event()
+    release = threading.Event()
+    text_model = MagicMock()
+    text_model.mtp = None
+
+    def build_text_model(*_args, **_kwargs):
+        building.set()
+        release.wait(timeout=10)
+        return text_model
+
+    tokenizer = SimpleNamespace(
+        chat_template="template",
+        apply_chat_template=lambda _messages, **kwargs: (
+            "assistant\n<think>\n" if kwargs["enable_thinking"] else "assistant\n"
+        ),
+    )
+    engine = SimpleEngine(
+        "vl-test", force_mllm=True, mtp=False, mllm_draft_model="/models/draft"
+    )
+    engine._model = MagicMock(processor=SimpleNamespace(tokenizer=tokenizer))
+    engine._loaded = True
+
+    with (
+        patch("vllm_mlx.text_model_from_vlm.build_text_model", build_text_model),
+        patch("vllm_mlx.utils.tokenizer.collect_eos_token_ids", return_value={1}),
+    ):
+        first = asyncio.create_task(
+            engine._ensure_text_model_for_request(mllm_draft_requested=False)
+        )
+        try:
+            assert await asyncio.to_thread(building.wait, 10)
+            during = server._detect_implicit_thinking(engine, {})
+        finally:
+            release.set()
+            await first
+        after = server._detect_implicit_thinking(engine, {})
+
+    assert engine._text_model is text_model
+    assert (during, after) == (False, False)

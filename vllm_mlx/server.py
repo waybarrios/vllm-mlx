@@ -53,8 +53,15 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
-from contextlib import suppress
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Sequence,
+)
+from contextlib import aclosing, suppress
 from typing import TYPE_CHECKING, Any, NoReturn, TypedDict, TypeVar, overload
 
 import uvicorn
@@ -117,6 +124,8 @@ from .api.responses_models import (
     ResponseContentPartAddedEvent,
     ResponseContentPartDoneEvent,
     ResponseCreatedEvent,
+    ResponseError,
+    ResponseFailedEvent,
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionCallItem,
     ResponseFunctionCallOutputItem,
@@ -150,6 +159,8 @@ from .api.utils import (
     SPECIAL_TOKENS_PATTERN,
     clean_output_text,
     extract_multimodal_content,
+    _try_read_config_json,
+    has_media_content,
     is_mllm_model,  # noqa: F401
 )
 from .audio_limits import (
@@ -187,12 +198,17 @@ from .metrics import metrics as _metrics
 from .models.mllm import UnsafeRemoteURLError, _validate_url_safety, is_url
 from .reasoning import DeltaMessage, get_parser as get_reasoning_parser
 from .reasoning.base import ReasoningParser
+from .reasoning.gemma4_parser import Gemma4ReasoningParser
 from .reasoning.harmony_parser import (
     HarmonyReasoningParser,
     has_harmony_framing,
     public_harmony_text,
 )
 from .tool_parsers import ToolParserManager, get_parser_stop_tokens
+from .tool_parsers.gemma4_tool_parser import (
+    TOOL_CALL_START as GEMMA4_TOOL_CALL_START,
+    split_tool_call_text,
+)
 from .tool_parsers.harmony_tool_parser import HarmonyToolParser
 
 if TYPE_CHECKING:
@@ -210,6 +226,7 @@ _model_name: str | None = None
 _model_path: str | None = (
     None  # Actual model path (for cache dir, not affected by --served-model-name)
 )
+_model_is_mllm: bool | None = None  # Loading route resolved by load_model
 _warm_prompts_path: str | None = None  # Path to JSON of prompts to pre-warm at startup
 _default_model_key: str | None = None
 _default_max_tokens: int = 32768
@@ -390,9 +407,12 @@ class PreparedChatInvocation:
 def _prepare_chat_messages(
     engine: BaseEngine,
     request_messages: Sequence[Message | dict],
+    *,
+    validate_remote_media: bool = True,
 ) -> tuple[list[dict], list, list, list, bool]:
     """Normalize messages and collect media once for both stream/non-stream paths."""
-    _validate_remote_media_urls(request_messages)
+    if validate_remote_media:
+        _validate_remote_media_urls(request_messages)
 
     is_mllm = bool(getattr(engine, "is_mllm", False))
     preserve_native = bool(getattr(engine, "preserve_native_tool_format", False))
@@ -1204,6 +1224,9 @@ _tool_call_parser: str | None = None  # Parser name: auto, mistral, qwen, llama,
 _tool_parser_instance = None  # Instantiated parser
 _responses_store: OrderedDict[str, dict] = OrderedDict()
 _RESPONSES_STORE_MAX_SIZE: int = 1000
+# Stored messages keep base64 images of up to 30 MB each, and every follow-up
+# stores its whole history, so the number of responses does not bound the memory.
+_RESPONSES_STORE_MAX_BYTES: int = 256 * 1024 * 1024
 
 # Pattern to strip leaked tool call markup from content output.
 # Safety net: the tool parser should consume these, but if it doesn't
@@ -1611,6 +1634,9 @@ def _prepare_streaming_reasoning_parser(
         parser = HarmonyReasoningParser(include_reasoning=False)
     if parser is not None:
         parser.reset_state(implicit_mode=_detect_implicit_thinking(engine, chat_kwargs))
+        parser.recover_tool_calls = bool(
+            getattr(request, "tools", None)
+        ) and not _tool_choice_disabled(request)
     return parser
 
 
@@ -2735,6 +2761,80 @@ def _response_content_to_text(content) -> str:
     return "\n".join(part for part in text_parts if part)
 
 
+def _response_content_to_chat_content(content, role: str) -> str | list[dict]:
+    """Convert Responses content to chat content, keeping user images in order.
+
+    A part that cannot be used is an error, so the model never answers without it.
+    """
+    if content is None or isinstance(content, str):
+        return content or ""
+    if not isinstance(content, list):
+        raise HTTPException(
+            status_code=400,
+            detail="Responses content must be a string or a list of content parts",
+        )
+
+    parts: list[dict] = []
+    has_image = False
+    for part in content:
+        part_type = part.get("type") if isinstance(part, dict) else None
+        if part_type in {"text", "input_text", "output_text"}:
+            if part.get("text"):
+                parts.append({"type": "text", "text": part["text"]})
+            continue
+        if part_type != "input_image":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Responses content type {part_type!r} is not supported on this backend",
+            )
+        if role in {"system", "tool"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Responses input_image is not supported in {role} content",
+            )
+        url = part.get("image_url")
+        if not url or not isinstance(url, str):
+            raise HTTPException(
+                status_code=400,
+                detail="Responses input_image requires image_url, a URL or a data URL",
+            )
+        image_url = {"url": url}
+        if part.get("detail"):
+            image_url["detail"] = part["detail"]
+        parts.append({"type": "image_url", "image_url": image_url})
+        has_image = True
+    return parts if has_image else _response_content_to_text(content)
+
+
+def _responses_tool_choice_to_chat(
+    tool_choice: str | dict | None, tools: list[dict] | None
+) -> str | dict | None:
+    """Convert a named function to the chat form and check that it is declared."""
+    if not isinstance(tool_choice, dict) or tool_choice.get("type") != "function":
+        return tool_choice
+    name = tool_choice.get("name") or _get_forced_tool_name(tool_choice)
+    available = [_tool_name(tool) for tool in tools or []]
+    if name not in available:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"tool_choice function '{name}' not found in tools. "
+                f"Available: {available}"
+            ),
+        )
+    return {"type": "function", "function": {"name": name}}
+
+
+def _validate_responses_media(messages: list[Message]) -> None:
+    """Reject images that the model cannot see or that the server must not fetch."""
+    if has_media_content(messages) and not getattr(get_engine(), "is_mllm", False):
+        raise HTTPException(
+            status_code=400,
+            detail="The loaded model does not support image input",
+        )
+    _validate_remote_media_urls(messages)
+
+
 def _responses_tools_to_chat_tools(
     tools: list[ResponseFunctionTool | dict],
 ) -> tuple[list[dict] | None, list[str]]:
@@ -2800,7 +2900,8 @@ def _responses_input_to_chat_messages(request: ResponsesRequest) -> list[dict]:
 
     for item in request.input:
         if isinstance(item, dict):
-            item_type = item.get("type", "")
+            # The type is optional for messages.
+            item_type = item.get("type") or ("message" if "role" in item else "")
             if item_type == "message":
                 role = item.get("role", "user")
                 if role == "developer":
@@ -2808,7 +2909,9 @@ def _responses_input_to_chat_messages(request: ResponsesRequest) -> list[dict]:
                 messages.append(
                     {
                         "role": role,
-                        "content": _response_content_to_text(item.get("content")),
+                        "content": _response_content_to_chat_content(
+                            item.get("content"), role
+                        ),
                     }
                 )
             elif item_type == "function_call":
@@ -2835,7 +2938,9 @@ def _responses_input_to_chat_messages(request: ResponsesRequest) -> list[dict]:
                     {
                         "role": "tool",
                         "tool_call_id": item.get("call_id", ""),
-                        "content": item.get("output", ""),
+                        "content": _response_content_to_chat_content(
+                            item.get("output", ""), "tool"
+                        ),
                     }
                 )
             elif item_type == "reasoning":
@@ -2978,7 +3083,7 @@ def _responses_request_to_chat_request(
             "max_tokens": request.max_output_tokens,
             "stream": False,
             "tools": tools,
-            "tool_choice": request.tool_choice,
+            "tool_choice": _responses_tool_choice_to_chat(request.tool_choice, tools),
             "chat_template_kwargs": request.chat_template_kwargs,
         }
     )
@@ -3098,6 +3203,25 @@ def _build_response_object(
     return response
 
 
+def _store_response(response: ResponseObject, messages: list[dict]) -> None:
+    """Keep a response for ``previous_response_id``, evicting the oldest first."""
+    size = len(json.dumps(messages)) + len(response.model_dump_json())
+    if size > _RESPONSES_STORE_MAX_BYTES:
+        logger.warning("Response %s is too large to store: %d bytes", response.id, size)
+        return
+    _responses_store[response.id] = {
+        "messages": copy.deepcopy(messages),
+        "response": response.model_copy(deep=True),
+        "size": size,
+    }
+    while (
+        len(_responses_store) > _RESPONSES_STORE_MAX_SIZE
+        or sum(entry["size"] for entry in _responses_store.values())
+        > _RESPONSES_STORE_MAX_BYTES
+    ):
+        _responses_store.popitem(last=False)
+
+
 def _prepare_responses_request(
     request: ResponsesRequest,
     *,
@@ -3117,13 +3241,18 @@ def _prepare_responses_request(
         )
 
     if validate_remote_media:
-        _validate_remote_media_urls(chat_request.messages)
+        _validate_responses_media(chat_request.messages)
 
-    messages, images, videos, audios = extract_multimodal_content(
-        chat_request.messages,
-        preserve_native_format=engine.preserve_native_tool_format,
-    )
-    messages = canonicalize_system_messages(messages)
+    if has_media_content(chat_request.messages):
+        messages, images, videos, _, _ = _prepare_chat_messages(
+            engine, chat_request.messages, validate_remote_media=False
+        )
+    else:
+        messages, images, videos, _ = extract_multimodal_content(
+            chat_request.messages,
+            preserve_native_format=engine.preserve_native_tool_format,
+        )
+        messages = canonicalize_system_messages(messages)
 
     chat_kwargs: ChatGenerationKwargs = {
         "max_tokens": chat_request.max_tokens or _default_max_tokens,
@@ -3135,8 +3264,14 @@ def _prepare_responses_request(
     )
     if resolved_chat_template_kwargs:
         chat_kwargs["chat_template_kwargs"] = resolved_chat_template_kwargs
-    if request.tools:
-        chat_kwargs["tools"] = convert_tools_for_template(chat_request.tools)
+    if chat_request.tools and chat_request.tool_choice != "none":
+        template_tools, messages = _apply_forced_tool_choice(
+            chat_request.tool_choice,
+            convert_tools_for_template(chat_request.tools),
+            messages,
+            chat_kwargs,
+        )
+        chat_kwargs["tools"] = template_tools
     if images:
         chat_kwargs["images"] = images
     if videos:
@@ -3158,6 +3293,8 @@ async def _run_responses_request(
 ) -> tuple[ResponseObject | None, list[dict]]:
     """Execute a Responses API request against the backend chat engine."""
     engine, chat_request, messages, chat_kwargs = _prepare_responses_request(request)
+    # Read now: the previous response can be evicted during generation.
+    persisted_messages = _responses_request_to_persisted_messages(request)
 
     timeout = _default_timeout
     output = await _wait_with_disconnect(
@@ -3188,13 +3325,28 @@ async def _run_responses_request(
         reasoning_text, remaining_text = _reasoning_parser.extract_reasoning(
             output.text
         )
+        suppress_orphan = _thinking_disabled(
+            chat_request, chat_kwargs
+        ) and _has_gemma4_bare_channel_end(output.text)
         if not tool_calls:
             cleaned_text = remaining_text
+        elif (
+            suppress_orphan
+            and reasoning_text
+            and not _has_gemma4_bare_channel_end(cleaned_text)
+        ):
+            # The tool parser kept only the prefix before the closing marker.
+            cleaned_text = ""
         else:
             # Tool parser already stripped tool markup from cleaned_text,
             # but reasoning markers (e.g. <|channel>thought...<channel|>)
             # remain. Run reasoning parser on cleaned_text to strip them.
             _, cleaned_text = _reasoning_parser.extract_reasoning(cleaned_text or "")
+        if suppress_orphan or (
+            _thinking_disabled(chat_request, chat_kwargs)
+            and _explicit_reasoning_markers_present(output.text)
+        ):
+            reasoning_text = None
 
     output_items = _build_responses_output_items(
         clean_output_text(cleaned_text) if cleaned_text else None,
@@ -3209,27 +3361,65 @@ async def _run_responses_request(
         finish_reason=output.finish_reason,
     )
 
-    persisted_messages = _responses_request_to_persisted_messages(request)
     persisted_messages.extend(_response_output_items_to_chat_messages(output_items))
     if request.store:
-        _responses_store[response_object.id] = {
-            "messages": copy.deepcopy(persisted_messages),
-            "response": response_object.model_copy(deep=True),
-        }
-        while len(_responses_store) > _RESPONSES_STORE_MAX_SIZE:
-            _responses_store.popitem(last=False)
+        _store_response(response_object, persisted_messages)
 
     return response_object, persisted_messages
 
 
-async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[str]:
+async def _ensure_responses_terminal(request: ResponsesRequest) -> AsyncIterator[str]:
+    """Stream a response, and end it with ``response.failed`` if it fails.
+
+    The HTTP status is already 200 by then, so the event is the only way to tell
+    the client. ``_stream_responses_request`` numbers one event per chunk.
+    """
+    response_id = _new_response_item_id("resp")
+    sequence = 1
+    error = None
+    async with aclosing(_stream_responses_request(request, response_id)) as events:
+        try:
+            async for event in events:
+                sequence += 1
+                yield event
+        except Exception as exc:
+            logger.error("Responses stream failed: %s", _sanitize_log_text(exc))
+            error = _stream_error_payload(exc)
+    if error is None:
+        return
+
+    response = _build_response_object(
+        request=request,
+        output_items=[],
+        prompt_tokens=0,
+        completion_tokens=0,
+        finish_reason=None,
+        response_id=response_id,
+    )
+    response.status = "failed"
+    response.usage = None
+    response.error = ResponseError(
+        code="server_error" if error["code"] >= 500 else "invalid_prompt",
+        message=error["message"],
+    )
+    yield _responses_sse_event(
+        "response.failed",
+        ResponseFailedEvent(sequence_number=sequence, response=response),
+    )
+
+
+async def _stream_responses_request(
+    request: ResponsesRequest, response_id: str | None = None
+) -> AsyncGenerator[str, None]:
     """Execute a Responses API request and stream SSE events incrementally."""
     engine, chat_request, messages, chat_kwargs = _prepare_streaming_responses_request(
         request
     )
     tool_request_context = chat_request.model_dump()
+    # Read now: the previous response can be evicted during generation.
+    persisted_messages = _responses_request_to_persisted_messages(request)
 
-    response_id = _new_response_item_id("resp")
+    response_id = response_id or _new_response_item_id("resp")
     sequence = 1
     base_response = _build_response_object(
         request=request,
@@ -3381,6 +3571,7 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         return content
 
     async for output in engine.stream_chat(messages=messages, **chat_kwargs):
+        _raise_if_generation_error(output)
         last_output = output
         finish_reason = output.finish_reason
         if hasattr(output, "prompt_tokens") and output.prompt_tokens:
@@ -3464,6 +3655,8 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
                     )
                 content = _tool_result_content(tool_result)
 
+            if thinking_off:
+                content = SPECIAL_TOKENS_PATTERN.sub("", content)
             if content:
                 for event in _start_text_item():
                     yield event
@@ -3536,8 +3729,37 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         raw_accumulated_text, chat_request
     )
     final_text = accumulated_text
-    if cleaned_text is not None and not final_text and not tool_calls:
-        final_text = clean_output_text(cleaned_text)
+    if cleaned_text and not final_text and not tool_calls:
+        if reasoning_parser and (not thinking_off or disabled_reasoning_latched):
+            # Nothing was streamed as text. Split the full output the way a
+            # non-streaming response does, so reasoning cut short by the token
+            # limit is not returned as the reply.
+            _, visible = reasoning_parser.extract_reasoning(raw_accumulated_text)
+            visible = visible or ""
+            start_token = getattr(reasoning_parser, "start_token", None)
+            if visible.strip() == raw_accumulated_text.strip() and (
+                (start_token and visible.lstrip().startswith(start_token))
+                or (not thinking_off and _detect_implicit_thinking(engine, chat_kwargs))
+            ):
+                # The block opened here or in the prompt, and never closed.
+                visible = ""
+            if "<|channel|>" in raw_accumulated_text:
+                # Harmony calls have their own channel, read above. The final
+                # channel is a reply, even when it shows a call.
+                cleaned_text, tool_calls = visible, None
+            else:
+                cleaned_text, tool_calls = _parse_tool_calls_with_parser(
+                    visible, chat_request
+                )
+            declared = {tool.function.get("name") for tool in chat_request.tools or ()}
+            bare_json = visible.lstrip().startswith(("[", "{"))
+            if any(call.function.name not in declared for call in tool_calls or ()) or (
+                bare_json and not _JSON_CALL_ARGUMENTS_RE.search(visible)
+            ):
+                # The reply only looks like a call, so return it as text.
+                cleaned_text, tool_calls = visible, None
+        if cleaned_text:
+            final_text = clean_output_text(cleaned_text)
 
     reasoning_item = None
     if reasoning_item_id is not None:
@@ -3683,14 +3905,8 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
     )
 
     if request.store and last_output is not None:
-        persisted_messages = _responses_request_to_persisted_messages(request)
         persisted_messages.extend(_response_output_items_to_chat_messages(output_items))
-        _responses_store[response_object.id] = {
-            "messages": copy.deepcopy(persisted_messages),
-            "response": response_object.model_copy(deep=True),
-        }
-        while len(_responses_store) > _RESPONSES_STORE_MAX_SIZE:
-            _responses_store.popitem(last=False)
+        _store_response(response_object, persisted_messages)
 
     yield _responses_sse_event(
         "response.completed",
@@ -3724,14 +3940,28 @@ def _explicit_reasoning_markers_present(text: str, parser=None) -> bool:
     active_parser = parser if parser is not None else _reasoning_parser
     if not active_parser:
         return False
+    # A parser may know model-specific shapes of a reasoning block written
+    # without its opener (Gemma 4), which the check below cannot see.
+    own_check = getattr(active_parser, "thinking_off_markers_present", None)
+    if callable(own_check) and own_check(text):
+        return True
     start = getattr(active_parser, "start_token", None)
     if start and start in text:
         return True
     end = getattr(active_parser, "end_token", None)
     # Think-tag parsers accept a closing tag without an opening tag when the
-    # prompt seeded reasoning. Gemma's <channel|> can also be ordinary text,
-    # so require a channel opener before activating that parser.
+    # prompt seeded reasoning. <channel|> can also be ordinary text, so it
+    # does not activate a parser here; Gemma 4 decides through
+    # thinking_off_markers_present() above.
     return bool(end and end != "<channel|>" and end in text)
+
+
+def _has_gemma4_bare_channel_end(text: str) -> bool:
+    return (
+        isinstance(_reasoning_parser, Gemma4ReasoningParser)
+        and _reasoning_parser.start_token not in text
+        and _reasoning_parser.end_token in text
+    )
 
 
 _HARMONY_ANALYSIS_BLOCK_RE = re.compile(
@@ -3739,6 +3969,9 @@ _HARMONY_ANALYSIS_BLOCK_RE = re.compile(
     r"(?=<\|channel\|>|<\|end\|>|\Z)",
     re.DOTALL,
 )
+
+
+_JSON_CALL_ARGUMENTS_RE = re.compile(r'"(?:arguments|parameters)"\s*:')
 
 
 def _strip_harmony_analysis_blocks(text: str) -> str:
@@ -3790,8 +4023,10 @@ def _extract_reasoning_and_tool_calls(
     reasoning segment because the usual response path skips reasoning parsing
     once tool_calls is truthy.
     """
+    only_reasoning = False
     reasoning_text = None
     text_for_tool_parse = output_text
+    recovered_call = ""
     harmony = has_harmony_framing(output_text)
     tools_enabled = bool(
         request is not None
@@ -3812,6 +4047,20 @@ def _extract_reasoning_and_tool_calls(
         )
         if cleaned_reasoning_text is not None:
             text_for_tool_parse = cleaned_reasoning_text
+            # A late closing marker can put a tool call inside the orphan
+            # thought. Recover it without exposing the rest of the thought.
+            if (
+                request is not None
+                and getattr(request, "tools", None)
+                and GEMMA4_TOOL_CALL_START not in cleaned_reasoning_text
+                and _has_gemma4_bare_channel_end(output_text)
+            ):
+                _, call, native = split_tool_call_text(
+                    output_text.rpartition("<channel|>")[0]
+                )
+                # A fallback form can be a draft, so it needs an empty answer.
+                if native or not cleaned_reasoning_text.strip():
+                    recovered_call = call
         elif reasoning_text is not None:
             # Reasoning extracted but no final content channel - gpt-oss
             # jumped from <|channel|>analysis straight into
@@ -3821,6 +4070,7 @@ def _extract_reasoning_and_tool_calls(
             # reaching the generic fallback.
             if tools_enabled:
                 text_for_tool_parse = _strip_harmony_analysis_blocks(output_text)
+                only_reasoning = text_for_tool_parse == output_text
             else:
                 text_for_tool_parse = ""
         if suppress_reasoning:
@@ -3837,9 +4087,10 @@ def _extract_reasoning_and_tool_calls(
             # parser's final-content projection. Never feed analysis JSON to
             # the generic fallback, even when reasoning parsing is disabled.
             text_for_tool_parse = _strip_harmony_analysis_blocks(output_text)
+        tool_input = recovered_call or text_for_tool_parse or ""
         try:
             cleaned_text, tool_calls = _parse_tool_calls_with_parser(
-                text_for_tool_parse or "",
+                tool_input,
                 request,
                 engine=engine,
             )
@@ -3847,13 +4098,19 @@ def _extract_reasoning_and_tool_calls(
             if "unexpected keyword argument 'engine'" not in str(exc):
                 raise
             cleaned_text, tool_calls = _parse_tool_calls_with_parser(
-                text_for_tool_parse or "",
+                tool_input,
                 request,
             )
+        if recovered_call:
+            # Text after a recovered call is dropped, as Gemma's tool parser does.
+            cleaned_text = "" if tool_calls else text_for_tool_parse
     else:
         cleaned_text, tool_calls = text_for_tool_parse, None
 
-    if harmony and not tool_calls:
+    if only_reasoning:
+        # A call can still be recovered, but the text is all reasoning.
+        cleaned_text = ""
+    elif harmony and not tool_calls:
         # A tool parser that does not know channels returns them as text.
         cleaned_text = public_harmony_text(output_text)
     return reasoning_text, cleaned_text, tool_calls
@@ -3992,6 +4249,15 @@ def _extract_streaming_tool_delta(
         delta_text,
         request=request_context,
     )
+    if (
+        not (result or {}).get("content")
+        and GEMMA4_TOOL_CALL_START in delta_text
+        and GEMMA4_TOOL_CALL_START not in previous_text
+    ):
+        # Text can arrive in the same delta as the marker.
+        before = delta_text.partition(GEMMA4_TOOL_CALL_START)[0]
+        if before:
+            result = {**(result or {}), "content": before}
     return current_text, result
 
 
@@ -4279,6 +4545,7 @@ def load_model(
     global _max_request_tokens, _tool_parser_instance, _warm_prompts_path
     global _default_model_key, _auto_unload_idle_seconds, _residency_manager
     global _force_mllm_model, _lazy_load_model, _lifespan_active
+    global _model_is_mllm
 
     _warm_prompts_path = warm_prompts_path
 
@@ -4339,6 +4606,7 @@ def load_model(
     _max_request_tokens = max_request_tokens
     _model_manager = None
     _model_path = model_name
+    _model_is_mllm = force_mllm or is_mllm_model(model_path or model_name)
     _model_name = served_model_name or model_name
     _default_model_key = "default"
     _force_mllm_model = force_mllm
@@ -4484,6 +4752,7 @@ def load_model_registry(
 ) -> None:
     """Load a registry-backed model manager from YAML configuration."""
     global _engine, _model_manager, _model_name, _model_path, _default_max_tokens
+    global _model_is_mllm
 
     manager_config, registry = load_registry_config(
         config_path,
@@ -4492,6 +4761,7 @@ def load_model_registry(
     )
     _engine = None
     _model_path = None
+    _model_is_mllm = None
     _model_name = None
     _default_max_tokens = defaults.max_tokens
     _model_manager = ModelManager(manager_config, registry, defaults)
@@ -4570,11 +4840,18 @@ async def health():
         "model_type": (
             "mllm"
             if (_engine and _engine.is_mllm)
+            or (_model_manager is not None and _model_manager.is_mllm)
             or _force_mllm_model
             or (
                 _engine is None
                 and (_model_path or _model_name)
-                and is_mllm_model(_model_path or _model_name)
+                and (
+                    # The checkpoint decides. Without it, keep the startup route.
+                    is_mllm_model(_model_path or _model_name)
+                    if _model_is_mllm is None
+                    or _try_read_config_json(_model_path or _model_name)
+                    else _model_is_mllm
+                )
             )
             else "llm"
         ),
@@ -6243,7 +6520,9 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
 
         # Process response_format if specified (after reasoning parser cleaned the text)
         if prepared.response_format and not tool_calls:
-            json_input = cleaned_text or output.text
+            json_input = cleaned_text or (
+                "" if _has_gemma4_bare_channel_end(output.text) else output.text
+            )
             try:
                 cleaned_text = _apply_response_format_or_raise(
                     json_input,
@@ -6387,10 +6666,11 @@ async def create_response(request: ResponsesRequest, raw_request: Request):
     await _preflight_response_format_backend(raw_request)
     try:
         if request.stream:
+            _validate_model_name(request.model)
             chat_request = _responses_request_to_chat_request(request)
-            _validate_remote_media_urls(chat_request.messages)
+            _validate_responses_media(chat_request.messages)
             return StreamingResponse(
-                _disconnect_guard(_stream_responses_request(request), raw_request),
+                _disconnect_guard(_ensure_responses_terminal(request), raw_request),
                 media_type="text/event-stream",
             )
 
@@ -6696,7 +6976,9 @@ async def create_anthropic_message(
         )
 
         if prepared.response_format and not tool_calls:
-            json_input = cleaned_text or output.text
+            json_input = cleaned_text or (
+                "" if _has_gemma4_bare_channel_end(output.text) else output.text
+            )
             try:
                 cleaned_text = _apply_response_format_or_raise(
                     json_input,
@@ -7569,7 +7851,14 @@ async def stream_chat_completion(
                 # to the content stream so the tool parser can handle it.
                 if tool_parser and reasoning and not content and not harmony_tools:
                     _check = tool_accumulated_text + reasoning
-                    if _streaming_tool_markup_possible(_check, tool_parser):
+                    if isinstance(reasoning_parser, Gemma4ReasoningParser):
+                        # Only the call leaves the thought, not the text before it.
+                        start = _check.find(GEMMA4_TOOL_CALL_START)
+                        if start >= 0:
+                            start = max(0, start - len(tool_accumulated_text))
+                            content = reasoning[start:]
+                            reasoning = reasoning[:start] or None
+                    elif _streaming_tool_markup_possible(_check, tool_parser):
                         content = reasoning
                         reasoning = None
 
@@ -7577,7 +7866,13 @@ async def stream_chat_completion(
                     # The request disabled thinking — surface only parsed
                     # content; drop reasoning the model emitted anyway.
                     reasoning = None
-                    if not content and not harmony_tools:
+                    if (
+                        not content
+                        and not harmony_tools
+                        and not (
+                            output_finished and tool_parser and tool_markup_possible
+                        )
+                    ):
                         continue
 
                 # Tool call parsing on content portion
@@ -7727,6 +8022,9 @@ async def stream_chat_completion(
                         # Strip any leaked tool markup tags
                         if content:
                             content = _TOOL_MARKUP_PATTERN.sub("", content)
+
+                if thinking_off and content:
+                    content = SPECIAL_TOKENS_PATTERN.sub("", content)
 
                 # Strip markdown code fences when response_format is set.
                 if fence_stripper is not None and not tool_calls_detected:

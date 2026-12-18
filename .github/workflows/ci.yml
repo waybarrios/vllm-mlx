@@ -110,6 +110,7 @@ jobs:
             tests/test_endpoint_model_policies.py \
             tests/test_truncation.py \
             tests/test_cli_arg_types.py \
+            tests/test_download.py \
             tests/test_gemma4_openai_format.py \
             tests/test_gemma4_streaming_edge.py \
             tests/test_gemma4_tool_parser.py \
@@ -246,9 +247,14 @@ jobs:
             tests/test_mllm_continuous_batching.py \
             tests/test_mllm_cache.py \
             tests/test_mllm_sampling.py \
+            tests/test_native_video.py \
             tests/test_mllm_assistant_images.py \
             tests/test_mllm_steps_executed_stat.py \
             tests/test_mllm_scheduler_stop_release.py \
+            tests/test_gemma4_mllm_patch.py \
+            tests/test_mllm_glm_positions.py \
+            tests/test_mllm_tiny_hybrid_model.py \
+            tests/test_qwen35_mllm_patch.py \
             tests/test_metrics.py \
             tests/test_optimizations.py \
             tests/test_batched_engine.py \
@@ -265,11 +271,13 @@ jobs:
             tests/test_batching.py \
             tests/test_continuous_batching.py \
             tests/test_memory_cache_mlx.py \
+            tests/test_max_kv_size.py \
             tests/test_mllm_ssd_spill.py \
             tests/test_ssd_cache.py \
             tests/test_ssd_shutdown_wiring.py \
             tests/test_batch_reshuffle_metadata.py \
             tests/test_lifecycle_cli.py \
+            tests/test_api_utils.py \
             tests/test_lifecycle_server.py \
             tests/test_outlines_backend_admission.py \
             tests/test_generation_error_response.py \
@@ -277,12 +285,14 @@ jobs:
             tests/test_normalize_messages.py \
             tests/test_responses_api.py \
             tests/test_thinking_aware_processor.py \
+            tests/test_gemma4_orphan_thought.py \
             tests/test_tool_argument_coercion.py \
             tests/test_tool_choice_forced.py \
             tests/test_tool_choice_none.py \
             tests/test_harmony_render.py \
             tests/test_embeddings.py \
             tests/test_rerank.py \
+            tests/test_bench_serve.py \
             -v --tb=short \
             -m "not slow" \
             -k "not Integration"
@@ -295,6 +305,10 @@ jobs:
       - name: Run detached snapshot release regression
         run: |
           pytest tests/test_memory_cache.py::test_detached_snapshot_is_freed_without_a_gc_pass -v --tb=short
+
+      - name: Run prefix cache clear release regressions
+        run: |
+          pytest tests/test_prefix_cache_clear_release.py -v --tb=short
 
       - name: Run hybrid boundary checkpoint regressions
         run: |

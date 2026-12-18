@@ -8,6 +8,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 
 from .models import Message
@@ -418,14 +419,10 @@ def _try_read_config_json(name_or_path: str) -> dict | None:
     except (TypeError, ValueError):
         return None
 
-    if not candidate.is_dir():
-        return None
-
     config_path = candidate / "config.json"
-    if not config_path.is_file():
-        return None
-
     try:
+        if not candidate.is_dir() or not config_path.is_file():
+            return None
         if config_path.stat().st_size > _MAX_CONFIG_JSON_BYTES:
             return None
         with config_path.open("r", encoding="utf-8") as f:
@@ -434,6 +431,16 @@ def _try_read_config_json(name_or_path: str) -> dict | None:
         return None
 
     return data if isinstance(data, dict) else None
+
+
+def _mlx_lm_supports(model_type: object) -> bool:
+    """Whether the installed mlx-lm has a loader for this model type."""
+    if not isinstance(model_type, str) or not model_type.isidentifier():
+        return False
+    try:
+        return find_spec(f"mlx_lm.models.{model_type}") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _config_indicates_vlm(config: dict) -> bool:
@@ -448,8 +455,21 @@ def _config_indicates_vlm(config: dict) -> bool:
                 if keyword.lower() in arch_lower:
                     return True
 
+    # Some text-only checkpoints ship an empty placeholder like "vision_config": {}.
+    # A video token still marks a real media model (see MLXMultimodalLM.load), and
+    # some text models can only be loaded by mlx-vlm.
+    text_only_arch = (
+        isinstance(archs, list)
+        and bool(archs)
+        and all(isinstance(a, str) and a.endswith("ForCausalLM") for a in archs)
+        and config.get("video_token_id") is None
+        and config.get("video_token_index") is None
+        and _mlx_lm_supports(config.get("model_type"))
+    )
     for key in _VLM_CONFIG_KEYS:
         if key in config:
+            if key == "vision_config" and config[key] == {} and text_only_arch:
+                continue
             return True
 
     return False

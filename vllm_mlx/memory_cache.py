@@ -1284,6 +1284,9 @@ class MemoryAwarePrefixCache:
         """
         Find cached KV state for the given tokens.
 
+        Holds ``_memory_lock``: a standalone ``EngineCore`` fetches on the
+        caller's thread while its worker stores and evicts entries.
+
         This method searches for exact matches, prefix matches, supersequence
         matches, and longest-common-prefix (LCP) matches.  Uses a sorted key
         index for O(log N) lookup instead of scanning all entries.
@@ -1301,6 +1304,10 @@ class MemoryAwarePrefixCache:
             - cache: Cached KV state if found, None otherwise
             - remaining_tokens: Tokens that still need processing
         """
+        with self._memory_lock:
+            return self._fetch_locked(tokens)
+
+    def _fetch_locked(self, tokens: list[int]) -> tuple[list[Any] | None, list[int]]:
         self._last_matched_key = None
         if not tokens:
             self._stats.misses += 1
@@ -1546,7 +1553,9 @@ class MemoryAwarePrefixCache:
         tokens_key = tuple(tokens)
         with self._memory_lock:
             existing = self._entries.get(tokens_key)
-            if existing is not None:
+            # An entry loaded from disk has no auxiliary data; rebuild it with
+            # the caller's, or every exact resend would be a cold prefill.
+            if existing is not None and (existing.auxiliary or not auxiliary):
                 return existing
 
         try:
@@ -1633,9 +1642,12 @@ class MemoryAwarePrefixCache:
                         self._max_memory / _BYTES_PER_MB,
                     )
                     return False
-                if tokens_key in self._entries:
-                    self._entries.move_to_end(tokens_key)
-                    return True
+                existing = self._entries.get(tokens_key)
+                if existing is not None:
+                    if existing.auxiliary or not entry.auxiliary:
+                        self._entries.move_to_end(tokens_key)
+                        return True
+                    self.remove(list(tokens_key))
 
                 if evict_prefixes and self._sorted_keys:
                     to_remove = []
@@ -1691,7 +1703,16 @@ class MemoryAwarePrefixCache:
         """Return independently owned backing for a mutating model replay."""
         try:
             with self._copy_lock:
-                return _detach_cache_for_storage(cache)
+                detached = _detach_cache_for_storage(cache)
+                # A model cannot run on quantized storage layers.
+                return [
+                    (
+                        _dequantize_cache([layer])[0]
+                        if isinstance(layer, _QuantizedCacheWrapper)
+                        else layer
+                    )
+                    for layer in detached
+                ]
         except Exception as exc:
             logger.warning(
                 "[cache_fetch] replay clone rejected: %s: %s",
