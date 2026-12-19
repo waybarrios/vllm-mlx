@@ -22,8 +22,7 @@ its call as plain text in `content`, using Python-style call syntax:
   e2b: tool_code = radarr_get_movies(search="Dune")
        print(tool_code)
 
-These are parsed by a fallback layer (ast-based) when the canonical parse finds
-no calls, so the host can still dispatch the tool.
+Python forms use the AST parser and may appear alongside native calls.
 
 Reference: mlx-lm PR #1105, vllm PR #38837
 """
@@ -56,7 +55,7 @@ _PLACEHOLDER_RE = re.compile(r"\x00(\d+)\x00")
 _STRING_DELIM_RE = re.compile(r'<\|"\|>(.*?)<\|"\|>', re.DOTALL)
 
 # Pattern to match call:name followed by a { (we extract balanced braces manually)
-_CALL_PREFIX = re.compile(r"call:(\w+)\s*\{")
+_CALL_PREFIX = re.compile(r"call:([\w-]+)\s*\{")
 
 # Pattern to quote bare keys: word followed by : at start or after , or {
 _BARE_KEY = re.compile(r"(?<=[{,])\s*(\w+)\s*:")
@@ -74,19 +73,21 @@ _JSON_LITERALS = frozenset({"true", "false", "null"})
 _MAX_ARG_BLOCK_LEN = 1_048_576
 
 # --- Fallback forms (issue #80) ---------------------------------------------
-# Parenthesized form: `call:fn(...)` — the `call:` prefix is required outside a
-# code fence so we never mistake ordinary prose like "see foo()" for a call.
-_CALL_PAREN_RE = re.compile(r"call:(\w+)\s*\(")
-# ```tool_code ... ``` fenced block (Gemma's code-call convention).
 _TOOL_CODE_FENCE_RE = re.compile(r"```tool_code\b[^\n]*\n(.*?)```", re.DOTALL)
-# Unfenced `tool_code = fn(...)` assignment (e2b omits the fence, issue #83).
-# The literal `tool_code =` anchor prevents ordinary assignments like
-# `x = foo()` from being mistaken for a tool call.
-_TOOL_CODE_ASSIGN_RE = re.compile(r"(?m)^[ \t]*tool_code\s*=\s*(\w+)\s*\(")
-# Cheap marker used by the streaming path to know a fallback call may be forming.
+# Match on the original text so that only a line-leading assignment qualifies.
 _FALLBACK_MARKER_RE = re.compile(
-    r"```tool_code\b|call:\w+\s*\(|tool_code\s*=\s*\w+\s*\("
+    r"```tool_code\b|(?:call:|^[ \t]*tool_code\s*=\s*)(\w+)\s*\(", re.MULTILINE
 )
+_MARKER_RE = re.compile(
+    r"<think>|</think>|<\|channel>thought|<\|tool_call>|<tool_call\|>|"
+    + _FALLBACK_MARKER_RE.pattern
+    + "|"
+    + _CALL_PREFIX.pattern,
+    re.MULTILINE,
+)
+# Gemma also switches directly from a thought channel to a native tool block.
+_CHANNEL_END = re.compile(r"<channel\|>|<\|channel>response|(?=<\|tool_call>)")
+_THINK_END = re.compile("</think>")
 
 
 # The same forms, and the start delimiter, cut at the end of the text so far.
@@ -96,13 +97,17 @@ _PARTIAL_CALL_RE = re.compile(
         boundary + re.escape(marker[:size])
         for boundary, marker in (
             ("", TOOL_CALL_START),
+            ("", TOOL_CALL_END),
+            ("", "<think>"),
+            ("", "</think>"),
+            ("", "<|channel>thought"),
             ("(?<!`)", "```tool_code"),
             (r"\b", "tool_code"),
-            (r"\b", "call:"),
+            ("", "call:"),
         )
         for size in range(1, len(marker) + 1)
     )
-    + r"|\btool_code\s*=\s*\w*\s*|\btool_code\s+|\bcall:\w+\s*)\Z"
+    + r"|\btool_code\s*=\s*\w*\s*|\btool_code\s+|call:[\w-]+\s*)\Z"
 )
 _CANONICAL_BLOCK_RE = re.compile(
     re.escape(TOOL_CALL_START) + ".*?" + re.escape(TOOL_CALL_END), re.DOTALL
@@ -122,14 +127,6 @@ def split_tool_call_text(text: str) -> tuple[str, str, bool]:
     if marker and Gemma4ToolParser().extract_tool_calls(text).tools_called:
         return text[: marker.start()], text[marker.start() :], False
     return text, "", False
-
-
-def _fallback_end(text: str, marker: re.Match[str]) -> int:
-    """Return where the form that starts at ``marker`` ends, or 0 if still open."""
-    if marker.group().startswith("```"):
-        close = text.find("```", marker.end())
-        return close + 3 if close >= 0 else 0
-    return _find_balanced_paren(text, marker.end() - 1) + 1
 
 
 def _find_balanced_brace(text: str, start: int) -> int:
@@ -168,16 +165,17 @@ def _find_balanced_brace(text: str, start: int) -> int:
     return -1
 
 
-def _find_balanced_paren(text: str, start: int) -> int:
+def _paren_boundary(text: str, start: int) -> tuple[int, bool]:
     """Find the index of the closing ) that balances the ( at `start`.
 
     Python string literals ('...'/"...") are treated as opaque so that parens
     inside string argument values don't affect depth counting.
 
-    Returns the index of the matching ) in `text`, or -1 if not found.
+    Return the exclusive end and whether the call is complete. An unquoted
+    protocol boundary interrupts a malformed call. Zero means more text is needed.
     """
     if len(text) - start > _MAX_ARG_BLOCK_LEN:
-        return -1
+        return 0, False
 
     depth = 0
     i = start
@@ -192,14 +190,16 @@ def _find_balanced_paren(text: str, start: int) -> int:
                 quote = None
         elif c in ("'", '"'):
             quote = c
+        elif c == "<" and text.startswith((TOOL_CALL_START, "</think>"), i):
+            return i, False
         elif c == "(":
             depth += 1
         elif c == ")":
             depth -= 1
             if depth == 0:
-                return i
+                return i + 1, True
         i += 1
-    return -1
+    return 0, False
 
 
 def _quote_bare_value(m: re.Match[str]) -> str:
@@ -323,6 +323,147 @@ def generate_tool_id() -> str:
     return f"call_{uuid.uuid4().hex[:8]}"
 
 
+def _pending_thought_end(text: str, start: int) -> int:
+    """Locate a closing tag beyond a stalled marker, outside quoted arguments."""
+    if text.find("</think>", start) < 0:
+        return -1
+    quote = None
+    i = start
+    while i < len(text):
+        if quote:
+            if text.startswith(quote, i):
+                i += len(quote)
+                quote = None
+                continue
+            if text[i] == "\\" and len(quote) == 1:
+                i += 2
+                continue
+        elif text.startswith("</think>", i):
+            return i
+        elif text.startswith('<|"|>', i):
+            quote = '<|"|>'
+            i += len(quote)
+            continue
+        elif text[i] in ("'", '"'):
+            quote = text[i]
+        i += 1
+    return -1
+
+
+class _CallScanner:
+    """Consume complete forms in source order, resuming at incomplete markers."""
+
+    def __init__(self) -> None:
+        self.pos = 0
+        self.native = False
+        self.has_brace_call = False
+        self.content_end: int | None = None
+        self.spans: list[tuple[int, int]] = []
+
+    def scan(self, text: str, *, final: bool = False) -> list[dict[str, Any]]:
+        calls: list[dict[str, Any]] = []
+        while self._consume(text, calls, final):
+            # An unfinished form can hide an implicit thought boundary.
+            # Resume at the tag so it clears pending calls before dispatch.
+            close = _pending_thought_end(text, self.pos)
+            if close < 0:
+                break
+            self.pos = close
+        return calls
+
+    def _consume(self, text: str, calls: list[dict[str, Any]], final: bool) -> bool:
+        """Return True only when an unfinished tool form blocked the scan."""
+        while marker := _MARKER_RE.search(text, self.pos):
+            start = self.pos = marker.start()
+            token = marker.group()
+            if token == "</think>":
+                # The prompt may have opened a thought. Discard pending calls
+                # before dispatch, even if earlier deltas contained plain text.
+                calls.clear()
+                self.native = self.has_brace_call = False
+                self.content_end = None
+                self.pos = marker.end()
+                self.spans = [(0, self.pos)]
+                continue
+            if token in ("<think>", "<|channel>thought"):
+                close = _THINK_END if token == "<think>" else _CHANNEL_END
+                match = close.search(text, marker.end())
+                if not match:
+                    return False
+                self.pos = match.end()
+                self.spans.append((start, self.pos))
+                continue
+
+            if token in (TOOL_CALL_START, TOOL_CALL_END):
+                self.native = token == TOOL_CALL_START
+                if self.native and self.content_end is None:
+                    self.content_end = start
+                self.pos = marker.end()
+                continue
+
+            if token.endswith("{"):
+                if not self.native:
+                    self.pos = marker.end()
+                    continue
+                # Brace calls are dispatched only once the native block closes.
+                if not final and text.find(TOOL_CALL_END, marker.end()) < 0:
+                    break
+                opening = marker.end() - 1
+                end = _find_balanced_brace(text, opening) + 1
+                if not end:
+                    break
+                self.pos = end
+                name = marker.group(2)
+                try:
+                    arguments = _gemma4_args_to_json(text[opening:end])
+                    json.loads(arguments)
+                except ValueError as error:
+                    logger.warning("Invalid Gemma 4 arguments for %s: %s", name, error)
+                    continue
+                self.has_brace_call = True
+                parsed = [(name, arguments)]
+            elif token.startswith("```"):
+                fence = _TOOL_CODE_FENCE_RE.match(text, start)
+                if not fence:
+                    break
+                self.pos = fence.end()
+                parsed = [
+                    (name, json.dumps(args))
+                    for name, args in _parse_calls_from_code(fence.group(1))
+                ]
+            else:
+                opening = marker.end() - 1
+                end, complete = _paren_boundary(text, opening)
+                if not end:
+                    break
+                self.pos = end
+                if not complete:
+                    continue
+                call = _parse_python_call(marker.group(1) + text[opening:end])
+                if not call:
+                    continue
+                parsed = [(call[0], json.dumps(call[1]))]
+
+            if parsed:
+                if self.content_end is None:
+                    self.content_end = start
+                self.spans.append((start, self.pos))
+                for name, arguments in parsed:
+                    calls.append(
+                        dict(id=generate_tool_id(), name=name, arguments=arguments)
+                    )
+        else:
+            partial = _PARTIAL_CALL_RE.search(text, self.pos)
+            self.pos = partial.start() if partial else len(text)
+            # A split assignment can begin with indentation in an earlier delta.
+            if self.pos and text[self.pos - 1] in " \t":
+                line = text.rfind("\n", 0, self.pos) + 1
+                if not text[line : self.pos].strip(" \t"):
+                    self.pos = line
+            return False
+        return True
+
+
 @ToolParserManager.register_module("gemma4")
 class Gemma4ToolParser(ToolParser):
     """
@@ -357,174 +498,29 @@ class Gemma4ToolParser(ToolParser):
 
     def _reset_position(self) -> None:
         self._sent: int | None = None  # Characters already returned as content.
-        self._search_from = 0  # Text before this holds no call.
-        self._fallback_called = False
+        self._scanner = _CallScanner()
 
     def _release(self, text: str, end: int) -> str:
         """Return the text up to ``end`` that has not been sent yet."""
         assert self._sent is not None
         released = text[self._sent : end]
         self._sent = max(self._sent, end)
-        self._search_from = max(self._search_from, end)
         return released
 
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
     ) -> ExtractedToolCallInformation:
         """Extract tool calls from a complete Gemma 4 model response."""
-        cleaned = self.strip_think_tags(model_output)
-
-        # 1. Canonical <|"|>-delimited brace form.
-        tool_calls, content_before = self._extract_canonical(cleaned)
-        if tool_calls:
-            return ExtractedToolCallInformation(
-                tools_called=True,
-                tool_calls=tool_calls,
-                content=content_before,
-            )
-
-        # 2. Fallback: Gemma often emits the call as plain content using Python
-        #    call syntax — `call:fn(...)` or a ```tool_code``` block — instead of
-        #    the brace form. Recover those so the host can dispatch. Ref: #80.
-        fallback = self._extract_fallback(cleaned)
-        if fallback is not None:
-            return fallback
-
-        return ExtractedToolCallInformation(
-            tools_called=False, tool_calls=[], content=model_output
-        )
-
-    def _extract_canonical(
-        self, cleaned: str
-    ) -> tuple[list[dict[str, Any]], str | None]:
-        """Parse the canonical <|tool_call>call:fn{...}<tool_call|> form.
-
-        Returns (tool_calls, content_before). tool_calls is empty when the
-        canonical markers/braces aren't present.
-        """
-        start_idx = cleaned.find(TOOL_CALL_START)
-        if start_idx == -1:
-            return [], None
-
-        content_before = cleaned[:start_idx].strip() or None
-
-        tool_calls: list[dict[str, Any]] = []
-
-        # The chat template writes every call in its own block.
-        while start_idx != -1:
-            block_start = start_idx + len(TOOL_CALL_START)
-            end_idx = cleaned.find(TOOL_CALL_END, block_start)
-            if end_idx == -1:
-                end_idx = len(cleaned)
-            block = cleaned[block_start:end_idx]
-
-            pos = 0
-            while pos < len(block):
-                m = _CALL_PREFIX.search(block, pos)
-                if not m:
-                    break
-
-                func_name = m.group(1)
-                brace_start = m.end() - 1
-
-                brace_end = _find_balanced_brace(block, brace_start)
-                if brace_end == -1:
-                    pos = m.end()
-                    continue
-
-                args_raw = block[brace_start : brace_end + 1]
-                try:
-                    args_json = _gemma4_args_to_json(args_raw)
-                    json.loads(args_json)
-                    tool_calls.append(
-                        {
-                            "id": generate_tool_id(),
-                            "name": func_name,
-                            "arguments": args_json,
-                        }
-                    )
-                except (json.JSONDecodeError, ValueError) as e:
-                    logger.warning(
-                        f"Gemma 4 tool parser: failed to parse args for "
-                        f"call:{func_name}: {e}"
-                    )
-
-                pos = brace_end + 1
-
-            start_idx = cleaned.find(TOOL_CALL_START, end_idx)
-
-        return tool_calls, content_before
-
-    def _extract_fallback(self, cleaned: str) -> ExtractedToolCallInformation | None:
-        """Parse the Python-style fallback forms (issue #80).
-
-        Handles ```tool_code``` blocks (bare `fn(...)` calls) and the
-        parenthesized `call:fn(...)` form. Returns None if neither is present.
-        """
-        tool_calls: list[dict[str, Any]] = []
-        spans: list[tuple[int, int]] = []
-
-        # ```tool_code``` fenced blocks — may contain one or more bare calls.
-        for m in _TOOL_CODE_FENCE_RE.finditer(cleaned):
-            for name, args in _parse_calls_from_code(m.group(1)):
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": name,
-                        "arguments": json.dumps(args),
-                    }
-                )
-            spans.append((m.start(), m.end()))
-
-        # Parenthesized `call:fn(...)` form (outside any code fence).
-        for m in _CALL_PAREN_RE.finditer(cleaned):
-            if any(s <= m.start() < e for s, e in spans):
-                continue  # already covered by a code-fence span
-            paren_open = m.end() - 1
-            paren_close = _find_balanced_paren(cleaned, paren_open)
-            if paren_close == -1:
-                continue
-            call_src = m.group(1) + cleaned[paren_open : paren_close + 1]
-            parsed = _parse_python_call(call_src)
-            if parsed is None:
-                continue
-            name, args = parsed
-            tool_calls.append(
-                {
-                    "id": generate_tool_id(),
-                    "name": name,
-                    "arguments": json.dumps(args),
-                }
-            )
-            spans.append((m.start(), paren_close + 1))
-
-        # Unfenced `tool_code = fn(...)` assignment form (e2b, issue #83).
-        # Only handle lines NOT already captured by a fence or call: span.
-        for m in _TOOL_CODE_ASSIGN_RE.finditer(cleaned):
-            if any(s <= m.start() < e for s, e in spans):
-                continue  # inside an already-captured block
-            paren_open = m.end() - 1
-            paren_close = _find_balanced_paren(cleaned, paren_open)
-            if paren_close == -1:
-                continue
-            call_src = m.group(1) + cleaned[paren_open : paren_close + 1]
-            parsed = _parse_python_call(call_src)
-            if parsed is None:
-                continue
-            name, args = parsed
-            tool_calls.append(
-                {
-                    "id": generate_tool_id(),
-                    "name": name,
-                    "arguments": json.dumps(args),
-                }
-            )
-            spans.append((m.start(), paren_close + 1))
-
+        scanner = _CallScanner()
+        tool_calls = scanner.scan(model_output, final=True)
         if not tool_calls:
-            return None
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=model_output
+            )
 
-        content = _strip_spans(cleaned, spans)
+        if scanner.has_brace_call:
+            model_output = model_output[: scanner.content_end]
+        content = _strip_spans(model_output, scanner.spans)
         # Drop any stray Gemma tool-call markers left in the surrounding text.
         content = content.replace(TOOL_CALL_START, "").replace(TOOL_CALL_END, "")
         # Drop residual `print(tool_code)` lines left by the unfenced assignment
@@ -553,64 +549,24 @@ class Gemma4ToolParser(ToolParser):
         """
         if self._sent is None:
             self._sent = len(previous_text)
-            self._fallback_called = bool(
-                _FALLBACK_MARKER_RE.search(previous_text)
-                and self.extract_tool_calls(previous_text).tools_called
+            if previous_text:
+                self.prev_tool_call_arr.extend(self._scanner.scan(previous_text))
+
+        calls = self._scanner.scan(current_text)
+        result = {}
+        if calls:
+            result = (
+                self._new_streaming_tool_calls([*self.prev_tool_call_arr, *calls]) or {}
             )
-            if self._fallback_called:
-                self._search_from = len(previous_text)
-
-        result: dict[str, Any] = {}
-        native = current_text.find(TOOL_CALL_START, self._search_from)
-        if native >= 0 and not self._fallback_called:
-            content = self._release(current_text, native)
-            # Emit when the end delimiter arrives in this delta. A fallback form
-            # after the start delimiter may never get one.
-            fallback = _FALLBACK_MARKER_RE.search(current_text, native)
-            boundary = max(native, len(previous_text) - len(TOOL_CALL_END) + 1)
-            if fallback or current_text.find(TOOL_CALL_END, boundary) >= 0:
-                extracted = self.extract_tool_calls(current_text)
-                if extracted.tools_called:
-                    # Each call has its own block, so only send the new ones.
-                    new_calls = self._new_streaming_tool_calls(extracted.tool_calls)
-                    result = new_calls or {}
-        else:
-            # Fallback forms (`call:fn(...)` / ```tool_code```) have no end
-            # delimiter. Emit each call once, when it first becomes parseable.
-            # The text after the first one is not content.
-            content = ""
-            calls: list[dict[str, Any]] = []
-            marker = _FALLBACK_MARKER_RE.search(current_text, self._search_from)
-            while marker and (end := _fallback_end(current_text, marker)):
-                extracted = self.extract_tool_calls(current_text[marker.start() : end])
-                if extracted.tools_called:
-                    if not self._fallback_called:
-                        content = self._release(current_text, marker.start())
-                    self._fallback_called = True
-                    calls += extracted.tool_calls
-                self._search_from = end if extracted.tools_called else marker.end()
-                marker = _FALLBACK_MARKER_RE.search(current_text, self._search_from)
-            if calls:
-                sent = self.prev_tool_call_arr
-                result = self._new_streaming_tool_calls([*sent, *calls]) or {}
-            if not self._fallback_called:
-                marker = marker or _PARTIAL_CALL_RE.search(
-                    current_text, self._search_from
-                )
-                end = marker.start() if marker else len(current_text)
-                content = self._release(current_text, end)
-
+        end = self._scanner.content_end
+        content = self._release(current_text, self._scanner.pos if end is None else end)
         if content:
             result["content"] = content
         return result or None
 
     def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
         """Return text held for a fallback call that never completed."""
-        if (
-            self._sent is None
-            or self._fallback_called
-            or current_text.find(TOOL_CALL_START, self._search_from) >= 0
-        ):
+        if self._sent is None or self._scanner.content_end is not None:
             return None
         content = self._release(current_text, len(current_text))
         return {"content": content} if content else None
