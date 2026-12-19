@@ -12,6 +12,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .models import public_cached_tokens
+
 # =============================================================================
 # Request Models
 # =============================================================================
@@ -98,7 +100,7 @@ class AnthropicUsage(BaseModel):
         Anthropic's ``input_tokens`` excludes cache reads, so the two fields
         add up to the full prompt length.
         """
-        cache_read = cached_tokens or 0
+        cache_read = public_cached_tokens(cached_tokens) or 0
         return cls(
             input_tokens=prompt_tokens - cache_read,
             output_tokens=completion_tokens,

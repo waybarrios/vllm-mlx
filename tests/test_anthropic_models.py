@@ -275,8 +275,9 @@ class TestAnthropicUsage:
         ],
     )
     def test_from_request_usage_excludes_cache_reads_from_input(
-        self, cached_tokens, expected
+        self, cached_tokens, expected, monkeypatch
     ):
+        monkeypatch.setenv("VLLM_MLX_ISOLATED_CACHE", "1")
         usage = AnthropicUsage.from_request_usage(
             prompt_tokens=20, completion_tokens=4, cached_tokens=cached_tokens
         )

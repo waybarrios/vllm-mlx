@@ -81,6 +81,12 @@ class TestOutputCollectorMerge:
         assert merged.cached_tokens == 9
 
 
+@pytest.fixture
+def isolated_cache(monkeypatch):
+    monkeypatch.setenv("VLLM_MLX_ISOLATED_CACHE", "1")
+
+
+@pytest.mark.usefixtures("isolated_cache")
 class TestGetUsage:
     """The shared streaming usage builder surfaces cache reuse."""
 
@@ -106,15 +112,19 @@ class TestGetUsage:
         )
         assert usage.prompt_tokens_details.cached_tokens == 0
 
-    def test_get_usage_omits_unavailable_cache_accounting(self):
+    @pytest.mark.parametrize("value", [None, "15", True, -1])
+    def test_get_usage_omits_unavailable_cache_accounting(self, value):
         from vllm_mlx.server import get_usage
 
         usage = get_usage(
-            GenerationOutput(text="x", prompt_tokens=10, completion_tokens=2)
+            GenerationOutput(
+                text="x", prompt_tokens=10, completion_tokens=2, cached_tokens=value
+            )
         )
         assert "prompt_tokens_details" not in usage.model_dump()
 
 
+@pytest.mark.usefixtures("isolated_cache")
 class TestChatCompletionCachedTokens:
     """End-to-end: cached_tokens reaches the client on both paths."""
 
@@ -236,6 +246,7 @@ class TestChatCompletionCachedTokens:
             assert usage["prompt_tokens_details"] == {"cached_tokens": 15}
 
 
+@pytest.mark.usefixtures("isolated_cache")
 class TestAnthropicCachedTokens:
     """/v1/messages reports the same disjoint input counts in both modes."""
 
@@ -399,3 +410,132 @@ class TestAbortAndReuseRequestId:
         assert second is not first
         assert second.status == RequestStatus.WAITING
         assert second.cached_tokens == 0
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["chat/completions", "completions", "responses", "messages"]
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_shared_cache_omits_exact_usage(monkeypatch, endpoint, stream):
+    from fastapi.testclient import TestClient
+
+    import vllm_mlx.server as server
+
+    class SharedEngine:
+        model_name = "served-model"
+        is_mllm = False
+        preserve_native_tool_format = False
+
+        def __init__(self):
+            self.prefixes = set()
+            self.reads = []
+
+        async def chat(self, messages=None, prompt=None, **kwargs):
+            prefix = prompt or messages[-1]["content"]
+            cached = 15 if prefix in self.prefixes else 0
+            self.prefixes.add(prefix)
+            self.reads.append(cached)
+            return GenerationOutput(
+                text="ok",
+                new_text="ok",
+                finished=True,
+                finish_reason="stop",
+                prompt_tokens=20,
+                completion_tokens=2,
+                cached_tokens=cached,
+            )
+
+        async def stream_chat(self, *args, **kwargs):
+            yield await self.chat(*args, **kwargs)
+
+        generate = chat
+        stream_generate = stream_chat
+
+    engine = SharedEngine()
+    monkeypatch.delenv("VLLM_MLX_ISOLATED_CACHE", raising=False)
+    monkeypatch.setattr(server, "_engine", engine)
+    monkeypatch.setattr(server, "_model_name", engine.model_name)
+    monkeypatch.setattr(server, "_model_manager", None)
+    monkeypatch.setattr(server, "_residency_manager", None)
+    monkeypatch.setattr(server, "_api_key", None)
+    monkeypatch.setattr(server, "_reasoning_parser", None)
+    monkeypatch.setattr(server, "_enable_auto_tool_choice", False)
+
+    body = {"model": engine.model_name, "stream": stream}
+    if endpoint == "responses":
+        body.update(input="Hello", store=False)
+    elif endpoint == "completions":
+        body.update(prompt="Hello")
+    else:
+        body.update(messages=[{"role": "user", "content": "Hello"}], max_tokens=16)
+
+    responses = [
+        TestClient(server.app).post(f"/v1/{endpoint}", json=body) for _ in range(2)
+    ]
+    assert engine.reads == [0, 15]
+    for response in responses:
+        assert response.status_code == 200
+        assert "cached_tokens" not in response.text
+        assert "cache_read_input_tokens" not in response.text
+        if stream:
+            events = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            usages = [event.get("response", event).get("usage") for event in events]
+            usage = [u for u in usages if u][-1]
+        else:
+            usage = response.json()["usage"]
+        if endpoint == "messages":
+            assert usage == {"input_tokens": 20, "output_tokens": 2}
+        else:
+            assert usage.get("prompt_tokens", usage.get("input_tokens")) == 20
+            assert usage["total_tokens"] == 22
+
+
+@pytest.mark.usefixtures("isolated_cache")
+@pytest.mark.parametrize("value", [0, 15, None, "15", True])
+def test_responses_only_serializes_measured_counts(value):
+    from vllm_mlx.server import ResponsesRequest, _build_response_object
+
+    response = _build_response_object(
+        ResponsesRequest(model="served-model", input="Hello"),
+        output_items=[],
+        prompt_tokens=20,
+        completion_tokens=2,
+        finish_reason="stop",
+        cached_tokens=value,
+    )
+    usage = response.model_dump()["usage"]
+    if type(value) is int:
+        assert usage["input_tokens_details"] == {"cached_tokens": value}
+    else:
+        assert "input_tokens_details" not in usage
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_empty_completion_batch_omits_unmeasured_cache_usage(monkeypatch, isolated):
+    from fastapi.testclient import TestClient
+
+    import vllm_mlx.server as server
+
+    if isolated:
+        monkeypatch.setenv("VLLM_MLX_ISOLATED_CACHE", "1")
+    else:
+        monkeypatch.delenv("VLLM_MLX_ISOLATED_CACHE", raising=False)
+    monkeypatch.setattr(server, "_engine", object())
+    monkeypatch.setattr(server, "_model_name", "served-model")
+    monkeypatch.setattr(server, "_model_manager", None)
+    monkeypatch.setattr(server, "_residency_manager", None)
+    monkeypatch.setattr(server, "_api_key", None)
+
+    response = TestClient(server.app).post(
+        "/v1/completions", json={"model": "served-model", "prompt": []}
+    )
+    assert response.status_code == 200
+    assert response.json()["usage"] == {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }

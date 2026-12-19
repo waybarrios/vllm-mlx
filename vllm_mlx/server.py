@@ -111,6 +111,7 @@ from .api.models import (
     ToolCall,
     Usage,  # noqa: F401
     VideoUrl,  # noqa: F401
+    public_cached_tokens,
 )
 from .api.prompt_canonicalize import canonicalize_system_messages
 from .api.responses_models import (
@@ -2963,9 +2964,10 @@ def _build_response_object(
     completion_tokens: int,
     finish_reason: str | None,
     response_id: str | None = None,
-    cached_tokens: int = 0,
+    cached_tokens: int | None = None,
 ) -> ResponseObject:
     """Build a full Responses API object."""
+    cached_tokens = public_cached_tokens(cached_tokens)
     response = ResponseObject(
         id=response_id or _new_response_item_id("resp"),
         model=_model_name or request.model,
@@ -2988,8 +2990,10 @@ def _build_response_object(
             output_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             # Responses API surfaces prefix-cache reuse under input_tokens_details.
-            input_tokens_details=ResponsesInputTokenDetails(
-                cached_tokens=cached_tokens
+            input_tokens_details=(
+                ResponsesInputTokenDetails(cached_tokens=cached_tokens)
+                if cached_tokens is not None
+                else None
             ),
         ),
     )
@@ -3098,7 +3102,7 @@ async def _run_responses_request(
         prompt_tokens=output.prompt_tokens,
         completion_tokens=output.completion_tokens,
         finish_reason=output.finish_reason,
-        cached_tokens=getattr(output, "cached_tokens", 0) or 0,
+        cached_tokens=getattr(output, "cached_tokens", None),
     )
 
     persisted_messages = _responses_request_to_persisted_messages(request)
@@ -3572,7 +3576,7 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         completion_tokens=completion_tokens,
         finish_reason=finish_reason,
         response_id=response_id,
-        cached_tokens=getattr(last_output, "cached_tokens", 0) or 0,
+        cached_tokens=getattr(last_output, "cached_tokens", None),
     )
 
     if request.store and last_output is not None:
@@ -4365,14 +4369,14 @@ def get_usage(output: GenerationOutput) -> Usage:
     total_completion_tokens = (
         output.completion_tokens if hasattr(output, "completion_tokens") else 0
     )
-    cached_tokens = getattr(output, "cached_tokens", None)
+    cached_tokens = public_cached_tokens(getattr(output, "cached_tokens", None))
     return Usage(
         prompt_tokens=total_prompt_tokens,
         completion_tokens=total_completion_tokens,
         total_tokens=total_prompt_tokens + total_completion_tokens,
         prompt_tokens_details=(
             PromptTokensDetails(cached_tokens=cached_tokens)
-            if type(cached_tokens) is int
+            if cached_tokens is not None
             else None
         ),
     )
@@ -5859,7 +5863,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
         choices = []
         total_completion_tokens = 0
         total_prompt_tokens = 0
-        total_cached_tokens: int | None = 0
+        total_cached_tokens: int | None = 0 if prompts else None
         for i, prompt in enumerate(prompts):
             generate_kwargs: CompletionGenerationKwargs = {
                 "prompt": prompt,
@@ -5922,8 +5926,10 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
             total_prompt_tokens += (
                 output.prompt_tokens if hasattr(output, "prompt_tokens") else 0
             )
-            output_cached_tokens = getattr(output, "cached_tokens", None)
-            if type(output_cached_tokens) is int and total_cached_tokens is not None:
+            output_cached_tokens = public_cached_tokens(
+                getattr(output, "cached_tokens", None)
+            )
+            if output_cached_tokens is not None and total_cached_tokens is not None:
                 total_cached_tokens += output_cached_tokens
             else:
                 total_cached_tokens = None
@@ -7329,8 +7335,10 @@ async def stream_chat_completion(
                 prompt_tokens = output.prompt_tokens
             if hasattr(output, "completion_tokens") and output.completion_tokens:
                 completion_tokens = output.completion_tokens
-            output_cached_tokens = getattr(output, "cached_tokens", None)
-            if type(output_cached_tokens) is int:
+            output_cached_tokens = public_cached_tokens(
+                getattr(output, "cached_tokens", None)
+            )
+            if output_cached_tokens is not None:
                 cached_tokens = output_cached_tokens
 
             if reasoning_parser and delta_text:

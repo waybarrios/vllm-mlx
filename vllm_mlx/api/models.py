@@ -9,6 +9,7 @@ These models define the request and response schemas for:
 - MCP (Model Context Protocol) integration
 """
 
+import os
 import re
 import time
 import uuid
@@ -260,6 +261,13 @@ class ChatCompletionChoice(BaseModel):
     index: int = 0
     message: AssistantMessage
     finish_reason: str | None = "stop"
+
+
+def public_cached_tokens(value: object) -> int | None:
+    """Only disclose measured prefix reuse in explicitly isolated deployments."""
+    if os.getenv("VLLM_MLX_ISOLATED_CACHE") == "1" and type(value) is int and value >= 0:
+        return value
+    return None
 
 
 class PromptTokensDetails(BaseModel):
