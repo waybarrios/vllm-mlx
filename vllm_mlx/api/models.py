@@ -265,7 +265,11 @@ class ChatCompletionChoice(BaseModel):
 
 def public_cached_tokens(value: object) -> int | None:
     """Only disclose measured prefix reuse in explicitly isolated deployments."""
-    if os.getenv("VLLM_MLX_ISOLATED_CACHE") == "1" and type(value) is int and value >= 0:
+    if (
+        os.getenv("VLLM_MLX_ISOLATED_CACHE") == "1"
+        and type(value) is int
+        and value >= 0
+    ):
         return value
     return None
 
