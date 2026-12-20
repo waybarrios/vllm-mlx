@@ -388,6 +388,29 @@ def _registry_entry_uses_mllm_path(
     return is_mllm_model(entry.source)
 
 
+def _unloaded_entry_uses_mllm_path(
+    entry: RegisteredModel, defaults: RegistryServeDefaults
+) -> bool:
+    """Classify an entry before it loads, as the loader will once it does.
+
+    A downloaded Hub checkpoint is read from the local cache without touching
+    the network. Its repo name is not used, because names and configs disagree.
+    """
+    if _registry_entry_uses_mllm_path(entry, defaults):
+        return True
+    if Path(entry.source).exists():
+        return False
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached_config = try_to_load_from_cache(entry.source, "config.json")
+    except Exception:
+        return False
+    if not isinstance(cached_config, str):
+        return False
+    return is_mllm_model(str(Path(cached_config).parent))
+
+
 def build_memory_budget_report(
     manager_config: RegistryManagerConfig,
     registry: dict[str, RegisteredModel],
@@ -492,7 +515,7 @@ def log_memory_budget_report(report: MemoryBudgetReport) -> None:
     gb = 1024**3
     ceiling = report.allocation_ceiling_bytes
 
-    if ceiling is None:
+    if ceiling is None or report.gpu_memory_utilization is None:
         if report.gpu_memory_utilization is None:
             reason = (
                 "no continuous-batching entries, and --gpu-memory-utilization "
@@ -721,6 +744,8 @@ class ModelManager:
         self._defaults = defaults
         self._engine_factory = engine_factory
         self._loaded: dict[str, LoadedModel] = {}
+        # The route each model used when it was last loaded, kept after unloading.
+        self._loaded_as_mllm: dict[str, bool] = {}
         self._loading: dict[str, PendingLoad] = {}
         self._unloading: dict[str, LoadedModel] = {}
         self._condition = asyncio.Condition()
@@ -742,15 +767,32 @@ class ModelManager:
     def has_model(self, model_name: str) -> bool:
         return model_name in self._registry
 
+    @property
+    def is_mllm(self) -> bool:
+        """Whether every registered model uses the multimodal route."""
+        return bool(self._registry) and all(
+            (
+                self._loaded_as_mllm[name]
+                if name in self._loaded_as_mllm
+                else _unloaded_entry_uses_mllm_path(entry, self._defaults)
+            )
+            for name, entry in self._registry.items()
+        )
+
     def list_models(self) -> list[dict[str, Any]]:
         """Return registry state for /v1/models."""
         data = []
         for name, entry in self._registry.items():
             loaded = self._loaded.get(name)
+            dead = loaded is not None and not loaded.engine.is_healthy()
             unloading = self._unloading.get(name)
             loading = self._loading.get(name)
             state = "unloaded"
-            if loaded is not None:
+            if dead:
+                # Reported truthfully at read time; the stale entry itself is
+                # reaped the next time acquire() is called for this model.
+                state = "dead"
+            elif loaded is not None:
                 state = "preempting" if loaded.preempting else "loaded"
             elif loading is not None:
                 state = "loading"
@@ -774,7 +816,7 @@ class ModelManager:
                 {
                     "id": name,
                     "status": state,
-                    "loaded": loaded is not None,
+                    "loaded": loaded is not None and not dead,
                     "owned_by": "vllm-mlx",
                     "source": entry.source,
                     "memory_gb": round(estimated / (1024**3), 2) if estimated else None,
@@ -855,35 +897,44 @@ class ModelManager:
                 if self._shutting_down:
                     raise RuntimeError("Model manager is shutting down")
 
-                claimed = self._claim_loaded_locked(model_name)
-                if claimed is not None:
-                    return claimed
-
-                same_model_future = self._loading.get(model_name, None)
-                if same_model_future is not None:
-                    same_model_future = same_model_future.future
-                elif model_name in self._unloading:
-                    wait_timeout = self._remaining_wait_timeout(start)
+                reaped = self._reap_dead_locked(model_name)
+                if reaped is not None:
+                    # Engine died without going through an explicit unload;
+                    # tear it down like any other idle unload, then loop
+                    # back around and load a fresh engine.
+                    unloads = [reaped]
                 else:
-                    entry = self._registry[model_name]
-                    required_bytes = self._resolve_estimated_bytes(entry, entry.source)
-                    unloads = self._collect_idle_unloads_locked(
-                        model_name, required_bytes
-                    )
-                    if not unloads and self._can_reserve_locked(required_bytes):
-                        load = self._reserve_load_locked(model_name, required_bytes)
-                    elif not unloads:
-                        cancel_tasks = self._maybe_preempt_locked(
-                            model_name=model_name,
-                            required_bytes=required_bytes,
-                            start=start,
-                        )
-                        if not cancel_tasks and not self._should_wait_locked(start):
-                            raise RuntimeError(
-                                f"Cannot load '{model_name}' within memory budget "
-                                f"({self._config.memory_budget_bytes / (1024**3):.1f} GB)"
-                            )
+                    claimed = self._claim_loaded_locked(model_name)
+                    if claimed is not None:
+                        return claimed
+
+                    pending_load = self._loading.get(model_name, None)
+                    if pending_load is not None:
+                        same_model_future = pending_load.future
+                    elif model_name in self._unloading:
                         wait_timeout = self._remaining_wait_timeout(start)
+                    else:
+                        entry = self._registry[model_name]
+                        required_bytes = self._resolve_estimated_bytes(
+                            entry, entry.source
+                        )
+                        unloads = self._collect_idle_unloads_locked(
+                            model_name, required_bytes
+                        )
+                        if not unloads and self._can_reserve_locked(required_bytes):
+                            load = self._reserve_load_locked(model_name, required_bytes)
+                        elif not unloads:
+                            cancel_tasks = self._maybe_preempt_locked(
+                                model_name=model_name,
+                                required_bytes=required_bytes,
+                                start=start,
+                            )
+                            if not cancel_tasks and not self._should_wait_locked(start):
+                                raise RuntimeError(
+                                    f"Cannot load '{model_name}' within memory budget "
+                                    f"({self._config.memory_budget_bytes / (1024**3):.1f} GB)"
+                                )
+                            wait_timeout = self._remaining_wait_timeout(start)
 
             if unloads:
                 await self._run_unloads(unloads)
@@ -1051,6 +1102,7 @@ class ModelManager:
                     )
             else:
                 self._loaded[pending.model_name] = loaded
+                self._loaded_as_mllm[pending.model_name] = loaded.engine.is_mllm
                 if not current.future.done():
                     current.future.set_result(loaded)
             self._condition.notify_all()
@@ -1115,6 +1167,29 @@ class ModelManager:
             ),
             key=lambda item: item.last_used_at,
         )
+
+    def _reap_dead_locked(self, model_name: str) -> LoadedModel | None:
+        """Evict a loaded entry whose engine died without an explicit unload.
+
+        Only reaps idle entries (no active requests) so an in-flight lease
+        is never yanked out from under its caller; a dead engine still
+        holding requests gets reaped on the next acquire() once those
+        requests finish and release() drops active_requests to zero.
+        Returns the evicted entry (already moved into `_unloading`, ready
+        for the caller to run through `_run_unloads`), or None if nothing
+        needed reaping.
+        """
+        loaded = self._loaded.get(model_name)
+        if loaded is None or loaded.active_requests > 0:
+            return None
+        if loaded.engine.is_healthy():
+            return None
+        logger.warning(
+            "Model '%s' engine died without an explicit unload; reaping "
+            "stale entry so it can be reloaded",
+            model_name,
+        )
+        return self._begin_unload_locked(model_name)
 
     def _collect_idle_unloads_locked(
         self, requested_model: str, required_bytes: int
@@ -1219,6 +1294,11 @@ class ModelManager:
                 stream_interval=config.stream_interval,
                 force_mllm=config.force_mllm,
                 gpu_memory_utilization=config.gpu_memory_utilization,
+                specprefill_enabled=config.specprefill_enabled,
+                specprefill_threshold=config.specprefill_threshold,
+                specprefill_keep_pct=config.specprefill_keep_pct,
+                specprefill_backbone_pct=config.specprefill_backbone_pct,
+                specprefill_draft_model=config.specprefill_draft_model,
             )
         else:
             engine = SimpleEngine(
@@ -1231,6 +1311,7 @@ class ModelManager:
                 specprefill_keep_pct=config.specprefill_keep_pct,
                 specprefill_backbone_pct=config.specprefill_backbone_pct,
                 specprefill_draft_model=config.specprefill_draft_model,
+                max_kv_size=getattr(config.scheduler_config, "max_kv_size", 0),
                 prefix_trie_cache=config.prefix_trie_cache,
                 prefix_trie_cache_size=config.prefix_trie_cache_size,
                 prefix_trie_cache_memory_mb=config.prefix_trie_cache_memory_mb,

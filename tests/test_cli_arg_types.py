@@ -140,3 +140,34 @@ class TestMemoryBudgetGbCliWiring:
             create_parser().parse_args(["serve", "--memory-budget-gb", bad_value])
 
         assert "--memory-budget-gb" in capsys.readouterr().err
+
+
+class TestSamplingDefaultCliWiring:
+    @pytest.mark.parametrize(
+        "option, bad_value",
+        [
+            ("--default-temperature", "-1"),
+            ("--default-top-p", "nan"),
+            ("--default-min-p", "2"),
+            ("--default-presence-penalty", "inf"),
+            ("--default-repetition-penalty", "-1"),
+        ],
+    )
+    def test_invalid_default_rejected_at_argument_parsing(
+        self, capsys, option, bad_value
+    ):
+        """A bad server default must stop startup, not break every request."""
+        from vllm_mlx.cli import create_parser
+
+        with pytest.raises(SystemExit):
+            create_parser().parse_args(["serve", "model", option, bad_value])
+        assert f"{option} must be " in capsys.readouterr().err
+
+    def test_boundary_defaults_parse_successfully(self):
+        from vllm_mlx.cli import create_parser
+
+        args = create_parser().parse_args(
+            ["serve", "model", "--default-min-p", "1", "--default-temperature", "0"]
+        )
+        assert args.default_min_p == 1
+        assert args.default_temperature == 0
