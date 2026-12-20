@@ -16,6 +16,7 @@ nav:
       - Server: guides/server.md
       - Python API: guides/python-api.md
       - Continuous batching: guides/continuous-batching.md
+      - MTP and Eagle3: guides/speculative-decoding.md
       - Model registry: guides/model-registry.md
       - Multimodal: guides/multimodal.md
       - Audio: guides/audio.md
@@ -247,6 +248,7 @@ plugins:
                 - Servidor: guides/server.md
                 - API de Python: guides/python-api.md
                 - Lotes continuos: guides/continuous-batching.md
+                - MTP y Eagle3: guides/speculative-decoding.md
                 - Multimodal: guides/multimodal.md
                 - Audio: guides/audio.md
                 - Embeddings: guides/embeddings.md
@@ -278,6 +280,7 @@ plugins:
                 - Serveur: guides/server.md
                 - API Python: guides/python-api.md
                 - Traitement continu: guides/continuous-batching.md
+                - MTP et Eagle3: guides/speculative-decoding.md
                 - Multimodal: guides/multimodal.md
                 - Audio: guides/audio.md
                 - Embeddings: guides/embeddings.md
@@ -309,6 +312,7 @@ plugins:
                 - 服务器: guides/server.md
                 - Python API: guides/python-api.md
                 - 连续批处理: guides/continuous-batching.md
+                - MTP 与 Eagle3: guides/speculative-decoding.md
                 - 多模态: guides/multimodal.md
                 - 音频: guides/audio.md
                 - 嵌入: guides/embeddings.md

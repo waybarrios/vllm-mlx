@@ -72,6 +72,7 @@ vllm-mlx serve \
 ## Core runtime capabilities
 
 - Continuous batching and paged KV cache management
+- [MTP and Eagle3](guides/speculative-decoding.md)
 - Prefix reuse, prompt warmup, and optional SSD cache support
 - OpenAI, Anthropic, Responses, audio, reranking, and MCP protocols
 - Reasoning parsers, tool parsers, constrained decoding, and JSON schemas

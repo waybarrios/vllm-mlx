@@ -39,6 +39,7 @@ vllm-mlx 通过集成以下组件，为 vLLM 带来原生 Apple Silicon GPU 加�
 - [Tool Calling](guides/tool-calling.md)
 - [MCP 与 Tool Calling](guides/mcp-tools.md)
 - [Continuous Batching](guides/continuous-batching.md)
+- [MTP 与 Eagle3](guides/speculative-decoding.md)
 
 ### 参考文档
 - [CLI 命令](reference/cli.md)

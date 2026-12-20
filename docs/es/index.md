@@ -39,6 +39,7 @@ vllm-mlx incorpora aceleración GPU nativa de Apple Silicon a vLLM mediante la i
 - [Tool Calling](guides/tool-calling.md)
 - [MCP y Tool Calling](guides/mcp-tools.md)
 - [Continuous Batching](guides/continuous-batching.md)
+- [MTP y Eagle3](guides/speculative-decoding.md)
 
 ### Referencia
 - [Comandos CLI](reference/cli.md)
