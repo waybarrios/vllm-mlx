@@ -16,6 +16,7 @@ Features:
 import atexit
 import base64
 from importlib.metadata import PackageNotFoundError, version
+import inspect
 import json
 import ipaddress
 import logging
@@ -24,9 +25,10 @@ import os
 import socket
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, cast
 from urllib.parse import urljoin, urlparse
 
 import numpy as np
@@ -189,14 +191,15 @@ def _append_ordered_mllm_content_part(
     text_parts: list[str],
     all_image_urls: list[str],
     video_frame_count: int,
-) -> int:
+    video_audio_count: int = 0,
+) -> tuple[int, int]:
     item = _normalize_content_part(raw_item)
     if isinstance(item, str):
         _append_text_content_part(built_parts, text_parts, item)
-        return video_frame_count
+        return video_frame_count, video_audio_count
 
     if not isinstance(item, dict):
-        return video_frame_count
+        return video_frame_count, video_audio_count
 
     item_type = item.get("type", "")
     if item_type in {"text", "input_text"}:
@@ -216,8 +219,14 @@ def _append_ordered_mllm_content_part(
         # Native video models bypass this helper. For fallback frame extraction,
         # preserve the video position by inserting that message's frames here.
         built_parts.extend({"type": "image"} for _ in range(video_frame_count))
-        return 0
-    return video_frame_count
+        # Omni models auto-extract the clip's soundtrack. The file already
+        # reaches generate(audio=...) and the encoder, but the chat template
+        # only renders an audio placeholder for an audio content PART - and
+        # without one the model has N audio features and zero slots to put
+        # them in ("Sound token count (0) does not match feature count").
+        built_parts.extend({"type": "audio"} for _ in range(video_audio_count))
+        return 0, 0
+    return video_frame_count, video_audio_count
 
 
 def _build_ordered_mllm_message_content(
@@ -226,6 +235,7 @@ def _build_ordered_mllm_message_content(
     role: str,
     all_image_urls: list[str],
     video_frame_count: int = 0,
+    video_audio_count: int = 0,
 ) -> tuple[object, bool]:
     """Build template content while preserving OpenAI media/text part order."""
     if isinstance(content, str):
@@ -237,17 +247,23 @@ def _build_ordered_mllm_message_content(
     built_parts: list[dict[str, str]] = []
     text_parts: list[str] = []
     remaining_video_frames = video_frame_count
+    remaining_video_audio = video_audio_count
 
     for raw_item in content:
-        remaining_video_frames = _append_ordered_mllm_content_part(
-            raw_item,
-            built_parts=built_parts,
-            text_parts=text_parts,
-            all_image_urls=all_image_urls,
-            video_frame_count=remaining_video_frames,
+        remaining_video_frames, remaining_video_audio = (
+            _append_ordered_mllm_content_part(
+                raw_item,
+                built_parts=built_parts,
+                text_parts=text_parts,
+                all_image_urls=all_image_urls,
+                video_frame_count=remaining_video_frames,
+                video_audio_count=remaining_video_audio,
+            )
         )
 
-    if role == "assistant":
+    # Text-only assistant turns stay strings for template compatibility, but
+    # image turns must retain their placeholders alongside the image payloads.
+    if role == "assistant" and not any(part["type"] == "image" for part in built_parts):
         text = "".join(text_parts)
         return text, bool(text)
 
@@ -265,7 +281,31 @@ def _normalize_mllm_tool_calls(tool_calls: list) -> list:
     normalized = normalize_messages_for_chat_template(
         [{"role": "assistant", "tool_calls": plain_calls}]
     )
-    return normalized[0].get("tool_calls", plain_calls)
+    normalized_calls: list = normalized[0].get("tool_calls", plain_calls)
+    return normalized_calls
+
+
+def _audio_inputs_in_message_order(
+    explicit_audio: dict[int, list[str]],
+    extracted_audio: dict[int, list[str]],
+) -> list[str]:
+    """Flatten audio inputs in the order the chat template renders their slots.
+
+    ``_build_mllm_chat_messages`` emits audio placeholders message by message,
+    so the audio list handed to the processor must follow message order too.
+    Iterating the dicts instead follows insertion order: explicit audio is
+    collected first and a video soundtrack's key is appended later, so an
+    earlier video message's soundtrack would land after a later message's
+    explicit audio and each feature would bind to the other message's slot.
+
+    Within one message the two never coexist: a video's soundtrack is only
+    extracted when that message carries no explicit audio.
+    """
+    ordered: list[str] = []
+    for msg_idx in sorted(explicit_audio.keys() | extracted_audio.keys()):
+        ordered.extend(explicit_audio.get(msg_idx, ()))
+        ordered.extend(extracted_audio.get(msg_idx, ()))
+    return ordered
 
 
 def _build_mllm_chat_messages(
@@ -273,6 +313,7 @@ def _build_mllm_chat_messages(
     *,
     all_image_urls: list[str],
     video_frame_counts: dict[int, int],
+    video_audio_counts: dict[int, int] | None = None,
 ) -> list[dict]:
     """Build chat-template messages without reordering multimodal content parts."""
     chat_messages: list[dict] = []
@@ -286,6 +327,7 @@ def _build_mllm_chat_messages(
             role=role,
             all_image_urls=all_image_urls,
             video_frame_count=video_frame_counts.get(msg_idx, 0),
+            video_audio_count=(video_audio_counts or {}).get(msg_idx, 0),
         )
         chat_message = {"role": role, "content": content}
 
@@ -352,19 +394,6 @@ def _generation_kwargs_with_stop(
     return generation_kwargs
 
 
-def _until_stop_sequence(chunks, stop: list[str] | None):
-    if not stop:
-        yield from chunks
-        return
-
-    accumulated_text = ""
-    for chunk in chunks:
-        accumulated_text += _chunk_text(chunk)
-        yield chunk
-        if any(stop_seq in accumulated_text for stop_seq in stop):
-            break
-
-
 def _stream_mllm_generated_outputs(
     *,
     stream_generate_fn,
@@ -383,6 +412,9 @@ def _stream_mllm_generated_outputs(
 ):
     token_count = 0
     last_chunk = None
+    finish_reason = "stop"
+    stop_tail = ""
+    max_stop_len = max((len(sequence) for sequence in stop or ()), default=0)
     chunks = stream_generate_fn(
         model,
         processor,
@@ -390,28 +422,96 @@ def _stream_mllm_generated_outputs(
         images,
         audio=audio,
         max_tokens=max_tokens,
-        temp=temperature,
+        temperature=temperature,
         prompt_cache=prompt_cache,
         **draft_kwargs,
         **generation_kwargs,
     )
-    for chunk in _until_stop_sequence(chunks, stop):
+    for chunk in chunks:
         last_chunk = chunk
-        token_count += 1
+        text = _chunk_text(chunk)
+        reported = getattr(chunk, "generation_tokens", None)
+        if type(reported) is int:
+            token_count = reported
+        else:
+            token_count += 1
         yield MLLMOutput(
-            text=_chunk_text(chunk),
+            text=text,
             finish_reason=None,
             prompt_tokens=getattr(chunk, "prompt_tokens", 0),
             completion_tokens=token_count,
         )
+        if stop:
+            stop_tail += text
+            if any(sequence in stop_tail for sequence in stop):
+                break
+            stop_tail = stop_tail[-max_stop_len:]
+    else:
+        finish_reason = getattr(last_chunk, "finish_reason", None) or "stop"
 
     yield MLLMOutput(
         text="",
-        finish_reason="stop",
+        finish_reason=finish_reason,
         prompt_tokens=getattr(last_chunk, "prompt_tokens", 0) if last_chunk else 0,
         completion_tokens=token_count,
         **draft_metrics(),
     )
+
+
+def load_assistant_drafter(model_path: str):
+    """Load an mlx-vlm assistant/MTP drafter for speculative decoding.
+
+    Dispatches by the drafter checkpoint's own ``config.json`` ``model_type``
+    (via ``mlx_vlm.utils.load_model``, the same generic loader mlx-vlm uses
+    for its own regular models) instead of assuming a single fixed
+    architecture. This covers the MTP drafter families mlx-vlm ships under
+    ``mlx_vlm.speculative.drafters`` (``gemma4_assistant``, ``qwen3_5_mtp``,
+    ``deepseek_v4_mtp``, ...) with one code path. Other speculative modes such
+    as Eagle3 and DFlash require generation paths vllm-mlx does not expose yet.
+
+    Deliberately uses ``load_model`` rather than ``mlx_vlm.utils.load``:
+    standalone assistant/MTP drafters are small predictor heads, not
+    full checkpoints, and typically don't ship their own tokenizer/processor
+    files (they reuse the target model's) — ``load`` would additionally try
+    to load a processor and fail or misbehave for such a checkpoint.
+    """
+    path = Path(model_path)
+    config_path = path / "config.json"
+    if not config_path.exists():
+        raise FileNotFoundError(f"Assistant drafter config not found: {config_path}")
+    if not sorted(path.glob("*.safetensors")):
+        raise FileNotFoundError(f"Assistant drafter weights not found: {path}")
+
+    try:
+        from mlx_vlm.speculative.drafters import resolve_drafter_kind
+        from mlx_vlm.utils import load_model
+    except ImportError as exc:
+        raise ImportError(
+            "Assistant/MTP drafter support requires mlx-vlm to be installed."
+        ) from exc
+
+    try:
+        mlx_vlm_version = version("mlx-vlm")
+    except PackageNotFoundError:
+        mlx_vlm_version = "unknown"
+
+    model_type = json.loads(config_path.read_text(encoding="utf-8")).get("model_type")
+    resolved_kind = resolve_drafter_kind(path)
+    if resolved_kind != "mtp":
+        raise ValueError(
+            f"Assistant drafter model_type={model_type!r} requires draft kind "
+            f"{resolved_kind!r}; vllm-mlx currently supports only 'mtp'."
+        )
+    logger.info(
+        "Loading %s assistant drafter from %s using mlx-vlm %s",
+        model_type or "unknown-architecture",
+        model_path,
+        mlx_vlm_version,
+    )
+
+    model = load_model(path)
+    model.eval()
+    return model
 
 
 def load_gemma4_assistant_drafter(model_path: str):
@@ -447,9 +547,11 @@ def load_gemma4_assistant_drafter(model_path: str):
         json.loads(config_path.read_text(encoding="utf-8"))
     )
     model = arch.Model(config)
-    weights = {}
+    weights: dict[str, Any] = {}
     for weight_path in weight_paths:
-        weights.update(mx.load(str(weight_path)))
+        # Safetensors files yield a weight dictionary without metadata.
+        shard_weights = cast("dict[str, mx.array]", mx.load(str(weight_path)))
+        weights.update(shard_weights)
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
     model.load_weights(list(weights.items()))
@@ -559,6 +661,128 @@ def _validate_eagle3_target(target, drafter) -> None:
                 f"Eagle3 target is incompatible: {property_name} differs "
                 f"(target={target_value}, drafter={drafter_value})"
             )
+
+
+class MTPDrafterLoadError(RuntimeError):
+    """Raised when a registered MTP drafter architecture is unavailable."""
+
+
+_GEMMA4_ASSISTANT_MODEL_TYPES = {
+    "gemma4_assistant",
+    "gemma4_unified_assistant",
+}
+
+
+def _read_mtp_drafter_model_type(config_path: Path) -> str:
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid MTP drafter config JSON: {config_path}") from exc
+    if not isinstance(config, dict):
+        raise ValueError(f"MTP drafter config must be a JSON object: {config_path}")
+
+    candidates = [config.get("model_type"), config.get("speculators_model_type")]
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        candidates.append(text_config.get("model_type"))
+
+    model_types = [
+        value.strip().casefold()
+        for value in candidates
+        if isinstance(value, str) and value.strip()
+    ]
+    drafter_types = {
+        model_type
+        for model_type in model_types
+        if model_type.endswith("_mtp") or model_type in _GEMMA4_ASSISTANT_MODEL_TYPES
+    }
+    if len(drafter_types) > 1:
+        raise ValueError(
+            f"MTP drafter config has conflicting model types: {config_path}"
+        )
+    if drafter_types:
+        return drafter_types.pop()
+    if model_types:
+        return model_types[0]
+    raise ValueError(f"MTP drafter config has no valid model_type: {config_path}")
+
+
+def _resolve_mtp_drafter_path(path_or_repo: str) -> Path:
+    path = Path(path_or_repo)
+    if path.exists():
+        return path
+    try:
+        from mlx_vlm.utils import get_model_path
+    except ImportError as exc:
+        raise MTPDrafterLoadError(
+            "Resolving an MTP drafter repository requires mlx-vlm"
+        ) from exc
+    return Path(get_model_path(path_or_repo))
+
+
+def load_mtp_drafter(model_path: str, target_model=None):
+    """Load a local or Hugging Face MTP drafter without assuming Gemma layout."""
+    resolved_path = _resolve_mtp_drafter_path(model_path)
+    config_path = resolved_path / "config.json"
+    if not config_path.exists():
+        raise FileNotFoundError(f"MTP drafter config not found: {config_path}")
+    model_type = _read_mtp_drafter_model_type(config_path)
+    if model_type in _GEMMA4_ASSISTANT_MODEL_TYPES:
+        model = load_gemma4_assistant_drafter(str(resolved_path))
+        if target_model is not None:
+            try:
+                from mlx_vlm.speculative.drafters import (
+                    validate_drafter_compatibility,
+                )
+            except ImportError:
+                # Preserve compatibility with mlx-vlm releases that predate
+                # the shared validator; this is the existing Gemma loader.
+                pass
+            else:
+                validate_drafter_compatibility(target_model, model, "mtp")
+        return model
+
+    try:
+        from mlx_vlm.speculative.drafters import load_drafter
+    except ImportError as exc:
+        raise MTPDrafterLoadError(
+            "This MTP drafter requires an mlx-vlm build with the registered "
+            f"{model_type!r} architecture."
+        ) from exc
+
+    logger.info(
+        "Loading registered MTP drafter model_type=%s from %s",
+        model_type,
+        resolved_path,
+    )
+    try:
+        loaded = load_drafter(str(resolved_path), kind="mtp", lazy=False)
+    except ImportError as exc:
+        raise MTPDrafterLoadError(
+            "This MTP drafter requires an mlx-vlm build with the registered "
+            f"{model_type!r} architecture."
+        ) from exc
+    if not isinstance(loaded, tuple) or len(loaded) != 2:
+        raise ValueError("mlx-vlm load_drafter() must return (model, resolved_kind)")
+    model, resolved_kind = loaded
+    if model is None:
+        raise ValueError("mlx-vlm load_drafter() returned no model")
+    if resolved_kind != "mtp":
+        raise ValueError(
+            f"Configured MTP drafter resolved to unsupported kind {resolved_kind!r}"
+        )
+    if target_model is not None:
+        try:
+            from mlx_vlm.speculative.drafters import (
+                validate_drafter_compatibility,
+            )
+        except ImportError as exc:
+            raise MTPDrafterLoadError(
+                "This MTP drafter requires an mlx-vlm build with the registered "
+                f"{model_type!r} architecture."
+            ) from exc
+        validate_drafter_compatibility(target_model, model, resolved_kind)
+    return model
 
 
 _DRAFT_KWARG_NAMES = ("draft_model", "draft_kind", "draft_block_size")
@@ -860,7 +1084,9 @@ def _download_media(
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
     }
 
-    logger.info(f"Downloading {media_type} from: {url}")
+    # URLs may contain credentials or signed query parameters. Keep request
+    # targets out of normal logs while retaining useful operation context.
+    logger.info("Downloading remote %s", media_type)
 
     try:
         head_response = _request_with_safe_redirects(
@@ -1035,8 +1261,10 @@ def process_video_input(video: str | dict) -> str:
     if isinstance(video, dict):
         url = video.get("url", video.get("video_url", ""))
         if isinstance(url, dict):
-            url = url.get("url", "")
-        video = url
+            resolved_url: str = url.get("url", "")
+        else:
+            resolved_url = url
+        video = resolved_url
 
     if not video:
         raise ValueError("Empty video input")
@@ -1067,8 +1295,10 @@ def process_audio_input(audio: str | dict) -> str:
     if isinstance(audio, dict):
         url = audio.get("url", audio.get("audio_url", ""))
         if isinstance(url, dict):
-            url = url.get("url", "")
-        audio = url
+            resolved_url: str = url.get("url", "")
+        else:
+            resolved_url = url
+        audio = resolved_url
 
     if not audio:
         raise ValueError("Empty audio input")
@@ -1106,6 +1336,7 @@ def _video_has_audio_track(video_path: str) -> bool:
                 "csv=p=0",
                 video_path,
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=30,
             text=True,
@@ -1153,6 +1384,12 @@ def extract_audio_from_video(video_path: str) -> str | None:
         r = subprocess.run(
             [
                 "ffmpeg",
+                # ffmpeg polls stdin for interactive keys. Under a job-control
+                # launcher the server sits in a background process group, and
+                # a background read of the terminal raises SIGTTIN against the
+                # WHOLE group - server included - freezing every request with
+                # 0% CPU until the 600s timeout silently drops the audio.
+                "-nostdin",
                 "-y",
                 "-i",
                 video_path,
@@ -1165,6 +1402,7 @@ def extract_audio_from_video(video_path: str) -> str | None:
                 "pcm_s16le",
                 out_path,
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=600,
@@ -1228,7 +1466,7 @@ def save_base64_image(base64_string: str) -> str:
     return path
 
 
-def process_image_input(image: str | dict) -> str:
+def process_image_input(image: str | dict | None) -> str:
     """
     Process image input in various formats and return local path.
 
@@ -1241,8 +1479,10 @@ def process_image_input(image: str | dict) -> str:
     if isinstance(image, dict):
         url = image.get("url", image.get("image_url", ""))
         if isinstance(url, dict):
-            url = url.get("url", "")
-        image = url
+            resolved_url: str = url.get("url", "")
+        else:
+            resolved_url = url
+        image = resolved_url
 
     if not image:
         raise ValueError("Empty image input")
@@ -1273,6 +1513,42 @@ def ceil_by_factor(x: float, factor: int) -> int:
 def floor_by_factor(x: float, factor: int) -> int:
     """Floor to previous multiple of factor."""
     return math.floor(x / factor) * factor
+
+
+def _processor_handles_video(processor: Any) -> bool:
+    """Whether the processor really turns a ``videos`` argument into inputs."""
+    if getattr(processor, "video_processor", None) is None:
+        return False
+    try:
+        parameters = inspect.signature(
+            getattr(processor, "process", processor)
+        ).parameters
+    except (TypeError, ValueError):
+        return False
+    return "videos" in parameters
+
+
+def _video_sampling_kwargs(
+    videos: list[str], fps: float, max_frames: int
+) -> dict[str, Any]:
+    """Return the frame sampling options for mlx-vlm's ``video`` input."""
+    from mlx_vlm import utils as vlm_utils
+
+    if hasattr(vlm_utils, "VideoSampling"):
+        return {"fps": fps, "max_frames": max_frames}
+
+    # mlx-vlm before 0.7.0 only takes one fps for all videos, so lower it until
+    # the longest one stays within max_frames.
+    import cv2
+
+    for path in videos:
+        capture = cv2.VideoCapture(path)
+        total_frames = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        source_fps = capture.get(cv2.CAP_PROP_FPS)
+        capture.release()
+        if total_frames > 0 and source_fps > 0:
+            fps = min(fps, max_frames * source_fps / total_frames)
+    return {"fps": fps}
 
 
 def smart_nframes(
@@ -1446,8 +1722,8 @@ class MLXMultimodalLM:
         self.draft_block_size = draft_block_size
         self.default_draft_enabled = default_draft_enabled
 
-        self.model = None
-        self.processor = None
+        self.model: Any | None = None
+        self.processor: Any | None = None
         self.config = None
         self._draft_model = None
         self._loaded = False
@@ -1477,9 +1753,13 @@ class MLXMultimodalLM:
                 _install_draft_metrics_hooks(self._draft_model)
 
             self._loaded = True
-            self._video_native = hasattr(
-                self.model.config, "video_token_id"
-            ) or hasattr(self.model.config, "video_token_index")
+            assert self.model is not None
+            # A processor that ignores videos would drop them silently, so those
+            # models take the frames-as-images path.
+            self._video_native = (
+                hasattr(self.model.config, "video_token_id")
+                or hasattr(self.model.config, "video_token_index")
+            ) and _processor_handles_video(self.processor)
             # Omni models expose a sound_encoder; for these, a video_url
             # without a paired audio_url should auto-extract the video's
             # audio track so the model can fuse A/V in one forward pass.
@@ -1506,7 +1786,7 @@ class MLXMultimodalLM:
 
     def _load_draft_model(self):
         if self.draft_kind == "mtp":
-            return load_gemma4_assistant_drafter(self.draft_model_path)
+            return load_mtp_drafter(self.draft_model_path, target_model=self.model)
 
         if self.draft_kind == "eagle3":
             from mlx_vlm.speculative import load_drafter
@@ -1605,25 +1885,11 @@ class MLXMultimodalLM:
 
     def _prepare_images(self, images: list) -> list[str]:
         """Process remote/base64 image inputs into local temp file paths."""
-        processed = []
-        for img in images:
-            try:
-                path = process_image_input(img)
-                processed.append(path)
-            except Exception as e:
-                logger.warning(f"Failed to process image: {e}")
-        return processed
+        return [process_image_input(image) for image in images]
 
     def _prepare_audio(self, audio_inputs: list) -> list[str]:
         """Process audio inputs and return local file paths."""
-        processed = []
-        for audio_input in audio_inputs:
-            try:
-                path = process_audio_input(audio_input)
-                processed.append(path)
-            except Exception as e:
-                logger.warning(f"Failed to process audio: {e}")
-        return processed
+        return [process_audio_input(audio_input) for audio_input in audio_inputs]
 
     def _prepare_video(
         self,
@@ -1734,121 +2000,51 @@ class MLXMultimodalLM:
         video_fps: float = DEFAULT_FPS,
         video_max_frames: int = MAX_FRAMES,
         tools: list | None = None,
-    ) -> tuple[str, dict]:
-        """Preprocess messages into prompt + generation kwargs for native video.
+        chat_template_kwargs: dict | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Turn messages into a prompt and mlx-vlm's media arguments.
 
-        Mirrors the preprocessing in mlx_vlm.video_generate.main() so that
-        upstream improvements are easy to adopt. Returns the formatted prompt
-        text and a dict of kwargs ready to pass to video_generate.generate().
-
-        Currently Qwen-family-specific (video_token_id / video_token_index).
+        mlx-vlm decodes the media and runs the processor itself, so this only
+        renders the prompt and collects the local paths in message order.
         """
-        import mlx.core as mx
-
-        try:
-            from mlx_vlm.video_generate import process_vision_info
-        except ImportError:
-            raise ImportError(
-                "mlx_vlm.video_generate is required for native video support. "
-                "Upgrade with: pip install --upgrade mlx-vlm"
-            )
-
-        # Translate OpenAI API messages into process_vision_info format
         native_messages = self._translate_messages_for_native_video(
             messages, video_fps, video_max_frames
         )
 
-        # Use HF processor's chat template (handles timestamp interleaving)
-        template_kwargs: dict = {}
+        assert self.processor is not None
+
+        template_kwargs = {
+            "add_generation_prompt": True,
+            **(chat_template_kwargs or {}),
+            "tokenize": False,
+        }
         if tools:
             template_kwargs["tools"] = tools
 
-        text = self.processor.apply_chat_template(
-            native_messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            **template_kwargs,
-        )
+        # The model's own chat template places the video and image tokens.
+        text = self.processor.apply_chat_template(native_messages, **template_kwargs)
 
-        # Extract vision inputs via mlx-vlm's process_vision_info
-        image_inputs, video_inputs, fps_info = process_vision_info(
-            native_messages, return_video_kwargs=True
-        )
-
-        # Collect audio paths emitted by the translation step
-        # (explicit audio_url, or auto-extracted from video_url for omni
-        # models).
-        audio_inputs: list[str] = []
-        for nmsg in native_messages:
-            ncontent = nmsg.get("content", [])
-            if not isinstance(ncontent, list):
+        paths: dict[str, list[str]] = {"image": [], "video": [], "audio": []}
+        for message in native_messages:
+            content = message.get("content", [])
+            if not isinstance(content, list):
                 continue
-            for nitem in ncontent:
-                if isinstance(nitem, dict) and nitem.get("type") == "audio":
-                    apath = nitem.get("audio")
-                    if apath:
-                        audio_inputs.append(apath)
+            for item in content:
+                kind = item.get("type") if isinstance(item, dict) else None
+                if kind in paths and item.get(kind):
+                    paths[kind].append(item[kind])
 
-        # Process through HF processor to get input_ids, pixel_values, grid_thw
-        # and (for omni models) sound_clips / input_features.
-        processor_kwargs: dict = {
-            "text": [text],
-            "images": image_inputs,
-            "videos": video_inputs,
-            "padding": True,
-            "return_tensors": "pt",
-        }
-        if audio_inputs:
-            processor_kwargs["audio"] = audio_inputs
-        inputs = self.processor(**processor_kwargs)
-
-        input_ids = mx.array(inputs["input_ids"])
-        pixel_values = inputs.get(
-            "pixel_values_videos", inputs.get("pixel_values", None)
+        media: dict[str, Any] = {kind: value or None for kind, value in paths.items()}
+        media.update(
+            _video_sampling_kwargs(paths["video"], video_fps, video_max_frames)
         )
-        if pixel_values is not None:
-            pixel_values = mx.array(pixel_values)
-        mask = mx.array(inputs["attention_mask"])
-
-        gen_kwargs: dict = {}
-        if inputs.get("video_grid_thw", None) is not None:
-            gen_kwargs["video_grid_thw"] = mx.array(inputs["video_grid_thw"])
-        if inputs.get("image_grid_thw", None) is not None:
-            gen_kwargs["image_grid_thw"] = mx.array(inputs["image_grid_thw"])
-
-        # Forward audio embeddings/clips from the processor so the omni
-        # model's sound encoder gets fed alongside the visual stream.
-        for audio_key in (
-            "sound_clips",
-            "input_features",
-            "feature_attention_mask",
-            "audio_feature_lengths",
-            "sound_feature_lengths",
-            "sound_attention_mask",
-        ):
-            val = inputs.get(audio_key, None)
-            if val is not None:
-                gen_kwargs[audio_key] = val
-        if audio_inputs:
-            logger.info(
-                f"Native video: forwarding audio ({len(audio_inputs)} clip(s)) "
-                f"to omni model via "
-                f"{[k for k in gen_kwargs if k in ('sound_clips', 'input_features')]}"
-            )
-
-        gen_kwargs["input_ids"] = input_ids
-        gen_kwargs["pixel_values"] = pixel_values
-        gen_kwargs["mask"] = mask
-
-        grid_thw_info = gen_kwargs.get("video_grid_thw")
         logger.info(
-            f"Native video: {input_ids.size} input tokens, "
-            f"video_grid_thw={grid_thw_info.tolist() if grid_thw_info is not None else None}"
+            f"Native video: {len(paths['video'])} video(s), "
+            f"{len(paths['image'])} image(s), {len(paths['audio'])} audio clip(s)"
         )
+        return text, media
 
-        return text, gen_kwargs
-
-    def _generate_native_video(
+    def _stream_native_video(
         self,
         messages: list[dict],
         max_tokens: int = 256,
@@ -1856,44 +2052,51 @@ class MLXMultimodalLM:
         video_fps: float = DEFAULT_FPS,
         video_max_frames: int = MAX_FRAMES,
         tools: list | None = None,
+        chat_template_kwargs: dict | None = None,
+        stop: list[str] | None = None,
         **kwargs,
-    ) -> MLLMOutput:
-        """Generate using native video pipeline (Qwen-family models).
+    ) -> Iterator[MLLMOutput]:
+        """Generate from mlx-vlm's native video input."""
+        from mlx_vlm import stream_generate
 
-        Delegates preprocessing to _prepare_native_video_inputs and generation
-        to mlx_vlm.video_generate.generate(), keeping our code aligned with
-        upstream's video pipeline so improvements are easy to adopt.
-        """
-        try:
-            from mlx_vlm.video_generate import generate
-        except ImportError:
-            raise ImportError(
-                "mlx_vlm.video_generate is required for native video support. "
-                "Upgrade with: pip install --upgrade mlx-vlm"
-            )
-
-        text, gen_kwargs = self._prepare_native_video_inputs(
-            messages, video_fps, video_max_frames, tools
+        text, media = self._prepare_native_video_inputs(
+            messages, video_fps, video_max_frames, tools, chat_template_kwargs
         )
-        gen_kwargs["temperature"] = temperature
-
-        result = generate(
-            self.model,
-            self.processor,
-            prompt=text,
+        generation_kwargs = _generation_kwargs_with_stop(kwargs, stop)
+        # Drops the drafter controls: speculative decoding is not used for video.
+        self._draft_generation_kwargs(generation_kwargs)
+        yield from _stream_mllm_generated_outputs(
+            stream_generate_fn=stream_generate,
+            model=self.model,
+            processor=self.processor,
+            formatted_prompt=text,
+            images=media.pop("image"),
+            audio=media.pop("audio"),
             max_tokens=max_tokens,
-            verbose=False,
-            **gen_kwargs,
+            temperature=temperature,
+            prompt_cache=None,
+            draft_kwargs={},
+            generation_kwargs={
+                "max_kv_size": self.max_kv_size or None,
+                **generation_kwargs,
+                **media,
+            },
+            stop=stop,
+            draft_metrics=dict,
         )
 
-        if hasattr(result, "text"):
-            return MLLMOutput(
-                text=result.text,
-                finish_reason="stop",
-                prompt_tokens=getattr(result, "prompt_tokens", 0),
-                completion_tokens=getattr(result, "generation_tokens", 0),
-            )
-        return MLLMOutput(text=str(result), finish_reason="stop")
+    def _generate_native_video(
+        self, messages: list[dict], tools: list | None = None, **kwargs
+    ) -> MLLMOutput:
+        """Generate a complete reply from mlx-vlm's native video input."""
+        outputs = list(self._stream_native_video(messages, tools=tools, **kwargs))
+        last = outputs[-1]
+        return MLLMOutput(
+            text="".join(output.text for output in outputs),
+            finish_reason=last.finish_reason,
+            prompt_tokens=last.prompt_tokens,
+            completion_tokens=last.completion_tokens,
+        )
 
     def _translate_messages_for_native_video(
         self,
@@ -1901,10 +2104,10 @@ class MLXMultimodalLM:
         video_fps: float,
         video_max_frames: int,
     ) -> list[dict]:
-        """Translate OpenAI API format messages to process_vision_info format.
+        """Translate OpenAI API format messages to native video format.
 
         Converts video_url/video types and resolves remote/base64 inputs to local paths.
-        Images are preserved as-is (process_vision_info handles them).
+        Images are preserved as-is (mlx-vlm loads them).
         """
         translated = []
         for msg in messages:
@@ -1937,7 +2140,7 @@ class MLXMultimodalLM:
                     has_explicit_audio = True
                     break
 
-            new_content = []
+            new_content: list[dict[str, Any]] = []
             for item in content:
                 if hasattr(item, "model_dump"):
                     item = item.model_dump(exclude_none=True)
@@ -1955,12 +2158,12 @@ class MLXMultimodalLM:
 
                 elif item_type == "image_url":
                     img_url = item.get("image_url", {})
-                    url = (
+                    url: str | dict = (
                         img_url.get("url", img_url)
                         if isinstance(img_url, dict)
                         else img_url
                     )
-                    # Resolve to local path for process_vision_info
+                    # Resolve to local path for mlx-vlm
                     local_path = process_image_input(url)
                     new_content.append({"type": "image", "image": local_path})
 
@@ -1974,7 +2177,7 @@ class MLXMultimodalLM:
                     if item_type == "video_url":
                         vid_url = item.get("video_url", {})
                         if isinstance(vid_url, str):
-                            video_source = vid_url
+                            video_source: str | dict | None = vid_url
                         elif isinstance(vid_url, dict):
                             video_source = vid_url.get("url", "")
                         else:
@@ -2011,7 +2214,7 @@ class MLXMultimodalLM:
                     if item_type == "audio_url":
                         aud_url = item.get("audio_url", {})
                         if isinstance(aud_url, str):
-                            audio_source = aud_url
+                            audio_source: str | dict | None = aud_url
                         elif isinstance(aud_url, dict):
                             audio_source = aud_url.get("url", "")
                         else:
@@ -2163,7 +2366,7 @@ class MLXMultimodalLM:
             all_images if all_images else None,
             audio=all_audio if all_audio else None,
             max_tokens=max_tokens,
-            temp=temperature,
+            temperature=temperature,
             top_p=top_p,
             verbose=False,
             prompt_cache=prompt_cache,
@@ -2212,7 +2415,7 @@ class MLXMultimodalLM:
         temperature: float = 0.7,
         video_fps: float = DEFAULT_FPS,
         **kwargs,
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, None]:
         """
         Stream text generation for multimodal input.
 
@@ -2280,6 +2483,18 @@ class MLXMultimodalLM:
         else:
             formatted_prompt = prompt
 
+        # Bound the cache as generate() does; mlx-vlm builds an unbounded one.
+        if (
+            self.max_kv_size
+            and self.model is not None
+            and kwargs.get("prompt_cache") is None
+        ):
+            from mlx_vlm.models import cache as vlm_cache
+
+            kwargs["prompt_cache"] = vlm_cache.make_prompt_cache(
+                self.model.language_model, max_kv_size=self.max_kv_size
+            )
+
         for chunk in stream_generate(
             self.model,
             self.processor,
@@ -2287,7 +2502,7 @@ class MLXMultimodalLM:
             all_images if all_images else None,
             audio=all_audio if all_audio else None,
             max_tokens=max_tokens,
-            temp=temperature,
+            temperature=temperature,
             **self._draft_generation_kwargs(kwargs),
             **kwargs,
         ):
@@ -2325,7 +2540,7 @@ class MLXMultimodalLM:
 
         # Extract text, images and audio from messages
         # Build chat_messages for multi-turn support WITH proper image/audio tokens per message
-        all_image_urls = []  # Raw URLs/paths to process later
+        all_image_urls: list[str] = []  # Raw URLs/paths to process later
         chat_messages = []  # List of properly formatted messages for chat template
 
         logger.info(f"MLLM.chat() called with {len(messages)} messages")
@@ -2358,6 +2573,10 @@ class MLXMultimodalLM:
                 video_fps=video_fps,
                 video_max_frames=video_max_frames,
                 tools=tools,
+                chat_template_kwargs={
+                    "enable_thinking": enable_thinking,
+                    **chat_template_kwargs,
+                },
                 **kwargs,
             )
 
@@ -2365,7 +2584,6 @@ class MLXMultimodalLM:
         _msg_video_frame_counts: dict[int, int] = {}
         _msg_extra_audio: dict[int, list[str]] = {}
         all_video_frames: list[str] = []
-        all_audio_inputs: list[str] = []
         for msg_idx, vid_inputs in _msg_video_inputs.items():
             total_frames = 0
             has_explicit_audio = bool(_msg_audio_inputs.get(msg_idx))
@@ -2403,18 +2621,15 @@ class MLXMultimodalLM:
                 logger.info(f"Added {len(frames)} frames from video: {vid_input}")
             _msg_video_frame_counts[msg_idx] = total_frames
 
-        # Merge auto-extracted audio into the per-message audio map so the
-        # chat-template token-counting loop downstream sees the right count.
-        for msg_idx, extra in _msg_extra_audio.items():
-            _msg_audio_inputs.setdefault(msg_idx, []).extend(extra)
-
-        for aud_inputs in _msg_audio_inputs.values():
-            all_audio_inputs.extend(aud_inputs)
+        all_audio_inputs = _audio_inputs_in_message_order(
+            _msg_audio_inputs, _msg_extra_audio
+        )
 
         chat_messages = _build_mllm_chat_messages(
             messages,
             all_image_urls=all_image_urls,
             video_frame_counts=_msg_video_frame_counts,
+            video_audio_counts={k: len(v) for k, v in _msg_extra_audio.items()},
         )
 
         # Process images
@@ -2493,6 +2708,7 @@ class MLXMultimodalLM:
         cache_hit = False
 
         # Tokenize prompt for cache lookup
+        assert self.processor is not None
         tokenizer = (
             self.processor.tokenizer
             if hasattr(self.processor, "tokenizer")
@@ -2528,7 +2744,7 @@ class MLXMultimodalLM:
         start_time = time.time()
 
         # Create or reuse prompt cache for prefix caching speedup
-        prompt_cache = None
+        prompt_cache: list[Any] | None = None
         skip_prompt_processing = False
 
         if cache_hit and cache_entry and cache_entry.kv_cache:
@@ -2594,7 +2810,7 @@ class MLXMultimodalLM:
             all_images if all_images else None,
             audio=all_audio if all_audio else None,
             max_tokens=max_tokens,
-            temp=temperature,
+            temperature=temperature,
             verbose=False,
             prompt_cache=prompt_cache,
             skip_prompt_processing=skip_prompt_processing,
@@ -2730,7 +2946,7 @@ class MLXMultimodalLM:
 
         # Extract text and images from messages
         # Build chat_messages for multi-turn support WITH proper image tokens per message
-        all_image_urls = []  # Raw URLs/paths to process later
+        all_image_urls: list[str] = []  # Raw URLs/paths to process later
         chat_messages = []  # List of properly formatted messages for chat template
 
         # Pop params early so they don't leak into mlx_vlm.generate()
@@ -2753,30 +2969,28 @@ class MLXMultimodalLM:
         _msg_video_inputs = self._collect_video_inputs(messages)
         _msg_audio_inputs = self._collect_audio_inputs(messages)
 
-        # Use native video pipeline for supported models.
-        # NOTE: Native video yields a single chunk (not incremental streaming)
-        # because mlx_vlm.video_generate has no streaming API. The event loop
-        # is NOT blocked at the server level — SimpleEngine wraps this in
-        # asyncio.to_thread(). True token-level streaming requires upstream
-        # mlx-vlm support for video stream_generate.
+        # Use native video pipeline for supported models
         if self._video_native and _msg_video_inputs:
-            output = self._generate_native_video(
+            yield from self._stream_native_video(
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 video_fps=video_fps,
                 video_max_frames=video_max_frames,
                 tools=tools,
+                chat_template_kwargs={
+                    "enable_thinking": enable_thinking,
+                    **chat_template_kwargs,
+                },
+                stop=stop,
                 **kwargs,
             )
-            yield output
             return
 
         # Fallback: frames as images
         _msg_video_frame_counts: dict[int, int] = {}
         _msg_extra_audio: dict[int, list[str]] = {}
         all_video_frames: list[str] = []
-        all_audio_inputs: list[str] = []
         for msg_idx, vid_inputs in _msg_video_inputs.items():
             total_frames = 0
             has_explicit_audio = bool(_msg_audio_inputs.get(msg_idx))
@@ -2809,16 +3023,15 @@ class MLXMultimodalLM:
                 logger.info(f"Added {len(frames)} frames from video: {vid_input}")
             _msg_video_frame_counts[msg_idx] = total_frames
 
-        for msg_idx, extra in _msg_extra_audio.items():
-            _msg_audio_inputs.setdefault(msg_idx, []).extend(extra)
-
-        for aud_inputs in _msg_audio_inputs.values():
-            all_audio_inputs.extend(aud_inputs)
+        all_audio_inputs = _audio_inputs_in_message_order(
+            _msg_audio_inputs, _msg_extra_audio
+        )
 
         chat_messages = _build_mllm_chat_messages(
             messages,
             all_image_urls=all_image_urls,
             video_frame_counts=_msg_video_frame_counts,
+            video_audio_counts={k: len(v) for k, v in _msg_extra_audio.items()},
         )
 
         all_images = []

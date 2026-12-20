@@ -33,6 +33,8 @@ class AnthropicContentBlock(BaseModel):
     is_error: bool | None = None
     # image block
     source: dict | None = None
+    # thinking block (replayed by clients such as Claude Code)
+    thinking: str | None = None
 
 
 class AnthropicMessage(BaseModel):

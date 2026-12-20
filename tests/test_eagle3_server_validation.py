@@ -4,6 +4,7 @@
 import sys
 import types
 from importlib.machinery import ModuleSpec
+from importlib.util import find_spec
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +12,10 @@ import pytest
 
 def _install_mlx_stubs(monkeypatch) -> None:
     """Install the import-time MLX surface needed by the engine modules."""
+    # Engine modules retain their imports after monkeypatch restores sys.modules.
+    if find_spec("mlx") is not None and find_spec("mlx_lm") is not None:
+        return
+
     core = types.ModuleType("mlx.core")
     core.__spec__ = ModuleSpec("mlx.core", loader=None)
 

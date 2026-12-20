@@ -29,12 +29,32 @@ import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, NewType, Optional, Tuple
+from typing import Any, Dict, List, Literal, NewType, Optional, Tuple, TypedDict, Union
 
 logger = logging.getLogger(__name__)
 
 # Type alias for block hash (content-based hash for prefix caching)
 BlockHash = NewType("BlockHash", bytes)
+
+
+class BlockLayerMetadata(TypedDict):
+    state: Any
+    meta_state: object
+    class_ref: Optional[type]
+    class_name: Optional[str]
+
+
+class ConcatBlockLayerState(BlockLayerMetadata):
+    storage: Literal["concat"]
+    seq_axis: int
+
+
+class LatestBlockLayerState(BlockLayerMetadata):
+    storage: Literal["latest"]
+
+
+BlockLayerState = Union[ConcatBlockLayerState, LatestBlockLayerState]
+BlockCacheData = List[Optional[BlockLayerState]]
 
 
 def compute_block_hash(
@@ -112,8 +132,8 @@ class CacheBlock:
     is_null: bool = False
 
     # Actual tensor data for this block
-    # List of (keys, values) per layer, shape: (1, n_kv_heads, block_tokens, head_dim)
-    cache_data: Optional[List[Tuple[Any, Any]]] = None
+    # Normalized layer state envelopes, retaining None slots for absent layers
+    cache_data: Optional[BlockCacheData] = None
 
     # Metadata
     token_count: int = 0
@@ -613,23 +633,19 @@ class PagedCacheManager:
         Returns:
             True if block was evicted from cache
         """
-        if block.block_hash is None:
+        block.cache_data = None  # Free tensor memory
+        if block.block_hash is None and block.hash_value is None:
             return False
 
-        evicted = self.cached_block_hash_to_block.pop(block.block_hash, block.block_id)
+        if block.block_hash is not None:
+            self.cached_block_hash_to_block.pop(block.block_hash, block.block_id)
+        # Blocks stored by BlockAwarePrefixCache only have the legacy hash
+        if self.hash_to_block.get(block.hash_value or "") == block.block_id:
+            del self.hash_to_block[block.hash_value or ""]
 
-        if evicted:
-            # Also remove from legacy hash index
-            if block.hash_value and block.hash_value in self.hash_to_block:
-                if self.hash_to_block[block.hash_value] == block.block_id:
-                    del self.hash_to_block[block.hash_value]
-
-            block.reset_hash()
-            block.cache_data = None  # Free tensor memory
-            self.stats.evictions += 1
-            return True
-
-        return False
+        block.reset_hash()
+        self.stats.evictions += 1
+        return True
 
     def free_block(self, block_id: int) -> bool:
         """
@@ -870,17 +886,23 @@ class PagedCacheManager:
     # =========================================================================
 
     @staticmethod
-    def compute_block_hash(tokens: List[int]) -> str:
-        """Compute legacy string hash for a sequence of tokens."""
-        token_bytes = b"".join(t.to_bytes(4, "big") for t in tokens)
-        return hashlib.sha256(token_bytes).hexdigest()[:16]
+    def compute_block_hash(tokens: List[int], parent_hash: str = "") -> str:
+        """Compute legacy string hash for a sequence of tokens.
 
-    def find_cached_block(self, tokens: List[int]) -> Optional[CacheBlock]:
+        KV state depends on every earlier token, so blocks after the first one
+        must pass the hash of the block before them as ``parent_hash``.
+        """
+        token_bytes = b"".join(t.to_bytes(4, "big") for t in tokens)
+        return hashlib.sha256(parent_hash.encode() + token_bytes).hexdigest()[:16]
+
+    def find_cached_block(
+        self, tokens: List[int], parent_hash: str = ""
+    ) -> Optional[CacheBlock]:
         """
         Find a cached block matching the given tokens (legacy method).
         """
         with self._lock:
-            hash_value = self.compute_block_hash(tokens)
+            hash_value = self.compute_block_hash(tokens, parent_hash)
 
             if hash_value in self.hash_to_block:
                 block_id = self.hash_to_block[hash_value]
@@ -893,10 +915,12 @@ class PagedCacheManager:
             self.stats.cache_misses += 1
             return None
 
-    def register_block_hash(self, block: CacheBlock, tokens: List[int]) -> None:
+    def register_block_hash(
+        self, block: CacheBlock, tokens: List[int], parent_hash: str = ""
+    ) -> None:
         """Register a block's hash for deduplication (legacy method)."""
         with self._lock:
-            hash_value = self.compute_block_hash(tokens)
+            hash_value = self.compute_block_hash(tokens, parent_hash)
             block.hash_value = hash_value
             self.hash_to_block[hash_value] = block.block_id
 
@@ -958,12 +982,14 @@ class PagedCacheManager:
         with self._lock:
             shared_blocks = []
             remaining_tokens = tokens.copy()
+            parent_hash = ""
 
             while len(remaining_tokens) >= self.block_size:
                 chunk = remaining_tokens[: self.block_size]
-                cached_block = self.find_cached_block(chunk)
+                cached_block = self.find_cached_block(chunk, parent_hash)
 
                 if cached_block:
+                    parent_hash = self.compute_block_hash(chunk, parent_hash)
                     shared_blocks.append(cached_block.block_id)
                     remaining_tokens = remaining_tokens[self.block_size :]
                 else:

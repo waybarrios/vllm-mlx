@@ -8,6 +8,7 @@ performance when serving a single user at a time.
 
 import asyncio
 import contextvars
+import gc
 import hashlib
 import logging
 import os
@@ -18,7 +19,14 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from ..models.llm import MLXLanguageModel
+    from ..models.mllm import MLXMultimodalLM
+    from mlx_lm.models.cache import LRUPromptCache
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+    from mlx.nn import Module
 
 # Re-entrancy guard for SimpleEngine._track_request_stream so that
 # internal fallback paths inside _stream_chat_impl (which call back into
@@ -46,6 +54,7 @@ from .chat_template_safety import (
     build_system_prompt_cache_prefix,
     normalize_messages_for_chat_template,
 )
+from .drafter_capabilities import continuous_batching_capability
 from ..mlx_streams import (
     bind_generation_streams,
     restore_generation_streams,
@@ -116,11 +125,17 @@ def _sample_with_processors(
     return tok, logprobs
 
 
+def _thinking_enabled_by_env() -> bool:
+    """Default of the text route of multimodal models."""
+    value = os.environ.get("VLLM_MLX_ENABLE_THINKING", "true")
+    return value.lower() in ("true", "1", "yes")
+
+
 def _processors_can_retire(processors: list[Any] | None) -> bool:
     """True when any processor advertises a retire-to-content transition."""
     if os.getenv("VLLM_MLX_ENABLE_THINKING_RETIREMENT_RESUME") != "1":
         return False
-    return bool(processors) and any(
+    return processors is not None and any(
         isinstance(getattr(p, "is_retired", None), bool) for p in processors
     )
 
@@ -129,9 +144,16 @@ def _processors_retired(processors: list[Any] | None) -> bool:
     """True when any retire-capable processor has entered its retired state."""
     if os.getenv("VLLM_MLX_ENABLE_THINKING_RETIREMENT_RESUME") != "1":
         return False
-    return bool(processors) and any(
+    return processors is not None and any(
         getattr(p, "is_retired", False) is True for p in processors
     )
+
+
+def _mllm_chunk_completion_tokens(chunk: object, chunk_count: int) -> int:
+    reported = getattr(chunk, "completion_tokens", None)
+    if type(reported) is int:
+        return reported
+    return chunk_count
 
 
 # Sentinel for "the generation iterator is exhausted", pulled across the
@@ -173,12 +195,15 @@ class SimpleEngine(BaseEngine):
         prefix_trie_cache_size: int = 32,
         prefix_trie_cache_memory_mb: int | None = None,
         default_mllm_draft: bool = False,
+        model_path: str | None = None,
     ):
         """
         Initialize the simple engine.
 
         Args:
-            model_name: HuggingFace model name or local path
+            model_name: HuggingFace model name or local path. This is the
+                model's identity: name-based defaults (thinking, Qwen3 EOS)
+                key on it.
             trust_remote_code: Whether to trust remote code
             enable_cache: Enable VLM cache for multimodal models
             force_mllm: Force loading as MLLM even if not auto-detected
@@ -200,12 +225,16 @@ class SimpleEngine(BaseEngine):
             prefix_trie_cache_memory_mb: Optional prompt-cache trie memory cap in MB
             default_mllm_draft: Enable the configured assistant drafter unless a
                 request explicitly sets ``mllm_draft`` to false.
+            model_path: Already-resolved local snapshot to load ``model_name``
+                from. Used only for loading and config.json inspection, never
+                for name heuristics. Defaults to ``model_name``.
         """
         self._model_name = model_name
+        self._model_path = model_path or model_name
         self._created_at = time.time()
         self._trust_remote_code = trust_remote_code
         self._enable_cache = enable_cache
-        self._is_mllm = force_mllm or is_mllm_model(model_name)
+        self._is_mllm = force_mllm or is_mllm_model(self._model_path)
         self._mtp = mtp
         self._mtp_num_draft_tokens = mtp_num_draft_tokens
         self._prefill_step_size = prefill_step_size
@@ -235,7 +264,7 @@ class SimpleEngine(BaseEngine):
         self._prefix_trie_cache_enabled = prefix_trie_cache
         self._prefix_trie_cache_size = max(1, prefix_trie_cache_size)
         self._prefix_trie_cache_memory_mb = prefix_trie_cache_memory_mb
-        self._prefix_trie_cache = None
+        self._prefix_trie_cache: "LRUPromptCache | None" = None
         self._prefix_trie_cache_lock = threading.Lock()
         self._prefix_trie_cache_stats = {
             "lookups": 0,
@@ -250,17 +279,17 @@ class SimpleEngine(BaseEngine):
         # KV cache size limit
         self._max_kv_size = max_kv_size
 
-        self._model = None
+        self._model: "MLXLanguageModel | MLXMultimodalLM | None" = None
         self._loaded = False
 
         # Per-request routing state (MLLM+MTP mode)
         self._text_model = None
-        self._text_tokenizer = None
+        self._text_tokenizer: Any | None = None
         self._text_model_init_lock = asyncio.Lock()
         self._text_model_initialization_attempted = False
 
         # SpecPrefill draft model (loaded at start if enabled)
-        self._draft_model = None
+        self._draft_model: "Module | None" = None
 
         # Lock to serialize MLX operations (prevents Metal command buffer conflicts)
         self._generation_lock = asyncio.Lock()
@@ -506,7 +535,18 @@ class SimpleEngine(BaseEngine):
             return cache_type in {"KVCache", "ArraysCache"}
 
     @classmethod
-    def _probe_system_kv_cache_support(cls, model: Any, route: str) -> bool:
+    def _probe_system_kv_cache_support(
+        cls, model: Any, route: str, max_kv_size: int | None = None
+    ) -> bool:
+        if max_kv_size:
+            # Models with their own make_cache ignore max_kv_size, so their
+            # snapshots would keep a whole prefix beyond the configured bound.
+            logger.info(
+                "System KV cache snapshot disabled (%s): max_kv_size=%d is set",
+                route,
+                max_kv_size,
+            )
+            return False
         try:
             from mlx_lm.models.cache import make_prompt_cache
 
@@ -637,7 +677,8 @@ class SimpleEngine(BaseEngine):
             prompt_cache = getattr(entry, "prompt_cache", None)
             if prompt_cache is None:
                 return None
-            return can_trim_prompt_cache(prompt_cache)
+            trimmable: bool = can_trim_prompt_cache(prompt_cache)
+            return trimmable
 
         exact = getattr(result, "exact", None)
         if exact is not None:
@@ -701,8 +742,9 @@ class SimpleEngine(BaseEngine):
         if not self._loaded or self._model is None:
             return None
         if self._is_mllm:
-            return getattr(self._model, "processor", None)
-        return self._model.tokenizer
+            processor = getattr(self._model, "processor", None)
+            return getattr(processor, "tokenizer", processor)
+        return getattr(self._model, "tokenizer")
 
     def _generation_lock_holder_summary(self) -> str:
         if not self._active_requests:
@@ -776,7 +818,7 @@ class SimpleEngine(BaseEngine):
             from ..models.mllm import MLXMultimodalLM
 
             self._model = MLXMultimodalLM(
-                self._model_name,
+                self._model_path,
                 trust_remote_code=self._trust_remote_code,
                 enable_cache=self._enable_cache,
                 max_kv_size=self._max_kv_size,
@@ -789,10 +831,12 @@ class SimpleEngine(BaseEngine):
             from ..models.llm import MLXLanguageModel
 
             self._model = MLXLanguageModel(
-                self._model_name,
+                self._model_path,
+                model_id=self._model_name,
                 trust_remote_code=self._trust_remote_code,
                 mtp=self._mtp,
                 mtp_num_draft_tokens=self._mtp_num_draft_tokens,
+                max_kv_size=self._max_kv_size,
             )
 
         self._model.load()
@@ -857,8 +901,10 @@ class SimpleEngine(BaseEngine):
                 try:
                     from mlx_lm import load as mlx_lm_load
 
-                    self._draft_model, _ = mlx_lm_load(
-                        self._specprefill_draft_model_path
+                    # No return_config request means the result is a pair.
+                    self._draft_model, _ = cast(
+                        "tuple[Module, TokenizerWrapper]",
+                        mlx_lm_load(self._specprefill_draft_model_path),
                     )
                     logger.info(
                         "SpecPrefill: draft model loaded (%s), threshold=%d, keep=%.0f%%",
@@ -976,6 +1022,11 @@ class SimpleEngine(BaseEngine):
                 executor.shutdown(wait=False, cancel_futures=True)
                 if pre_bind is not None:
                     restore_generation_streams(pre_bind)
+        # mlx-vlm's processor loader points tokenizer.stopping_criteria back
+        # at the tokenizer, so dropping _model above frees nothing until a
+        # cyclic GC pass, which an idle server may not run for a long time.
+        # Collect now, then hand the freed buffers back to the OS.
+        gc.collect()
         mx.clear_cache()
         logger.info("SimpleEngine stopped")
 
@@ -987,13 +1038,13 @@ class SimpleEngine(BaseEngine):
 
     def _initialize_text_model(self) -> None:
         """Build the optional text-only MLLM route from already-loaded weights."""
-        self._text_model_initialization_attempted = True
+        assert self._model is not None
         try:
             from ..text_model_from_vlm import build_text_model
 
             self._text_model = build_text_model(
                 self._model.model,
-                self._model_name,
+                self._model_path,
                 enable_mtp=self._mtp,
             )
 
@@ -1001,10 +1052,12 @@ class SimpleEngine(BaseEngine):
                 self._text_tokenizer = None
                 return
 
-            self._text_tokenizer = self._model.get_tokenizer()
+            self._text_tokenizer = getattr(self._model, "get_tokenizer")()
+            assert self._text_tokenizer is not None
             self._supports_system_kv_cache = self._probe_system_kv_cache_support(
                 self._text_model,
                 "mllm_text",
+                self._max_kv_size or None,
             )
 
             # Apply Qwen3.5 eos_token fix (matches MLXLanguageModel.load).
@@ -1014,35 +1067,25 @@ class SimpleEngine(BaseEngine):
                     self._text_tokenizer.convert_tokens_to_ids("<|im_end|>")
                 )
 
-            # Probe the derived TextModel's prompt cache for snapshot-safety.
-            # Probe args match _stream_generate_text's cache construction so a
-            # bounded-KV route cannot be misclassified as snapshot-safe.
-            try:
-                from mlx_lm.models.cache import KVCache, make_prompt_cache
+            # Wrap with the full EOS set (tokenizer attrs + config.json +
+            # generation_config.json). Passing the raw HF tokenizer to
+            # mlx_lm.stream_generate makes it wrap with
+            # eos_token_ids={tokenizer.eos_token_id}, dropping turn terminators
+            # declared only in the config EOS list (Gemma 4's <turn|>=106,
+            # <|tool_response>=50) — the model then generates straight through
+            # end-of-turn until max_tokens. The hard-coded Qwen3.5 patch above
+            # is this same bug, fixed per-model. Mirrors MLLMScheduler
+            # stop-token handling on the batched path.
+            from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-                probe_cache = make_prompt_cache(
-                    self._text_model, max_kv_size=self._max_kv_size or None
-                )
-                self._supports_system_kv_cache = bool(probe_cache) and all(
-                    isinstance(cache, KVCache) for cache in probe_cache
-                )
-                if not self._supports_system_kv_cache:
-                    cache_types = sorted(
-                        {type(cache).__name__ for cache in probe_cache}
-                    )
-                    logger.info(
-                        "System KV cache snapshot disabled for MLLM text routing: "
-                        "TextModel returned non-KVCache entries (%s); "
-                        "_stream_generate_text will use the uncached path",
-                        cache_types,
-                    )
-            except Exception as e:
-                logger.debug(
-                    "MLLM TextModel KV cache support probe failed (%s); "
-                    "disabling snapshot path",
-                    e,
-                )
-                self._supports_system_kv_cache = False
+            from ..utils.tokenizer import collect_eos_token_ids
+
+            eos_ids = collect_eos_token_ids(self._text_tokenizer)
+            self._text_tokenizer = TokenizerWrapper(
+                self._text_tokenizer,
+                eos_token_ids=eos_ids or None,
+            )
+            logger.info("Text route stop tokens: %s", sorted(eos_ids))
 
             has_mtp = (
                 hasattr(self._text_model, "mtp") and self._text_model.mtp is not None
@@ -1056,6 +1099,10 @@ class SimpleEngine(BaseEngine):
             logger.error("MLLM text routing setup failed: %s", e)
             self._text_model = None
             self._text_tokenizer = None
+        finally:
+            # Set last, so the reasoning probe reads a pending build as the
+            # text route, where the request that started it will go.
+            self._text_model_initialization_attempted = True
 
     async def _ensure_text_model_for_request(
         self, *, mllm_draft_requested: bool
@@ -1065,13 +1112,14 @@ class SimpleEngine(BaseEngine):
             not self._is_mllm
             or mllm_draft_requested
             or self._mllm_draft_model_path is None
-            or self._text_model is not None
-            or self._text_model_initialization_attempted
         ):
             return
 
+        # Check under the lock: both fields are set before the route is ready.
         async with self._text_model_init_lock:
-            if not self._text_model_initialization_attempted:
+            if self._text_model is None and (
+                not self._text_model_initialization_attempted
+            ):
                 await self._run_blocking_serialized(self._initialize_text_model)
 
     async def _run_blocking_serialized(
@@ -1349,6 +1397,7 @@ class SimpleEngine(BaseEngine):
         """
         if not self._loaded:
             await self.start()
+        assert self._model is not None
 
         # Per-request specprefill overrides (from extra_body)
         specprefill_override = kwargs.pop("specprefill", None)
@@ -1363,7 +1412,7 @@ class SimpleEngine(BaseEngine):
                 use_specprefill = False
 
             if use_specprefill:
-                tokenizer = self._model.tokenizer
+                tokenizer = getattr(self._model, "tokenizer")
                 add_special = tokenizer.bos_token is None or not prompt.startswith(
                     tokenizer.bos_token
                 )
@@ -1438,6 +1487,7 @@ class SimpleEngine(BaseEngine):
             async with self._generation_worker_in_use():
                 try:
                     accumulated_text = ""
+                    token_ids: list[int] = []
                     prompt_tokens = 0
                     completion_tokens = 0
                     finished = False
@@ -1479,6 +1529,8 @@ class SimpleEngine(BaseEngine):
                             )
                         new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
                         accumulated_text += new_text
+                        if getattr(chunk, "token", None) is not None:
+                            token_ids.append(chunk.token)
 
                         finished = (
                             getattr(chunk, "finished", False)
@@ -1494,9 +1546,12 @@ class SimpleEngine(BaseEngine):
                                     else "stop"
                                 )
 
+                        # Only the final chunk carries the token IDs, so the
+                        # list is copied once rather than on every token.
                         yield GenerationOutput(
                             text=accumulated_text,
                             new_text=new_text,
+                            tokens=list(token_ids) if finished else [],
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                             finished=finished,
@@ -1508,7 +1563,8 @@ class SimpleEngine(BaseEngine):
 
                     if not finished:
                         if prompt_tokens == 0 and self._model is not None:
-                            prompt_tokens = len(self._model.tokenizer.encode(prompt))
+                            tokenizer = getattr(self._model, "tokenizer")
+                            prompt_tokens = len(tokenizer.encode(prompt))
                         if request_id in self._active_requests:
                             self._active_requests[request_id].update(
                                 {
@@ -1520,6 +1576,7 @@ class SimpleEngine(BaseEngine):
                         yield GenerationOutput(
                             text=accumulated_text,
                             new_text="",
+                            tokens=list(token_ids),
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                             finished=True,
@@ -1605,80 +1662,113 @@ class SimpleEngine(BaseEngine):
                 mtp_accepted=final_output.mtp_accepted,
             )
 
-        # mlx-lm non-streaming chat with tools can stall indefinitely on some
-        # local models, while the streaming path completes normally. Reuse the
-        # streaming implementation and aggregate its final state so both chat
-        # APIs share the same tool-capable execution path.
-        if tools and not self._is_mllm:
-            return await aggregate_stream_chat()
+        # Always aggregate the streaming path. The blocking model.chat() call
+        # only returns after the whole completion, so it cannot be cancelled:
+        # a client disconnect would leave it decoding until max_tokens while
+        # holding the serialized generation lock.
+        return await aggregate_stream_chat()
 
-        # Request-local logits processors (response_format / constrained JSON)
-        # need token-boundary progress and cancellation.  The blocking
-        # model.chat() call below only returns after the whole completion, so a
-        # slow constrained decode can look like a no-progress non-stream wedge
-        # and hold the serialized generation lock until max_tokens/timeout.
-        if kwargs.get("logits_processors") and not self._is_mllm:
-            return await aggregate_stream_chat()
+    def _apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        enable_thinking: bool | None = None,
+    ) -> str:
+        """Render a textual prompt for the server's reasoning probe."""
+        probe_kwargs = dict(chat_template_kwargs or {})
+        # The probe inspects text even when generation consumes token IDs.
+        probe_kwargs.pop("tokenize", None)
+        prompt, _, _ = self._render_chat_prompt(
+            messages, tools, probe_kwargs, enable_thinking
+        )
+        return prompt
 
-        # Text-only requests on MLLM models should always aggregate the
-        # streaming path for non-streaming chat. This keeps one execution seam
-        # and avoids mlx_vlm non-stream thread/stream ownership mismatches.
-        if self._is_mllm and not has_media_content(messages):
-            return await aggregate_stream_chat()
-
-        # Convert tools for template if provided
-        template_tools = convert_tools_for_template(tools) if tools else None
-
-        if self._is_mllm:
-            if chat_template_kwargs:
-                kwargs["chat_template_kwargs"] = chat_template_kwargs
-            output = await self._run_blocking_serialized(
-                self._model.chat,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                tools=template_tools,
-                **kwargs,
-            )
-            text = clean_output_text(output.text)
-            return GenerationOutput(
-                text=text,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                finish_reason=output.finish_reason,
-                mtp_drafts=getattr(output, "mtp_drafts", 0),
-                mtp_accepted=getattr(output, "mtp_accepted", 0),
-            )
-        else:
-            output = await self._run_blocking_serialized(
-                self._model.chat,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                tools=template_tools,
-                chat_template_kwargs=chat_template_kwargs,
-                **kwargs,
-            )
-            text = clean_output_text(output.text)
-            # Preserve upstream prompt accounting while routing the blocking
-            # chat call through the cancellation-safe serialized runner.
-            tokenizer = self._model.tokenizer
+    def _render_chat_prompt(
+        self,
+        messages: list[dict[str, Any]],
+        template_tools: list[dict] | None,
+        chat_template_kwargs: dict[str, Any],
+        enable_thinking: bool | None,
+    ) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]] | None]:
+        """Return the prompt, template kwargs and normalized messages."""
+        assert self._model is not None
+        # Multimodal models keep the tokenizer inside their processor.
+        tokenizer = (
+            self.tokenizer if self._is_mllm else getattr(self._model, "tokenizer")
+        )
+        template_kwargs: dict[str, Any] | None = None
+        safe_messages = None
+        if hasattr(tokenizer, "apply_chat_template"):
+            # Per-request enable_thinking override; default: True unless coder model.
+            if enable_thinking is None:
+                text_route = (
+                    self._is_mllm
+                    and self._should_route_text_through_text_model(
+                        mllm_draft_requested=self._default_mllm_draft
+                    )
+                    # With a draft model, the first request builds the text model.
+                    # Read the flag first: the build sets it after the model.
+                    and (
+                        not self._text_model_initialization_attempted
+                        or self._text_model is not None
+                    )
+                )
+                enable_thinking = (
+                    _thinking_enabled_by_env()
+                    if text_route
+                    else "coder" not in self._model_name.lower()
+                )
             template_kwargs = {
-                "tokenize": True,
+                "tokenize": False,
                 "add_generation_prompt": True,
+                "enable_thinking": enable_thinking,
             }
+            if chat_template_kwargs:
+                template_kwargs.update(chat_template_kwargs)
             if template_tools:
                 template_kwargs["tools"] = template_tools
-            prompt_ids = tokenizer.apply_chat_template(messages, **template_kwargs)
-            prompt_token_count = len(prompt_ids)
-            return GenerationOutput(
-                text=text,
-                tokens=output.tokens,
-                prompt_tokens=prompt_token_count,
-                completion_tokens=len(output.tokens),
-                finish_reason=output.finish_reason,
-            )
+            safe_messages = normalize_messages_for_chat_template(messages)
+
+            if getattr(self, "use_harmony_rendering", False):
+                # GPT-OSS / harmony-format models: render via openai-harmony
+                # instead of the Jinja chat_template. Bypasses the
+                # ``extract_multimodal_content`` text-flattening upstream
+                # (which drops structural ``tool_calls`` for non-native
+                # parsers) and uses OpenAI's canonical renderer. See #568.
+                from ..utils.harmony_render import (
+                    render_messages as _harmony_render_messages,
+                )
+
+                _reasoning_effort = None
+                if chat_template_kwargs:
+                    _reasoning_effort = chat_template_kwargs.get("reasoning_effort")
+                prompt = _harmony_render_messages(
+                    safe_messages,
+                    tools=template_tools,
+                    reasoning_effort=_reasoning_effort,
+                )
+            else:
+                try:
+                    prompt = tokenizer.apply_chat_template(
+                        safe_messages, **template_kwargs
+                    )
+                except TypeError:
+                    # Some templates don't support all kwargs
+                    for key in [
+                        "tools",
+                        "enable_thinking",
+                        *chat_template_kwargs.keys(),
+                    ]:
+                        if key in template_kwargs:
+                            del template_kwargs[key]
+                    prompt = tokenizer.apply_chat_template(
+                        safe_messages, **template_kwargs
+                    )
+        else:
+            prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+            prompt += "\nassistant:"
+        return prompt, template_kwargs, safe_messages
 
     async def stream_chat(
         self,
@@ -1738,6 +1828,7 @@ class SimpleEngine(BaseEngine):
         """
         if not self._loaded:
             await self.start()
+        assert self._model is not None
 
         chat_template_kwargs = dict(kwargs.pop("chat_template_kwargs", {}) or {})
         mllm_draft_requested = bool(kwargs.pop("mllm_draft", self._default_mllm_draft))
@@ -1780,6 +1871,7 @@ class SimpleEngine(BaseEngine):
 
         def mllm_call_kwargs() -> dict:
             local_kwargs = dict(kwargs)
+            local_kwargs["top_p"] = top_p
             if chat_template_kwargs:
                 local_kwargs["chat_template_kwargs"] = chat_template_kwargs
             local_kwargs["mllm_draft"] = mllm_draft_requested
@@ -1795,193 +1887,102 @@ class SimpleEngine(BaseEngine):
             # (e.g. OpenCode sends title + main request simultaneously).
             accumulated_text = ""
             token_count = 0
+            completion_tokens = 0
             request_id = str(kwargs.pop("request_id", "") or f"simple-{id(messages):x}")
-            native_video_request = bool(
-                getattr(self._model, "_video_native", False) is True
-                and self._model._collect_video_inputs(messages)
-            )
 
-            if not native_video_request:
-                # Incremental mlx_vlm streams must stay on the model-owner
-                # thread. Moving them through to_thread can raise a
-                # Stream(gpu, N) ownership mismatch.
-                local_kwargs = mllm_call_kwargs()
+            # Incremental mlx_vlm streams must stay on the model-owner
+            # thread. Moving them through to_thread can raise a
+            # Stream(gpu, N) ownership mismatch.
+            local_kwargs = mllm_call_kwargs()
 
-                # Same thread rule as the text route: the MLLM model was loaded
-                # on the generation worker, so stream_chat has to be pumped
-                # there too. Running it on the event loop thread and rebinding
-                # the module-level stream cannot work, because the model
-                # buffers already carry the stream they were built on.
-                worker = self._generation_worker()
-                iterator = None
+            # Same thread rule as the text route: the MLLM model was loaded
+            # on the generation worker, so stream_chat has to be pumped
+            # there too. Running it on the event loop thread and rebinding
+            # the module-level stream cannot work, because the model
+            # buffers already carry the stream they were built on.
+            worker = self._generation_worker()
+            iterator = None
 
-                def _next_chat_chunk():
-                    self._bind_generation_streams_once()
-                    try:
-                        return next(iterator)
-                    except StopIteration:
-                        return _STREAM_DONE
+            def _next_chat_chunk():
+                self._bind_generation_streams_once()
+                try:
+                    return next(iterator)
+                except StopIteration:
+                    return _STREAM_DONE
 
-                async with (
-                    self._acquire_generation_slot(request_id),
-                    self._generation_worker_in_use(),
-                ):
-                    iterator = self._model.stream_chat(
-                        messages=messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        tools=template_tools,
-                        **local_kwargs,
-                    )
-                    try:
-                        while True:
-                            if not self._generation_worker_is_live(worker):
-                                # stop() ran; close the response out instead of
-                                # submitting to a dead executor mid-stream.
-                                yield GenerationOutput(
-                                    text=accumulated_text,
-                                    new_text="",
-                                    prompt_tokens=0,
-                                    completion_tokens=token_count,
-                                    finished=True,
-                                    finish_reason="abort",
-                                )
-                                break
-                            chunk = await self._submit_to_generation_worker(
-                                worker, _next_chat_chunk
-                            )
-                            if chunk is _STREAM_DONE:
-                                break
-
-                            token_count += 1
-                            new_text = (
-                                chunk.text if hasattr(chunk, "text") else str(chunk)
-                            )
-                            accumulated_text += new_text
-
-                            finished = chunk.finish_reason is not None
-
+            async with (
+                self._acquire_generation_slot(request_id),
+                self._generation_worker_in_use(),
+            ):
+                iterator = getattr(self._model, "stream_chat")(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    tools=template_tools,
+                    **local_kwargs,
+                )
+                try:
+                    while True:
+                        if not self._generation_worker_is_live(worker):
+                            # stop() ran; close the response out instead of
+                            # submitting to a dead executor mid-stream.
                             yield GenerationOutput(
                                 text=accumulated_text,
-                                new_text=new_text,
-                                prompt_tokens=getattr(chunk, "prompt_tokens", 0),
-                                completion_tokens=token_count,
-                                finished=finished,
-                                finish_reason=(
-                                    chunk.finish_reason if finished else None
-                                ),
-                                mtp_drafts=getattr(chunk, "mtp_drafts", 0),
-                                mtp_accepted=getattr(chunk, "mtp_accepted", 0),
+                                new_text="",
+                                prompt_tokens=0,
+                                completion_tokens=completion_tokens,
+                                finished=True,
+                                finish_reason="abort",
                             )
+                            break
+                        chunk = await self._submit_to_generation_worker(
+                            worker, _next_chat_chunk
+                        )
+                        if chunk is _STREAM_DONE:
+                            break
 
-                            if finished:
-                                break
-                    finally:
-                        try:
-                            await self._submit_to_generation_worker(
-                                worker, iterator.close, during_shutdown=True
-                            )
-                        except EngineStopped:
-                            logger.debug(
-                                "stream_chat close skipped: worker already down"
-                            )
-                        except Exception:
-                            logger.warning("stream_chat close failed", exc_info=True)
-                return
+                        token_count += 1
+                        completion_tokens = _mllm_chunk_completion_tokens(
+                            chunk, token_count
+                        )
+                        new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
+                        accumulated_text += new_text
 
-            # mlx_vlm's native-video path is non-streaming and performs
-            # blocking preprocessing and generation. Keep it off the event
-            # loop while preserving serialized admission.
-            def run_native_video():
-                local_kwargs = mllm_call_kwargs()
-                return list(
-                    self._model.stream_chat(
-                        messages=messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        tools=template_tools,
-                        **local_kwargs,
-                    )
-                )
+                        finished = chunk.finish_reason is not None
 
-            chunks = await self._run_blocking_serialized(
-                run_native_video,
-                request_id=request_id,
-            )
-            for chunk in chunks:
-                token_count += 1
-                new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
-                accumulated_text += new_text
-                finished = chunk.finish_reason is not None
-                yield GenerationOutput(
-                    text=accumulated_text,
-                    new_text=new_text,
-                    prompt_tokens=getattr(chunk, "prompt_tokens", 0),
-                    completion_tokens=token_count,
-                    finished=finished,
-                    finish_reason=chunk.finish_reason if finished else None,
-                    mtp_drafts=getattr(chunk, "mtp_drafts", 0),
-                    mtp_accepted=getattr(chunk, "mtp_accepted", 0),
-                )
+                        yield GenerationOutput(
+                            text=accumulated_text,
+                            new_text=new_text,
+                            prompt_tokens=getattr(chunk, "prompt_tokens", 0),
+                            completion_tokens=completion_tokens,
+                            finished=finished,
+                            finish_reason=(chunk.finish_reason if finished else None),
+                            mtp_drafts=getattr(chunk, "mtp_drafts", 0),
+                            mtp_accepted=getattr(chunk, "mtp_accepted", 0),
+                        )
+
+                        if finished:
+                            break
+                finally:
+                    try:
+                        await self._submit_to_generation_worker(
+                            worker, iterator.close, during_shutdown=True
+                        )
+                    except EngineStopped:
+                        logger.debug("stream_chat close skipped: worker already down")
+                    except Exception:
+                        logger.warning("stream_chat close failed", exc_info=True)
             return
 
         # For LLM, apply chat template and stream
-        tokenizer = self._model.tokenizer
-        safe_messages: list[dict[str, Any]] | None = None
-        if hasattr(tokenizer, "apply_chat_template"):
-            # Per-request enable_thinking override; default: True unless coder model.
-            enable_thinking = kwargs.pop("enable_thinking", None)
-            if enable_thinking is None:
-                enable_thinking = "coder" not in self._model_name.lower()
-            template_kwargs = {
-                "tokenize": False,
-                "add_generation_prompt": True,
-                "enable_thinking": enable_thinking,
-            }
-            if chat_template_kwargs:
-                template_kwargs.update(chat_template_kwargs)
-            if template_tools:
-                template_kwargs["tools"] = template_tools
-            safe_messages = normalize_messages_for_chat_template(messages)
-
-            if getattr(self, "use_harmony_rendering", False):
-                # GPT-OSS / harmony-format models: render via openai-harmony
-                # instead of the Jinja chat_template. Bypasses the
-                # ``extract_multimodal_content`` text-flattening upstream
-                # (which drops structural ``tool_calls`` for non-native
-                # parsers) and uses OpenAI's canonical renderer. See #568.
-                from ..utils.harmony_render import (
-                    render_messages as _harmony_render_messages,
-                )
-
-                _reasoning_effort = None
-                if chat_template_kwargs:
-                    _reasoning_effort = chat_template_kwargs.get("reasoning_effort")
-                prompt = _harmony_render_messages(
-                    safe_messages,
-                    tools=template_tools,
-                    reasoning_effort=_reasoning_effort,
-                )
-            else:
-                try:
-                    prompt = tokenizer.apply_chat_template(
-                        safe_messages, **template_kwargs
-                    )
-                except TypeError:
-                    # Some templates don't support all kwargs
-                    for key in [
-                        "tools",
-                        "enable_thinking",
-                        *chat_template_kwargs.keys(),
-                    ]:
-                        if key in template_kwargs:
-                            del template_kwargs[key]
-                    prompt = tokenizer.apply_chat_template(
-                        safe_messages, **template_kwargs
-                    )
-        else:
-            prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
-            prompt += "\nassistant:"
+        assert self._model is not None
+        tokenizer = getattr(self._model, "tokenizer")
+        prompt, template_kwargs, safe_messages = self._render_chat_prompt(
+            messages,
+            template_tools,
+            chat_template_kwargs,
+            kwargs.pop("enable_thinking", None),
+        )
 
         # --- System-prompt KV caching on the pure-LLM stream_chat path ---
         # Mirrors the cache in _stream_generate_text. Locates the system prefix
@@ -2107,7 +2108,7 @@ class SimpleEngine(BaseEngine):
             system_prefix_text = build_system_prompt_cache_prefix(
                 tokenizer,
                 messages,
-                template_kwargs=template_kwargs,
+                template_kwargs=template_kwargs or {},
                 normalized_messages=safe_messages,
             )
 
@@ -2181,7 +2182,9 @@ class SimpleEngine(BaseEngine):
                 from mlx_lm.models.cache import make_prompt_cache
                 from mlx_lm.sample_utils import make_sampler
 
+                assert self._model is not None
                 model = self._model.model
+                assert model is not None
                 sampler = make_sampler(temp=temperature, top_p=top_p)
 
                 cache_key = list(full_tokens_list or [])
@@ -2233,10 +2236,12 @@ class SimpleEngine(BaseEngine):
                     self._restore_prompt_cache(bc, local_hit_snapshot)
                     # Bump LRU position. Safe to mutate here because the
                     # worker is serialized under ``_generation_lock``.
-                    if system_hash in self._system_kv_cache:
+                    if system_hash is not None and system_hash in self._system_kv_cache:
                         self._system_kv_cache.move_to_end(system_hash)
                     self._system_kv_cache_stats["hits"] += 1
                 elif kv_cache_eligible:
+                    assert system_hash is not None
+                    assert system_tokens is not None
                     bc = make_prompt_cache(model)
                     sys_arr = mx.array(system_tokens)
                     step = self._prefill_step_size
@@ -2295,6 +2300,7 @@ class SimpleEngine(BaseEngine):
                     if prefix_trie_hit
                     else suffix_tokens if kv_cache_eligible else cache_key
                 )
+                assert prompt_tokens_for_decode is not None
                 prompt_arr = mx.array(prompt_tokens_for_decode)
                 for resp in mlx_stream_generate(
                     model,
@@ -2333,6 +2339,7 @@ class SimpleEngine(BaseEngine):
             producer_task = asyncio.create_task(_produce_responses())
 
             accumulated_text = ""
+            token_ids: list[int] = []
             token_count = 0
             finished = False
             cache_path_failed_before_first_token = False
@@ -2358,6 +2365,8 @@ class SimpleEngine(BaseEngine):
                     token_count += 1
                     new_text = resp.text if hasattr(resp, "text") else str(resp)
                     accumulated_text += new_text
+                    if getattr(resp, "token", None) is not None:
+                        token_ids.append(resp.token)
                     finish_reason = getattr(resp, "finish_reason", None)
                     finished = finish_reason is not None or token_count >= max_tokens
                     if finish_reason is None and finished:
@@ -2366,6 +2375,7 @@ class SimpleEngine(BaseEngine):
                     yield GenerationOutput(
                         text=accumulated_text,
                         new_text=new_text,
+                        tokens=list(token_ids) if finished else [],
                         prompt_tokens=full_token_count,
                         completion_tokens=token_count,
                         finished=finished,
@@ -2375,7 +2385,11 @@ class SimpleEngine(BaseEngine):
                         break
             finally:
                 if not producer_task.done():
-                    abort_event.set()
+                    # The terminal chunk can arrive before the worker stores
+                    # the completed prefix. Let normal completion finish;
+                    # only an incomplete stream should abort the producer.
+                    if not finished:
+                        abort_event.set()
                     try:
                         await producer_task
                     except BaseException:
@@ -2430,8 +2444,10 @@ class SimpleEngine(BaseEngine):
         """
         from threading import Event
 
+        assert self._model is not None
         model = self._model.model
-        tokenizer = self._model.tokenizer
+        assert self._model is not None
+        tokenizer = getattr(self._model, "tokenizer")
         n_tokens = len(tokens)
         cancel_requested = Event()
 
@@ -2460,6 +2476,7 @@ class SimpleEngine(BaseEngine):
             from mlx_lm.models.cache import make_prompt_cache
             from mlx_lm.sample_utils import make_sampler
 
+            from ..models.llm import make_bounded_prompt_cache
             from ..specprefill import (
                 cleanup_rope,
                 score_tokens,
@@ -2467,7 +2484,11 @@ class SimpleEngine(BaseEngine):
                 sparse_prefill,
             )
 
-            cache = make_prompt_cache(model, max_kv_size=self._max_kv_size or None)
+            cache = (
+                make_bounded_prompt_cache(model, self._max_kv_size)
+                if self._max_kv_size
+                else make_prompt_cache(model)
+            )
 
             try:
                 # Phase 1: Score with draft model
@@ -2635,7 +2656,6 @@ class SimpleEngine(BaseEngine):
         system prompt restore the snapshot and only prefill the suffix tokens.
         """
         import hashlib
-        import os
 
         import mlx.core as mx
         from mlx_lm import stream_generate as mlx_stream_generate
@@ -2659,10 +2679,10 @@ class SimpleEngine(BaseEngine):
         # Per-request enable_thinking override; fall back to env var / default True.
         enable_thinking = kwargs.pop("enable_thinking", None)
         if enable_thinking is None:
-            enable_thinking_env = os.environ.get("VLLM_MLX_ENABLE_THINKING", "true")
-            enable_thinking = enable_thinking_env.lower() in ("true", "1", "yes")
+            enable_thinking = _thinking_enabled_by_env()
 
         # Apply chat template for full prompt
+        assert self._text_tokenizer is not None
         template_kwargs = {
             "tokenize": False,
             "add_generation_prompt": True,
@@ -2706,11 +2726,9 @@ class SimpleEngine(BaseEngine):
         prompt_to_send = full_prompt  # Default: send full prompt text
         cache_hit = False
         system_token_count = 0
-        full_token_count = 0
         system_hash = None
         system_tokens = None
         suffix_tokens = None
-        full_tokens_list = None
         cache_blocking_controls = []
         if not self._supports_system_kv_cache:
             cache_blocking_controls.append("non_kv_cache_class")
@@ -2721,6 +2739,18 @@ class SimpleEngine(BaseEngine):
                 "uncached path",
                 cache_blocking_controls,
             )
+
+        # Tokenize the full prompt up front so usage.prompt_tokens is always
+        # reported. Previously this only happened inside the system-KV-cache
+        # branch (which requires a system message AND ChatML markers) or for
+        # specprefill — every other request reported prompt_tokens=0.
+        _add_special = self._text_tokenizer.bos_token is None or not (
+            full_prompt.startswith(self._text_tokenizer.bos_token)
+        )
+        full_tokens_list = self._text_tokenizer.encode(
+            full_prompt, add_special_tokens=_add_special
+        )
+        full_token_count = len(full_tokens_list)
 
         # Extract system messages for caching
         has_system = any(m.get("role") == "system" for m in messages)
@@ -2742,18 +2772,10 @@ class SimpleEngine(BaseEngine):
                     :16
                 ]
 
-                # Tokenize both (matching stream_generate's tokenization logic)
-                tokenizer = self._text_tokenizer
-                add_special = tokenizer.bos_token is None or not full_prompt.startswith(
-                    tokenizer.bos_token
-                )
-                full_tokens_list = tokenizer.encode(
-                    full_prompt, add_special_tokens=add_special
-                )
-                full_token_count = len(full_tokens_list)
-
-                system_tokens_list = tokenizer.encode(
-                    system_prefix_text, add_special_tokens=add_special
+                # Tokenize the system prefix (full prompt is tokenized above,
+                # matching stream_generate's tokenization logic)
+                system_tokens_list = self._text_tokenizer.encode(
+                    system_prefix_text, add_special_tokens=_add_special
                 )
                 system_token_count = len(system_tokens_list)
 
@@ -2838,18 +2860,8 @@ class SimpleEngine(BaseEngine):
         else:
             use_specprefill = self._draft_model is not None
 
-        # For specprefill, ensure we have token IDs (not just prompt text)
-        if use_specprefill and suffix_tokens is None and full_tokens_list is None:
-            tokenizer = self._text_tokenizer
-            add_special = tokenizer.bos_token is None or not full_prompt.startswith(
-                tokenizer.bos_token
-            )
-            full_tokens_list = tokenizer.encode(
-                full_prompt, add_special_tokens=add_special
-            )
-            full_token_count = len(full_tokens_list)
-
         # Tokens for specprefill: suffix (if system KV) or full prompt
+        # (full_tokens_list is always populated by the up-front tokenization)
         specprefill_tokens = (
             suffix_tokens if suffix_tokens is not None else full_tokens_list
         )
@@ -2925,6 +2937,7 @@ class SimpleEngine(BaseEngine):
                 # processor-to-content handoff.
                 resume_kwargs["prompt_cache"] = prompt_cache + model.make_mtp_cache()
                 resume_kwargs["num_draft_tokens"] = self._mtp_num_draft_tokens
+            assert self._text_tokenizer is not None
             for resp in mlx_stream_generate(
                 model,
                 self._text_tokenizer,
@@ -3025,14 +3038,10 @@ class SimpleEngine(BaseEngine):
                     prompt_to_send = full_prompt
 
             # --- Normal path (mlx_lm stream_generate) ---
-            prompt_cache = None
-            if backbone_cache is not None:
-                # Add MTP cache on top of backbone
-                if use_mtp and hasattr(model, "make_mtp_cache"):
-                    mtp_cache = model.make_mtp_cache()
-                    prompt_cache = backbone_cache + mtp_cache
-                else:
-                    prompt_cache = backbone_cache
+            # Backbone cache only. mlx_lm's decode never runs the MTP head, and its
+            # prefill reads the state of every cache here, which raises on an
+            # empty MTP cache when the prompt has more than one token.
+            prompt_cache = backbone_cache
 
             gen_kwargs = dict(
                 max_tokens=max_tokens,
@@ -3043,6 +3052,10 @@ class SimpleEngine(BaseEngine):
                 gen_kwargs["logits_processors"] = all_processors
             if use_mtp:
                 gen_kwargs["num_draft_tokens"] = self._mtp_num_draft_tokens
+            if prompt_cache is None and self._max_kv_size:
+                from ..models.llm import make_bounded_prompt_cache
+
+                prompt_cache = make_bounded_prompt_cache(model, self._max_kv_size)
             if prompt_cache is not None:
                 gen_kwargs["prompt_cache"] = prompt_cache
             if can_retire_processors and not use_mtp:
@@ -3108,6 +3121,7 @@ class SimpleEngine(BaseEngine):
             from mlx_lm import stream_generate as mlx_stream_generate
             from mlx_lm.models.cache import make_prompt_cache
 
+            from ..models.llm import make_bounded_prompt_cache
             from ..specprefill import (
                 cleanup_rope,
                 score_tokens,
@@ -3117,7 +3131,11 @@ class SimpleEngine(BaseEngine):
 
             # Create backbone cache if not already from system KV
             if bc is None:
-                bc = make_prompt_cache(model, max_kv_size=self._max_kv_size or None)
+                bc = (
+                    make_bounded_prompt_cache(model, self._max_kv_size)
+                    if self._max_kv_size
+                    else make_prompt_cache(model)
+                )
 
             try:
                 # Phase 1: Score with draft model
@@ -3248,7 +3266,6 @@ class SimpleEngine(BaseEngine):
                     prefill_step_size=self._prefill_step_size,
                     logits_processors=seeded_processors,
                     prompt_cache=prompt_cache,
-                    mtp=use_mtp,
                 ):
                     if abort_event.is_set():
                         logger.info(
@@ -3397,7 +3414,7 @@ class SimpleEngine(BaseEngine):
         # entry_count) render cache utilization for SimpleEngine services.
         if self._is_mllm and self._model is not None:
             try:
-                raw_cache = self._model.get_cache_stats()
+                raw_cache = getattr(self._model, "get_cache_stats")()
             except Exception:
                 raw_cache = None
             if raw_cache and raw_cache.get("enabled"):
@@ -3441,6 +3458,7 @@ class SimpleEngine(BaseEngine):
                     "continuous_batching_supported": False,
                 }
             else:
+                loaded_drafter = getattr(self._model, "_draft_model", None)
                 stats["mtp"] = {
                     "enabled": True,
                     "implementation": "mlx_vlm_assistant",
@@ -3448,7 +3466,9 @@ class SimpleEngine(BaseEngine):
                     "draft_kind": self._mllm_draft_kind,
                     "draft_block_size": self._mllm_draft_block_size,
                     "default_enabled": self._default_mllm_draft,
-                    "continuous_batching_supported": True,
+                    "continuous_batching_supported": continuous_batching_capability(
+                        loaded_drafter
+                    ),
                 }
 
         # System KV cache stats (LRU over multiple system prefixes)
@@ -3470,10 +3490,11 @@ class SimpleEngine(BaseEngine):
                         "memory_mb": round(slot_bytes / 1e6, 1),
                     }
                 )
-            counters = dict(self._system_kv_cache_stats)
-            denom = counters["hits"] + counters["misses"]
+            raw_counters = dict(self._system_kv_cache_stats)
+            denom = raw_counters["hits"] + raw_counters["misses"]
+            counters: dict[str, int | float | None] = dict(raw_counters)
             counters["hit_ratio"] = (
-                round(counters["hits"] / denom, 3) if denom > 0 else None
+                round(raw_counters["hits"] / denom, 3) if denom > 0 else None
             )
             stats["system_kv_cache"] = {
                 "capacity": self._system_kv_capacity,
@@ -3511,10 +3532,11 @@ class SimpleEngine(BaseEngine):
         """
         result: dict[str, Any] = {}
         if self._supports_system_kv_cache:
-            counters = dict(self._system_kv_cache_stats)
-            denom = counters["hits"] + counters["misses"]
+            raw_counters = dict(self._system_kv_cache_stats)
+            denom = raw_counters["hits"] + raw_counters["misses"]
+            counters: dict[str, int | float | None] = dict(raw_counters)
             counters["hit_ratio"] = (
-                round(counters["hits"] / denom, 3) if denom > 0 else None
+                round(raw_counters["hits"] / denom, 3) if denom > 0 else None
             )
             result["system_kv_cache"] = {
                 "capacity": self._system_kv_capacity,
@@ -3522,7 +3544,7 @@ class SimpleEngine(BaseEngine):
                 "counters": counters,
             }
         if self._is_mllm and self._model is not None:
-            result["mllm_cache"] = self._model.get_cache_stats()
+            result["mllm_cache"] = getattr(self._model, "get_cache_stats")()
         return result or None
 
     def clear_runtime_caches(self) -> dict[str, Any] | None:
@@ -3554,7 +3576,7 @@ class SimpleEngine(BaseEngine):
             result["system_kv_cache"] = {"dropped_entries": dropped}
 
         if self._is_mllm and self._model is not None:
-            self._model.clear_cache()
+            getattr(self._model, "clear_cache")()
             result["model_cache"] = True
 
         return result or None

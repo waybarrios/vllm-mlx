@@ -13,19 +13,35 @@ The design follows vLLM's engine architecture adapted for MLX.
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from typing import (
+    cast,
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import mlx.core as mx
 
 from .request import Request, RequestOutput, SamplingParams
 from .scheduler import Scheduler, SchedulerConfig
+from .engine.base import run_blocking_startup_work, suspend_cancellation
 from .output_collector import RequestOutputCollector, RequestStreamState
 from .model_registry import get_registry
-from .mlx_streams import bind_generation_streams
+from .mlx_streams import (
+    GenerationStreamBinding,
+    bind_generation_streams,
+    capture_generation_streams,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +132,9 @@ class EngineCore:
         self.tokenizer = tokenizer
         self.config = config or EngineConfig()
         self._external_generation_worker = generation_worker
+        # The worker and its thread id, kept as one value so that another
+        # thread never sees one without the other.
+        self._active_generation_worker: Optional[Tuple[ThreadPoolExecutor, int]] = None
         self._engine_id = engine_id or str(uuid.uuid4())
         self._owns_model = False
         self._closed = False
@@ -181,15 +200,37 @@ class EngineCore:
             self._task = None
             # Safety nets for a loop that never started or whose cleanup
             # raised. Both operations are idempotent.
-            try:
-                self.scheduler._close_batch_generator()
-            finally:
-                await asyncio.to_thread(self.scheduler.close_ssd_tier)
+            with suspend_cancellation():
+                try:
+                    worker = getattr(self, "_external_generation_worker", None)
+                    if worker is None:
+                        self.scheduler._close_batch_generator()
+                    else:
+                        await run_blocking_startup_work(
+                            self.scheduler._close_batch_generator,
+                            executor=worker,
+                        )
+                finally:
+                    await asyncio.to_thread(self.scheduler.close_ssd_tier)
         logger.info("Engine stopped")
 
     def is_running(self) -> bool:
         """Check if engine is running."""
         return self._running
+
+    def is_healthy(self) -> bool:
+        """True unless the engine loop task exited without stop() being called.
+
+        The loop itself only breaks out on cancellation (stop()) since its
+        inner per-step try/except swallows ordinary exceptions and keeps
+        looping, so a done-but-not-stopped task means something fatal
+        escaped the loop's own cleanup (e.g. the finally block) rather than
+        a clean shutdown.
+        """
+        if not self._running:
+            return True
+        task = self._task
+        return task is None or not task.done()
 
     async def _engine_loop(self) -> None:
         """Main engine loop.
@@ -211,14 +252,19 @@ class EngineCore:
             max_workers=1, thread_name_prefix="engine-core"
         )
         worker_stream_bound = False
+        worker_stream_binding: GenerationStreamBinding | None = None
         model_thread_stream_bound = False
         use_worker_thread = True
         stream_thread_fallback_used = False
 
         def _bind_worker_streams_once() -> None:
-            nonlocal worker_stream_bound
+            nonlocal worker_stream_bound, worker_stream_binding
             if not worker_stream_bound:
-                bind_generation_streams()
+                if owns_worker:
+                    with capture_generation_streams() as worker_stream_binding:
+                        bind_generation_streams()
+                else:
+                    bind_generation_streams()
                 worker_stream_bound = True
 
         def _bind_model_streams_once() -> None:
@@ -287,7 +333,10 @@ class EngineCore:
         # Emergency memory pressure threshold — dynamic based on gpu_memory_utilization
         _gpu_mem_util = self.config.gpu_memory_utilization
         try:
-            _device_mem = mx.device_info().get("memory_size", 200 * 1024 * 1024 * 1024)
+            # MLX reports memory_size as an integer byte count.
+            _device_mem = cast(
+                int, mx.device_info().get("memory_size", 200 * 1024 * 1024 * 1024)
+            )
             _memory_pressure_threshold = int(
                 _device_mem * min(_gpu_mem_util + 0.05, 0.99)
             )
@@ -296,6 +345,8 @@ class EngineCore:
         _memory_check_interval = 64
 
         try:
+            worker_thread_id = await loop.run_in_executor(worker, threading.get_ident)
+            self._active_generation_worker = (worker, worker_thread_id)
             while self._running:
                 try:
                     if self.scheduler.has_requests():
@@ -306,14 +357,18 @@ class EngineCore:
                                     worker, _step_on_worker
                                 )
                             except Exception as e:
+                                # Only an internally created worker may be
+                                # abandoned. A supplied worker owns the model.
                                 if (
                                     _is_stream_thread_error(e)
+                                    and owns_worker
                                     and not stream_thread_fallback_used
                                 ):
                                     await loop.run_in_executor(
                                         worker, _recover_stream_thread_error_on_worker
                                     )
                                     use_worker_thread = False
+                                    self._active_generation_worker = None
                                     stream_thread_fallback_used = True
                                     _bind_model_streams_once()
                                     logger.warning(
@@ -412,6 +467,9 @@ class EngineCore:
                     # one owns the loaded model and outlives the engine loop.
                     if owns_worker:
                         worker.shutdown(wait=True)
+                        if worker_stream_binding is not None:
+                            worker_stream_binding.retire()
+                    self._active_generation_worker = None
 
     async def add_request(
         self,
@@ -458,8 +516,27 @@ class EngineCore:
         )
         self._finished_events[request_id] = asyncio.Event()
 
-        # Add to scheduler
-        self.scheduler.add_request(request)
+        # Prefix-cache lookup can reconstruct, trim, or dequantize MLX arrays.
+        # Keep that work on the same thread that owns the text model. Standalone
+        # EngineCore callers without a supplied worker retain inline admission.
+        worker = getattr(self, "_external_generation_worker", None)
+        try:
+            if worker is None:
+                self.scheduler.add_request(request)
+            else:
+                await run_blocking_startup_work(
+                    lambda: self.scheduler.add_request(request), executor=worker
+                )
+        except asyncio.CancelledError:
+            self.scheduler.abort_request(request_id)
+            self._cleanup_request_tracking(request_id)
+            _set_request_event(getattr(self, "_request_event", None))
+            raise
+        except BaseException:
+            self.scheduler.abort_request(request_id)
+            self._cleanup_request_tracking(request_id)
+            _set_request_event(getattr(self, "_request_event", None))
+            raise
         _set_request_event(getattr(self, "_request_event", None))
 
         return request_id
@@ -467,16 +544,21 @@ class EngineCore:
     async def abort_request(self, request_id: str) -> bool:
         """Abort a request."""
         result = self.scheduler.abort_request(request_id)
-        self._cleanup_request(request_id)
+        self._cleanup_request_tracking(request_id)
+        _set_request_event(getattr(self, "_request_event", None))
         return result
 
-    def _cleanup_request(self, request_id: str) -> None:
-        """Clean up request tracking."""
+    def _cleanup_request_tracking(self, request_id: str) -> None:
+        """Drop async output state without racing scheduler-owned cleanup."""
         collector = self._output_collectors.pop(request_id, None)
         if collector:
             collector.clear()
         self._stream_states.pop(request_id, None)
         self._finished_events.pop(request_id, None)
+
+    def _cleanup_request(self, request_id: str) -> None:
+        """Clean up request tracking after scheduler processing is complete."""
+        self._cleanup_request_tracking(request_id)
         self.scheduler.remove_finished_request(request_id)
 
     async def stream_outputs(
@@ -717,13 +799,28 @@ class EngineCore:
         return self.scheduler.load_cache_from_disk(cache_dir)
 
     def clear_runtime_caches(self) -> Dict[str, Any] | None:
-        """Clear scheduler-managed runtime caches."""
-        return self.scheduler.clear_runtime_caches()
+        """Clear runtime caches on the generation worker, waiting for writes."""
+        return self._run_cache_clear(self.scheduler.clear_runtime_caches)
 
     def clear_prefix_cache(self) -> None:
-        """Clear the prefix cache (delegates to scheduler)."""
+        """Clear the prefix cache on the generation worker, waiting for writes."""
         if hasattr(self.scheduler, "clear_prefix_cache"):
-            self.scheduler.clear_prefix_cache()
+            self._run_cache_clear(self.scheduler.clear_prefix_cache)
+
+    def _run_cache_clear(self, clear: Callable[[], Any]) -> Any:
+        """Run a clear on the active generation worker, or here without one."""
+        active = getattr(self, "_active_generation_worker", None)
+        if active is not None and threading.get_ident() != active[1]:
+            worker = active[0]
+            try:
+                future = worker.submit(clear)
+            except RuntimeError:
+                # The worker shut down after we read it. Wait for its last
+                # task, then clear here like any stopped engine.
+                worker.shutdown(wait=True)
+            else:
+                return future.result()
+        return clear()
 
     def _release_model(self) -> None:
         """Release model ownership."""
@@ -865,6 +962,10 @@ class AsyncEngineCore:
         """Get prefix cache statistics."""
         return self.engine.get_cache_stats()
 
+    def is_healthy(self) -> bool:
+        """Check whether the wrapped engine's loop task is still alive."""
+        return self.engine.is_healthy()
+
     def save_cache_to_disk(self, cache_dir: str) -> bool:
         """Save prefix cache to disk."""
         return self.engine.save_cache_to_disk(cache_dir)
@@ -876,3 +977,7 @@ class AsyncEngineCore:
     def clear_runtime_caches(self) -> Dict[str, Any] | None:
         """Clear scheduler-managed runtime caches."""
         return self.engine.clear_runtime_caches()
+
+    def clear_prefix_cache(self) -> None:
+        """Clear the in-memory prefix cache on the engine's generation worker."""
+        self.engine.clear_prefix_cache()

@@ -10,6 +10,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -38,6 +39,7 @@ class FakeEngine(BaseEngine):
         self._start_gate = start_gate
         self.started = 0
         self.stopped = 0
+        self.healthy = True
 
     @property
     def model_name(self) -> str:
@@ -58,6 +60,9 @@ class FakeEngine(BaseEngine):
 
     async def stop(self) -> None:
         self.stopped += 1
+
+    def is_healthy(self) -> bool:
+        return self.healthy
 
     async def generate(self, *args, **kwargs) -> GenerationOutput:
         return GenerationOutput(text="ok")
@@ -339,6 +344,152 @@ def test_preempt_policy_cancels_active_request_and_loads_waiting_model(tmp_path)
     asyncio.run(_run())
 
 
+def test_get_metrics_engine_returns_none_when_idle(tmp_path):
+    registry = _registry(tmp_path, {"alpha": 4})
+    manager = ModelManager(
+        _manager_config(budget_gb=8),
+        registry,
+        _defaults(),
+        engine_factory=lambda config: FakeEngine(config),
+    )
+
+    assert manager.get_metrics_engine() is None
+
+
+def test_is_mllm_keeps_the_loaded_route_after_unloading(tmp_path):
+    """A repo ID says nothing about its route until the model is loaded."""
+
+    class MultimodalEngine(FakeEngine):
+        is_mllm = True
+
+    async def _run():
+        manager = ModelManager(
+            _manager_config(budget_gb=8),
+            _registry(tmp_path, {"alpha": 4}),
+            _defaults(),
+            engine_factory=lambda config: MultimodalEngine(config),
+        )
+        assert manager.is_mllm is False
+
+        await (await manager.acquire("alpha")).release()
+        assert manager.is_mllm is True
+
+        await manager.shutdown()
+        assert not manager._loaded
+        assert manager.is_mllm is True
+
+    asyncio.run(_run())
+
+
+def _hub_snapshot(cache: Path, repo_id: str, config: dict) -> None:
+    """Lay out a Hugging Face cache entry holding only config.json."""
+    import json
+
+    repo = cache / ("models--" + repo_id.replace("/", "--"))
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs" / "main").write_text("0" * 40)
+    snapshot = repo / "snapshots" / ("0" * 40)
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "config", "expected"),
+    [
+        # The name matches a vision pattern but the checkpoint is text only.
+        (
+            "mlx-community/gemma-3-1b-it-4bit",
+            {"model_type": "gemma3_text", "architectures": ["Gemma3ForCausalLM"]},
+            False,
+        ),
+        # The name matches no vision pattern but the checkpoint is multimodal.
+        (
+            "mlx-community/Llama-3.2-11B-Vision-Instruct-4bit",
+            {
+                "model_type": "mllama",
+                "architectures": ["MllamaForConditionalGeneration"],
+                "vision_config": {"image_size": 560},
+            },
+            True,
+        ),
+        # Not downloaded yet: the name alone does not decide the route.
+        ("mlx-community/gemma-3-27b-it-4bit", None, False),
+    ],
+)
+def test_is_mllm_reads_cached_checkpoints_before_loading(
+    tmp_path, monkeypatch, repo_id, config, expected
+):
+    from huggingface_hub import constants
+
+    cache = tmp_path / "hub"
+    cache.mkdir()
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(cache))
+    if config is not None:
+        _hub_snapshot(cache, repo_id, config)
+
+    manager = ModelManager(
+        _manager_config(budget_gb=8),
+        {
+            "candidate": RegisteredModel(
+                name="candidate",
+                source=repo_id,
+                estimated_memory_bytes=2 * 1024**3,
+            )
+        },
+        _defaults(),
+        engine_factory=lambda config: FakeEngine(config),
+    )
+
+    assert manager.is_mllm is expected
+
+
+def test_get_metrics_engine_returns_sole_loaded_engine(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4})
+        manager = ModelManager(
+            _manager_config(budget_gb=8),
+            registry,
+            _defaults(),
+            engine_factory=lambda config: FakeEngine(config),
+        )
+
+        lease = await manager.acquire("alpha")
+
+        assert manager.get_metrics_engine() is manager._loaded["alpha"].engine
+
+        await lease.release()
+
+    asyncio.run(_run())
+
+
+def test_get_metrics_engine_returns_most_recently_used_when_multiple_loaded(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4, "beta": 4})
+        manager = ModelManager(
+            _manager_config(budget_gb=9),
+            registry,
+            _defaults(),
+            engine_factory=lambda config: FakeEngine(config),
+        )
+
+        lease_a = await manager.acquire("alpha")
+        await lease_a.release()
+        await asyncio.sleep(0.01)  # ensure last_used_at ordering is unambiguous
+        lease_b = await manager.acquire("beta")
+        await lease_b.release()
+
+        assert manager.get_metrics_engine() is manager._loaded["beta"].engine
+
+        # Touching alpha again makes it the most recently used.
+        await asyncio.sleep(0.01)
+        lease_a = await manager.acquire("alpha")
+        await lease_a.release()
+
+        assert manager.get_metrics_engine() is manager._loaded["alpha"].engine
+
+    asyncio.run(_run())
+
+
 def test_non_local_registry_entry_requires_explicit_memory_estimate():
     async def _run():
         registry = {
@@ -456,6 +607,73 @@ def _defaults_with(**overrides: Any) -> RegistryServeDefaults:
     return dataclasses.replace(base, **overrides)
 
 
+@pytest.mark.parametrize("override", [None, 1, 2048])
+def test_batched_engine_receives_resolved_prefill_step_size(
+    tmp_path, monkeypatch, override
+):
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    registry = _registry(tmp_path, {"alpha": 1, "beta": 1})
+    registry["alpha"] = dataclasses.replace(
+        registry["alpha"], prefill_step_size=override
+    )
+    shared = SchedulerConfig(prefill_step_size=512, mllm_prefill_step_size=256)
+    manager = ModelManager(
+        _manager_config(budget_gb=8),
+        registry,
+        _defaults_with(
+            continuous_batching=True, prefill_step_size=512, scheduler_config=shared
+        ),
+    )
+    engine = MagicMock()
+    engine.start = AsyncMock()
+    constructor = MagicMock(return_value=engine)
+    monkeypatch.setattr("vllm_mlx.model_registry.BatchedEngine", constructor)
+
+    async def _run():
+        for entry in registry.values():
+            await manager._instantiate_model(entry, entry.source)
+
+    asyncio.run(_run())
+    alpha, beta = [
+        call.kwargs["scheduler_config"] for call in constructor.call_args_list
+    ]
+    assert alpha.prefill_step_size == (512 if override is None else override)
+    assert beta.prefill_step_size == 512
+    assert alpha is not beta and alpha is not shared and beta is not shared
+    assert shared.prefill_step_size == 512
+    assert alpha.mllm_prefill_step_size == beta.mllm_prefill_step_size == 256
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_registry_rejects_nonpositive_prefill_override(tmp_path, value):
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    registry = _registry(tmp_path, {"alpha": 1})
+    entry = dataclasses.replace(registry["alpha"], prefill_step_size=value)
+    manager = ModelManager(
+        _manager_config(budget_gb=8),
+        registry,
+        _defaults_with(
+            continuous_batching=True,
+            prefill_step_size=512,
+            scheduler_config=SchedulerConfig(prefill_step_size=512),
+        ),
+    )
+    with pytest.raises(ValueError, match="prefill_step_size must be > 0"):
+        manager._resolve_model_config(entry, entry.source)
+
+
+def test_registry_prefill_override_preserves_absent_scheduler_config(tmp_path):
+    registry = _registry(tmp_path, {"alpha": 1})
+    entry = dataclasses.replace(registry["alpha"], prefill_step_size=512)
+    manager = ModelManager(_manager_config(budget_gb=8), registry, _defaults())
+
+    resolved = manager._resolve_model_config(entry, entry.source)
+    assert resolved.prefill_step_size == 512
+    assert resolved.scheduler_config is None
+
+
 def test_budget_report_flags_budget_above_allocation_ceiling(tmp_path):
     """A weights budget larger than gpu_memory_utilization x device RAM is a conflict."""
     report = build_memory_budget_report(
@@ -539,6 +757,7 @@ def test_cache_limit_ignored_for_simple_mode_entries(tmp_path):
 
     assert report.continuous_batching_entries == 0
     assert report.total_entries == 1
+    assert report.memory_aware_prefix_cache_entries == 0
     assert report.per_engine_cache_limit_bytes is None
     assert report.per_engine_cache_percent is None
 
@@ -560,7 +779,172 @@ def test_cache_limit_ignored_when_paged_cache_supersedes_it(tmp_path):
     )
 
     assert report.continuous_batching_entries == 1
+    assert report.memory_aware_prefix_cache_entries == 0
     assert report.per_engine_cache_limit_bytes is None
+
+
+def test_cache_limit_applies_to_auto_detected_mllm_with_paged_cache(tmp_path, caplog):
+    """MLLM still constructs MemoryAwarePrefixCache under --use-paged-cache."""
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    registry = _registry(tmp_path, {"text": 8, "vision": 8})
+    vision_path = Path(registry["vision"].source)
+    (vision_path / "config.json").write_text('{"vision_config": {}}')
+
+    report = build_memory_budget_report(
+        _manager_config(budget_gb=10),
+        registry,
+        _defaults_with(
+            continuous_batching=True,
+            scheduler_config=SchedulerConfig(
+                cache_memory_mb=20480, use_paged_cache=True
+            ),
+        ),
+        device_working_set_bytes=128 * GB,
+    )
+
+    assert report.continuous_batching_entries == 2
+    assert report.memory_aware_prefix_cache_entries == 1
+    assert report.per_engine_cache_limit_bytes == 20 * GB
+
+    with caplog.at_level(logging.INFO, logger="vllm_mlx.model_registry"):
+        log_memory_budget_report(report)
+
+    assert "20.0 GB per memory-aware prefix-cache engine" in caplog.text
+    assert "1 of 2 entries" in caplog.text
+
+
+def test_cache_percent_applies_to_mllm_with_paged_cache(tmp_path):
+    """The report uses the percentage forwarded to the MLLM prefix cache."""
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    registry = _registry(tmp_path, {"vision": 8})
+    vision_path = Path(registry["vision"].source)
+    (vision_path / "config.json").write_text('{"vision_config": {}}')
+
+    report = build_memory_budget_report(
+        _manager_config(budget_gb=10),
+        registry,
+        _defaults_with(
+            continuous_batching=True,
+            scheduler_config=SchedulerConfig(
+                cache_memory_percent=0.35, use_paged_cache=True
+            ),
+        ),
+        device_working_set_bytes=128 * GB,
+    )
+
+    assert report.memory_aware_prefix_cache_entries == 1
+    assert report.per_engine_cache_limit_bytes is None
+    assert report.per_engine_cache_percent == pytest.approx(0.35)
+
+
+def test_entry_batching_override_reports_default_scheduler_cache(tmp_path):
+    """Entry-level batching uses SchedulerConfig defaults when CLI batching is off."""
+    registry = _registry(tmp_path, {"vision": 8})
+    registry["vision"] = dataclasses.replace(
+        registry["vision"], continuous_batching=True
+    )
+    vision_path = Path(registry["vision"].source)
+    (vision_path / "config.json").write_text('{"vision_config": {}}')
+
+    report = build_memory_budget_report(
+        _manager_config(budget_gb=10),
+        registry,
+        _defaults(),
+        device_working_set_bytes=128 * GB,
+    )
+
+    assert report.continuous_batching_entries == 1
+    assert report.memory_aware_prefix_cache_entries == 1
+    assert report.per_engine_cache_limit_bytes is None
+    assert report.per_engine_cache_percent == pytest.approx(0.20)
+
+
+@pytest.mark.parametrize("force_source", ["entry", "serve_default"])
+def test_cache_limit_applies_to_forced_mllm_with_paged_cache(tmp_path, force_source):
+    """Both MLLM override sources select the same cache path as BatchedEngine."""
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    registry = _registry(tmp_path, {"alpha": 8})
+    defaults = _defaults_with(
+        continuous_batching=True,
+        force_mllm=force_source == "serve_default",
+        scheduler_config=SchedulerConfig(cache_memory_mb=20480, use_paged_cache=True),
+    )
+    if force_source == "entry":
+        registry["alpha"] = dataclasses.replace(registry["alpha"], force_mllm=True)
+
+    report = build_memory_budget_report(
+        _manager_config(budget_gb=10),
+        registry,
+        defaults,
+        device_working_set_bytes=128 * GB,
+    )
+
+    assert report.memory_aware_prefix_cache_entries == 1
+    assert report.per_engine_cache_limit_bytes == 20 * GB
+
+
+def test_entry_mllm_false_overrides_serve_default_for_cache_report(tmp_path):
+    """The report must use the same per-entry override precedence as loading."""
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    registry = _registry(tmp_path, {"alpha": 8})
+    registry["alpha"] = dataclasses.replace(registry["alpha"], force_mllm=False)
+
+    report = build_memory_budget_report(
+        _manager_config(budget_gb=10),
+        registry,
+        _defaults_with(
+            continuous_batching=True,
+            force_mllm=True,
+            scheduler_config=SchedulerConfig(
+                cache_memory_mb=20480, use_paged_cache=True
+            ),
+        ),
+        device_working_set_bytes=128 * GB,
+    )
+
+    assert report.memory_aware_prefix_cache_entries == 0
+    assert report.per_engine_cache_limit_bytes is None
+
+
+@pytest.mark.parametrize(
+    ("force_mllm", "expected_entries"),
+    [(None, 0), (True, 1)],
+)
+def test_unresolved_remote_mllm_requires_explicit_declaration(
+    tmp_path, monkeypatch, force_mllm, expected_entries
+):
+    """Remote name heuristics are not authoritative for capacity warnings."""
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    monkeypatch.chdir(tmp_path)
+    registry = {
+        "remote": RegisteredModel(
+            name="remote",
+            source="example/VL-text-model",
+            force_mllm=force_mllm,
+            estimated_memory_bytes=8 * GB,
+        )
+    }
+
+    report = build_memory_budget_report(
+        _manager_config(budget_gb=10),
+        registry,
+        _defaults_with(
+            continuous_batching=True,
+            scheduler_config=SchedulerConfig(
+                cache_memory_mb=20480, use_paged_cache=True
+            ),
+        ),
+        device_working_set_bytes=128 * GB,
+    )
+
+    assert report.memory_aware_prefix_cache_entries == expected_entries
+    expected_limit = 20 * GB if force_mllm else None
+    assert report.per_engine_cache_limit_bytes == expected_limit
 
 
 def test_cache_limit_above_ceiling_warns_without_negative_numbers(tmp_path, caplog):
@@ -788,7 +1172,7 @@ def test_log_memory_budget_report_reports_ceiling_and_cache(tmp_path, caplog):
 
     assert "Registry memory budget: 40.0 GB" in caplog.text
     assert "Metal allocation ceiling 64.0 GB" in caplog.text
-    assert "20.0 GB per continuous-batching engine" in caplog.text
+    assert "20.0 GB per memory-aware prefix-cache engine" in caplog.text
     assert "2 of 2 entries" in caplog.text
 
 
@@ -961,3 +1345,547 @@ models:
         manager_config, _ = load_registry_config(config_path, _defaults())
 
         assert manager_config.idle_unload_seconds == 0.0
+
+
+def test_list_models_reports_dead_engine_truthfully(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4})
+        manager = ModelManager(
+            _manager_config(budget_gb=8),
+            registry,
+            _defaults(),
+            engine_factory=lambda config: FakeEngine(config),
+        )
+
+        lease = await manager.acquire("alpha")
+
+        entry = manager._loaded["alpha"]
+        assert entry.engine.is_healthy()
+        before = next(m for m in manager.list_models() if m["id"] == "alpha")
+        assert before["loaded"] is True
+        assert before["status"] == "loaded"
+
+        entry.engine.healthy = False
+        after = next(m for m in manager.list_models() if m["id"] == "alpha")
+        assert after["loaded"] is False
+        assert after["status"] == "dead"
+
+        # The dead entry is still present in _loaded until something
+        # (acquire()) reaps it -- list_models() must not mutate state.
+        assert "alpha" in manager._loaded
+
+        await lease.release()
+
+    asyncio.run(_run())
+
+
+def test_acquire_reaps_dead_engine_and_reloads(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4})
+        created: list[FakeEngine] = []
+
+        def engine_factory(config: ResolvedModelConfig) -> FakeEngine:
+            engine = FakeEngine(config)
+            created.append(engine)
+            return engine
+
+        manager = ModelManager(
+            _manager_config(budget_gb=8),
+            registry,
+            _defaults(),
+            engine_factory=engine_factory,
+        )
+
+        lease = await manager.acquire("alpha")
+        await lease.release()
+        assert len(created) == 1
+
+        # Simulate the engine dying on its own, with no active requests.
+        created[0].healthy = False
+
+        new_lease = await manager.acquire("alpha")
+
+        assert len(created) == 2
+        assert created[0].stopped == 1
+        assert new_lease.engine is created[1]
+        assert "alpha" in manager._loaded
+        assert manager._loaded["alpha"].engine is created[1]
+
+        await new_lease.release()
+
+    asyncio.run(_run())
+
+
+def test_acquire_does_not_reap_dead_engine_with_active_requests(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4})
+        created: list[FakeEngine] = []
+
+        def engine_factory(config: ResolvedModelConfig) -> FakeEngine:
+            engine = FakeEngine(config)
+            created.append(engine)
+            return engine
+
+        manager = ModelManager(
+            _manager_config(budget_gb=8),
+            registry,
+            _defaults(),
+            engine_factory=engine_factory,
+        )
+
+        alpha_lease = await manager.acquire("alpha")
+        first_engine = created[0]
+        first_engine.healthy = False
+
+        # A second acquire() for the same, still-leased model must not
+        # yank the entry out from under the first caller.
+        second_lease = await manager.acquire("alpha")
+        assert second_lease.engine is alpha_lease.engine
+        assert first_engine.stopped == 0
+        assert len(created) == 1
+        assert "alpha" in manager._loaded
+
+        await alpha_lease.release()
+        await second_lease.release()
+
+        # Now idle: the next acquire() reaps and reloads it.
+        third_lease = await manager.acquire("alpha")
+        assert first_engine.stopped == 1
+        assert len(created) == 2
+        assert third_lease.engine is created[1]
+        await third_lease.release()
+
+    asyncio.run(_run())
+
+
+def test_healthy_engine_is_untouched(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4})
+        created: list[FakeEngine] = []
+
+        def engine_factory(config: ResolvedModelConfig) -> FakeEngine:
+            engine = FakeEngine(config)
+            created.append(engine)
+            return engine
+
+        manager = ModelManager(
+            _manager_config(budget_gb=8),
+            registry,
+            _defaults(),
+            engine_factory=engine_factory,
+        )
+
+        lease = await manager.acquire("alpha")
+        await lease.release()
+
+        second_lease = await manager.acquire("alpha")
+
+        assert len(created) == 1
+        assert created[0].stopped == 0
+        assert second_lease.engine is created[0]
+
+        info = next(m for m in manager.list_models() if m["id"] == "alpha")
+        assert info["loaded"] is True
+        assert info["status"] == "loaded"
+
+        await second_lease.release()
+
+    asyncio.run(_run())
+
+
+class TestPendingLoadFutureContract:
+    """Static local separation and characterizations of existing load ownership."""
+
+    def test_pending_record_is_distinct_from_awaited_future_and_owner_work(self):
+        import ast
+        import inspect
+        import textwrap
+
+        method = ast.parse(textwrap.dedent(inspect.getsource(ModelManager.acquire)))
+        lookups = [
+            node
+            for node in ast.walk(method)
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "get"
+            and isinstance(node.value.func.value, ast.Attribute)
+            and node.value.func.value.attr == "_loading"
+        ]
+        assert len(lookups) == 1
+        lookup = lookups[0]
+        record = lookup.targets[0].id
+        body = next(
+            statements
+            for node in ast.walk(method)
+            for _, statements in ast.iter_fields(node)
+            if isinstance(statements, list) and lookup in statements
+        )
+        guard = body[body.index(lookup) + 1]
+        assert ast.dump(guard.test) == ast.dump(
+            ast.Compare(
+                left=ast.Name(id=record, ctx=ast.Load()),
+                ops=[ast.IsNot()],
+                comparators=[ast.Constant(value=None)],
+            )
+        )
+        extraction = guard.body[0]
+        assert isinstance(extraction, ast.Assign)
+        assert isinstance(extraction.value, ast.Attribute)
+        assert extraction.value.attr == "future"
+        assert extraction.value.value.id == record
+        future = extraction.targets[0].id
+        assert record != future, "PendingLoad record must not occupy the Future local"
+        assert (
+            len(
+                [
+                    node
+                    for node in ast.walk(method)
+                    if isinstance(node, ast.Await)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == future
+                ]
+            )
+            == 1
+        )
+        owner = next(
+            node.args[0].id
+            for node in ast.walk(method)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_execute_load"
+        )
+        assert owner not in {record, future}
+
+    @pytest.mark.parametrize(
+        "fail_first", [False, True], ids=["success", "failure-retry"]
+    )
+    def test_same_model_followers_share_actual_future(self, tmp_path, fail_first):
+        async def _run():
+            gate = asyncio.Event()
+            starting = asyncio.Event()
+            created = []
+            load_tasks = []
+            failure = RuntimeError("controlled engine start failure")
+
+            class ControlledEngine(FakeEngine):
+                async def start(self):
+                    load_tasks.append(asyncio.current_task())
+                    starting.set()
+                    await gate.wait()
+                    if fail_first and self is created[0]:
+                        raise failure
+                    await super().start()
+
+            def factory(config):
+                engine = ControlledEngine(config)
+                created.append(engine)
+                return engine
+
+            manager = ModelManager(
+                _manager_config(budget_gb=8),
+                _registry(tmp_path, {"alpha": 4}),
+                _defaults(),
+                engine_factory=factory,
+            )
+            tasks = []
+            leases = []
+            try:
+                owner = asyncio.create_task(manager.acquire("alpha"))
+                tasks.append(owner)
+                await asyncio.wait_for(starting.wait(), timeout=2)
+                pending = manager._loading["alpha"]
+                assert pending.required_bytes == 4 * GB
+                assert manager._committed_bytes_locked() == 4 * GB
+                assert not pending.future.done()
+
+                async def follow(entered):
+                    entered.set()
+                    return await manager.acquire("alpha")
+
+                for _ in range(3):
+                    entered = asyncio.Event()
+                    follower = asyncio.create_task(follow(entered))
+                    tasks.append(follower)
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+                    # No suspension between entered.set() and acquire's wait:
+                    # inspect the actual awaited Future, not a replacement mock.
+                    assert follower._fut_waiter is pending.future
+                    assert manager._loading["alpha"] is pending
+                assert load_tasks == [owner]
+                assert len(created) == 1
+                gate.set()
+                results = await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True), timeout=2
+                )
+                assert manager._loading == {}
+                assert manager._unloading == {}
+                if fail_first:
+                    assert all(result is failure for result in results)
+                    assert pending.future.exception() is failure
+                    assert manager._loaded == {}
+                    assert manager._committed_bytes_locked() == 0
+                    retry = asyncio.create_task(manager.acquire("alpha"))
+                    tasks.append(retry)
+                    lease = await asyncio.wait_for(retry, timeout=2)
+                    leases.append(lease)
+                    assert lease.engine is created[1]
+                    assert len(created) == 2
+                    assert load_tasks == [owner, retry]
+                    assert created[0].started == 0
+                    assert created[1].started == 1
+                else:
+                    leases.extend(results)
+                    loaded = pending.future.result()
+                    assert loaded is manager._loaded["alpha"]
+                    assert all(lease.engine is created[0] for lease in leases)
+                    assert loaded.active_requests == 4
+                    assert created[0].started == 1
+                assert manager._committed_bytes_locked() == 4 * GB
+                for lease in leases:
+                    await lease.release()
+                assert manager._loaded["alpha"].active_requests == 0
+            finally:
+                gate.set()
+                results = await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True), timeout=2
+                )
+                for result in results:
+                    if not isinstance(result, BaseException):
+                        await result.release()
+                await asyncio.wait_for(manager.shutdown(), timeout=2)
+            assert manager._loaded == manager._loading == manager._unloading == {}
+            assert created[-1].stopped == 1
+
+        asyncio.run(_run())
+
+    def test_other_model_and_ready_loaded_paths_do_not_wait_on_pending(self, tmp_path):
+        async def _run():
+            gate = asyncio.Event()
+            starting = asyncio.Event()
+            created = {}
+
+            class ControlledEngine(FakeEngine):
+                async def start(self):
+                    if self._config.entry.name == "alpha":
+                        starting.set()
+                        await gate.wait()
+                    await super().start()
+
+            def factory(config):
+                engine = ControlledEngine(config)
+                created[config.entry.name] = engine
+                return engine
+
+            manager = ModelManager(
+                _manager_config(budget_gb=8),
+                _registry(tmp_path, {"alpha": 4, "beta": 4}),
+                _defaults(),
+                engine_factory=factory,
+            )
+            owner = asyncio.create_task(manager.acquire("alpha"))
+            leases = []
+            try:
+                await asyncio.wait_for(starting.wait(), timeout=2)
+                pending = manager._loading["alpha"]
+                with pytest.raises(KeyError, match="missing"):
+                    await manager.acquire("missing")
+                for _ in range(2):
+                    lease = await asyncio.wait_for(manager.acquire("beta"), timeout=2)
+                    leases.append(lease)
+                    assert lease.engine is created["beta"]
+                    assert manager._loading["alpha"] is pending
+                    assert not pending.future.done()
+                assert created["beta"].started == 1
+                assert manager._loaded["beta"].active_requests == 2
+                assert manager._committed_bytes_locked() == 8 * GB
+                assert not owner.done()
+                gate.set()
+                lease = await asyncio.wait_for(owner, timeout=2)
+                leases.append(lease)
+                assert lease.engine is created["alpha"]
+                assert pending.future.result() is manager._loaded["alpha"]
+                assert manager._loading == {}
+            finally:
+                gate.set()
+                results = await asyncio.wait_for(
+                    asyncio.gather(owner, return_exceptions=True), timeout=2
+                )
+                for result in [*leases, *results]:
+                    if not isinstance(result, BaseException):
+                        await result.release()
+                await asyncio.wait_for(manager.shutdown(), timeout=2)
+            assert manager._loaded == manager._loading == manager._unloading == {}
+            assert all(engine.stopped == 1 for engine in created.values())
+
+        asyncio.run(_run())
+
+
+class TestMemoryBudgetUtilizationContract:
+    def test_optional_utilization_is_narrowed_before_percentage(self):
+        """A derived ceiling alone cannot narrow an optional report field."""
+        import ast
+        import inspect
+
+        function = ast.parse(inspect.getsource(log_memory_budget_report)).body[0]
+        percentage = next(
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Mult)
+            and isinstance(node.left, ast.Attribute)
+            and node.left.attr == "gpu_memory_utilization"
+        )
+        operand = ast.dump(percentage.left)
+        guards = []
+        for statement in function.body:
+            if (
+                not isinstance(statement, ast.If)
+                or statement.lineno >= percentage.lineno
+            ):
+                continue
+            terms = (
+                statement.test.values
+                if isinstance(statement.test, ast.BoolOp)
+                and isinstance(statement.test.op, ast.Or)
+                else [statement.test]
+            )
+            if any(
+                isinstance(term, ast.Compare)
+                and ast.dump(term.left) == operand
+                and len(term.ops) == 1
+                and isinstance(term.ops[0], ast.Is)
+                and isinstance(term.comparators[0], ast.Constant)
+                and term.comparators[0].value is None
+                for term in terms
+            ):
+                guards.append(statement)
+        assert any(
+            isinstance(statement.body[-1], ast.Return) for statement in guards
+        ), "Optional utilization must take an explicit None early return before multiplication"
+
+    @pytest.mark.parametrize(
+        "device,utilization,budget,cache,percent,ceiling,budget_warning,cache_warning,reason",
+        [
+            (8, None, 1, None, None, None, False, False, "utilization"),
+            (None, 0.5, 1, None, None, None, False, False, "device"),
+            (None, None, 1, None, None, None, False, False, "utilization"),
+            (8, 0.0, 0, None, None, 0, False, False, None),
+            (0, 0.5, 0, None, None, 0, False, False, None),
+            (8, 0.5, 3, None, None, 4, False, False, None),
+            (8, 0.5, 4, 3, None, 4, False, False, None),
+            (8, 0.5, 5, 4, None, 4, True, True, None),
+            (8, 0.5, 3, 5, None, 4, False, True, None),
+            (8, 0.5, 3, None, 0.25, 4, False, False, None),
+            (8, 0.5, 3, 0, 0.25, 4, False, False, None),
+            (8, 0.5, 3, None, 0.0, 4, False, False, None),
+        ],
+        ids=[
+            "missing-utilization",
+            "missing-device",
+            "both-missing",
+            "zero-utilization",
+            "zero-device",
+            "ordinary-no-cache",
+            "exact-budget-cache-under",
+            "over-budget-cache-at",
+            "under-budget-cache-over",
+            "cache-percent",
+            "zero-cache-bytes-precede-percent",
+            "zero-cache-percent",
+        ],
+    )
+    def test_concrete_report_logging(
+        self,
+        caplog,
+        device,
+        utilization,
+        budget,
+        cache,
+        percent,
+        ceiling,
+        budget_warning,
+        cache_warning,
+        reason,
+    ):
+        from vllm_mlx.model_registry import MemoryBudgetReport
+
+        report = MemoryBudgetReport(
+            budget_bytes=budget * GB,
+            device_working_set_bytes=None if device is None else device * GB,
+            gpu_memory_utilization=utilization,
+            gpu_memory_utilization_source="contract fixture",
+            per_engine_cache_limit_bytes=None if cache is None else cache * GB,
+            per_engine_cache_percent=percent,
+            memory_aware_prefix_cache_entries=1,
+            continuous_batching_entries=2,
+            total_entries=3,
+        )
+        before = dataclasses.asdict(report)
+        assert report.allocation_ceiling_bytes == (
+            None if ceiling is None else ceiling * GB
+        )
+        assert report.exceeds_ceiling is budget_warning
+        assert report.cache_limit_exceeds_ceiling is cache_warning
+        with caplog.at_level(logging.INFO, logger="vllm_mlx.model_registry"):
+            log_memory_budget_report(report)
+        records = [r for r in caplog.records if r.name == "vllm_mlx.model_registry"]
+        assert dataclasses.asdict(report) == before
+        assert report.allocation_ceiling_bytes == (
+            None if ceiling is None else ceiling * GB
+        )
+        assert records[0].levelno == logging.INFO
+        warnings = [r for r in records if r.levelno >= logging.WARNING]
+        assert len(warnings) == int(budget_warning) + int(cache_warning)
+        if reason is not None:
+            expected_reason = {
+                "utilization": (
+                    "no continuous-batching entries, and --gpu-memory-utilization "
+                    "installs a Metal limit only for those"
+                ),
+                "device": "MLX cannot report a device working set on this host",
+            }[reason]
+            assert len(records) == 1
+            assert records[0].args == (budget, expected_reason)
+            assert "no Metal allocation ceiling to reconcile" in records[0].getMessage()
+            return
+
+        if cache is not None:
+            cache_description = (
+                f"{cache:.1f} GB per memory-aware prefix-cache engine "
+                "(--cache-memory-mb, 1 of 3 entries)"
+            )
+        elif percent is not None:
+            cache_description = (
+                f"~{percent * 100:.0f}% of available RAM per memory-aware "
+                "prefix-cache engine (--cache-memory-percent, 1 of 3 entries); "
+                "scales at runtime"
+            )
+        else:
+            cache_description = "none configured"
+        assert records[0].args == (
+            budget,
+            ceiling,
+            utilization * 100,
+            device,
+            "contract fixture",
+            cache_description,
+        )
+        assert f"Metal allocation ceiling {ceiling:.1f} GB" in records[0].getMessage()
+        assert cache_description in records[0].getMessage()
+        assert sum("exceeds the Metal" in r.getMessage() for r in warnings) == int(
+            budget_warning
+        )
+        assert sum("at or above the Metal" in r.getMessage() for r in warnings) == int(
+            cache_warning
+        )
+        for record in warnings:
+            if "exceeds the Metal" in record.getMessage():
+                assert record.args == (budget, ceiling, ceiling)
+            else:
+                assert record.args == (cache, ceiling)
+        if not warnings:
+            assert len(records) == 2
+            assert "additional and are not reserved" in records[1].getMessage()
+        else:
+            assert len(records) == 1 + len(warnings)
