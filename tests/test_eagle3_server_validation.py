@@ -118,9 +118,26 @@ def test_load_model_accepts_eagle3_block_size_two(monkeypatch):
             mllm_draft_model="eagle3-drafter",
             mllm_draft_kind="eagle3",
             mllm_draft_block_size=2,
+            eagle3_draft_bits=8,
         )
 
     assert simple_engine.call_args.kwargs["mllm_draft_block_size"] == 2
+    assert simple_engine.call_args.kwargs["eagle3_draft_bits"] == 8
+
+
+@pytest.mark.parametrize(("kind", "bits"), [("mtp", 4), ("eagle3", 3)])
+def test_rejects_invalid_eagle3_quantization(monkeypatch, kind, bits):
+    _install_mlx_stubs(monkeypatch)
+    from vllm_mlx import server
+
+    with pytest.raises(ValueError, match="eagle3_draft_bits"):
+        server.load_model(
+            "target",
+            force_mllm=True,
+            mllm_draft_model="draft",
+            mllm_draft_kind=kind,
+            eagle3_draft_bits=bits,
+        )
 
 
 def test_load_model_keeps_mtp_block_size_one_valid(monkeypatch):

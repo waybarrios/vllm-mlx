@@ -91,7 +91,7 @@ for versions, API transports, reproduction commands, and coverage limits.
 ### Reasoning & advanced
 - **Reasoning extraction**: Qwen3 and DeepSeek-R1 parsers (`--reasoning-parser`)
 - **MoE expert reduction**: `--moe-top-k` for +7-16% on Qwen3-30B-A3B
-- **Speculative decoding**: `--enable-mtp` for supported models
+- **Speculative decoding** with `--enable-mtp` on supported models or [Eagle3 with a trained drafter](docs/guides/multimodal.md#eagle3-draft-decoding) on SimpleEngine
 - **Sparse prefill**: attention-based `--specprefill` for supported model/draft combinations
 
 ### Observability

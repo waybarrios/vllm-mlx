@@ -196,6 +196,7 @@ class SimpleEngine(BaseEngine):
         prefix_trie_cache_memory_mb: int | None = None,
         default_mllm_draft: bool = False,
         model_path: str | None = None,
+        eagle3_draft_bits: int | None = None,
     ):
         """
         Initialize the simple engine.
@@ -219,6 +220,7 @@ class SimpleEngine(BaseEngine):
             max_kv_size: Maximum KV cache size per sequence (0 = unbounded)
             mllm_draft_model: Optional MLLM speculative draft/assistant model path
             mllm_draft_kind: Optional mlx-vlm draft kind, for example "mtp"
+            eagle3_draft_bits: Quantize Eagle3 projections to 4 or 8 bits on load.
             mllm_draft_block_size: Optional speculative block size for mlx-vlm
             prefix_trie_cache: Enable mlx-lm LRUPromptCache on pure-LLM stream_chat
             prefix_trie_cache_size: Maximum prompt-cache trie entries
@@ -261,6 +263,7 @@ class SimpleEngine(BaseEngine):
         self._mllm_draft_model_path = mllm_draft_model
         self._mllm_draft_kind = mllm_draft_kind
         self._mllm_draft_block_size = mllm_draft_block_size
+        self._eagle3_draft_bits = eagle3_draft_bits
         self._prefix_trie_cache_enabled = prefix_trie_cache
         self._prefix_trie_cache_size = max(1, prefix_trie_cache_size)
         self._prefix_trie_cache_memory_mb = prefix_trie_cache_memory_mb
@@ -825,6 +828,7 @@ class SimpleEngine(BaseEngine):
                 draft_model=self._mllm_draft_model_path,
                 draft_kind=self._mllm_draft_kind,
                 draft_block_size=self._mllm_draft_block_size,
+                eagle3_draft_bits=self._eagle3_draft_bits,
                 default_draft_enabled=self._default_mllm_draft,
             )
         else:
@@ -3457,6 +3461,8 @@ class SimpleEngine(BaseEngine):
                     "default_enabled": self._default_mllm_draft,
                     "continuous_batching_supported": False,
                 }
+                if self._eagle3_draft_bits is not None:
+                    stats["speculative"]["draft_bits"] = self._eagle3_draft_bits
             else:
                 loaded_drafter = getattr(self._model, "_draft_model", None)
                 stats["mtp"] = {

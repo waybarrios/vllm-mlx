@@ -259,10 +259,13 @@ def test_serve_parser_accepts_eagle3_mllm_draft_kind():
             "local-test-model",
             "--mllm-draft-kind",
             "eagle3",
+            "--eagle3-draft-bits",
+            "4",
         ]
     )
 
     assert args.mllm_draft_kind == "eagle3"
+    assert args.eagle3_draft_bits == 4
 
 
 def test_serve_command_rejects_eagle3_batching_before_download(monkeypatch, capsys):

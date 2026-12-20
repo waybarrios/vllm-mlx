@@ -8,7 +8,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
-def _install_eagle3_loader(monkeypatch, *, resolved_kind="eagle3", drafter=None):
+def _install_eagle3_loader(
+    monkeypatch, *, resolved_kind="eagle3", drafter=None, raw_config=None
+):
     drafter = drafter or _upstream_eagle3_drafter()
     calls = []
     speculative = ModuleType("mlx_vlm.speculative")
@@ -25,6 +27,8 @@ def _install_eagle3_loader(monkeypatch, *, resolved_kind="eagle3", drafter=None)
     mlx_vlm.speculative = speculative
     speculative.drafters = drafters
     utils = ModuleType("mlx_vlm.utils")
+    utils.get_model_path = lambda path: path
+    utils.load_config = lambda path: raw_config or {}
     utils.load = lambda path: pytest.fail("Eagle3 must not load a drafter processor")
     monkeypatch.setitem(sys.modules, "mlx_vlm", mlx_vlm)
     monkeypatch.setitem(sys.modules, "mlx_vlm.speculative", speculative)
@@ -80,6 +84,148 @@ def test_eagle3_loader_uses_model_only_drafter_and_retains_resolved_kind(monkeyp
     assert calls[0] == ("eagle3-drafter", "eagle3")
     assert calls[1][0] is model.model
     assert calls[1][2] == "eagle3"
+
+
+def test_eagle3_speculators_uses_target_depth_for_omitted_layers(monkeypatch):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    # mlx-vlm 0.8.1 derives these defaults from the one-layer drafter.
+    drafter = _upstream_eagle3_drafter(
+        capture_layer_ids=[1, 0, 0], target_layer_ids=[2, 0, 0]
+    )
+    _install_eagle3_loader(
+        monkeypatch, drafter=drafter, raw_config={"speculators_model_type": "eagle3"}
+    )
+    model = MLXMultimodalLM("target", draft_model="draft", draft_kind="eagle3")
+    model.model = _eagle3_target(layer_count=32)
+    config = model._load_draft_model().config
+    assert config.target_layer_ids == [2, 16, 29]
+    assert config.capture_layer_ids == [1, 15, 28]
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["capture_layer_ids", "target_layer_ids", "eagle_aux_hidden_state_layer_ids"],
+)
+def test_eagle3_keeps_explicit_invalid_layers_for_validation(monkeypatch, field):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = _upstream_eagle3_drafter(capture_layer_ids=[1, 0, 0])
+    _install_eagle3_loader(
+        monkeypatch,
+        drafter=drafter,
+        raw_config={"speculators_model_type": "eagle3", field: [1, 0, 0]},
+    )
+    model = MLXMultimodalLM("target", draft_model="draft", draft_kind="eagle3")
+    model.model = _eagle3_target(layer_count=32)
+    with pytest.raises(ValueError, match="duplicates"):
+        model._load_draft_model()
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_eagle3_only_quantizes_drafter_projections(monkeypatch, bits):
+    nn = pytest.importorskip("mlx.nn")
+    mx = pytest.importorskip("mlx.core")
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = nn.Module()
+    drafter.config = _upstream_eagle3_drafter().config
+    drafter.fc = nn.Linear(64, 64, bias=False)
+    drafter.lm_head = nn.Linear(64, 64, bias=False)
+    drafter.embed_tokens = nn.Embedding(64, 64)
+    drafter.d2t = mx.arange(64)
+    drafter.set_dtype(mx.bfloat16)
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM(
+        "target", draft_model="draft", draft_kind="eagle3", eagle3_draft_bits=bits
+    )
+    model.model = _eagle3_target()
+    lm = model.model.language_model
+    lm.lm_head = nn.Linear(64, 64)
+    lm.model = SimpleNamespace(embed_tokens=nn.Embedding(64, 64))
+    lm.model.embed_tokens.set_dtype(mx.float16)
+    loaded = model._load_draft_model()
+    assert loaded.fc.bits == loaded.lm_head.bits == bits
+    assert loaded.fc.scales.dtype == mx.float16
+    assert type(loaded.embed_tokens) is nn.Embedding
+    assert loaded.embed_tokens.weight.dtype == mx.bfloat16
+    assert loaded.d2t.dtype == mx.int32
+    assert type(lm.lm_head) is nn.Linear
+
+
+def test_eagle3_rejects_requantizing_a_packed_drafter(monkeypatch):
+    nn = pytest.importorskip("mlx.nn")
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = nn.Module()
+    drafter.config = _upstream_eagle3_drafter().config
+    drafter.fc = nn.QuantizedLinear(64, 64, bits=4)
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM(
+        "target", draft_model="draft", draft_kind="eagle3", eagle3_draft_bits=8
+    )
+    model.model = _eagle3_target()
+    with pytest.raises(ValueError, match="already quantized"):
+        model._load_draft_model()
+    assert drafter.fc.bits == 4
+
+
+def test_eagle3_rejects_ignored_cache_limit():
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    with pytest.raises(ValueError, match="--max-kv-size"):
+        MLXMultimodalLM(
+            "target", draft_model="draft", draft_kind="eagle3", max_kv_size=128
+        )
+
+
+def test_eagle3_rejects_gemma4_moe_before_serving(monkeypatch):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    _install_eagle3_loader(monkeypatch)
+    model = MLXMultimodalLM("target", draft_model="draft", draft_kind="eagle3")
+    model.model = _eagle3_target()
+    model.model.language_model.config.model_type = "gemma4_text"
+    model.model.language_model.config.enable_moe_block = True
+    with pytest.raises(ValueError, match="Gemma 4 MoE"):
+        model._load_draft_model()
+
+
+def test_qwen3_eagle3_verification_replays_full_prompt_and_resets(monkeypatch):
+    nn = pytest.importorskip("mlx.nn")
+    mx = pytest.importorskip("mlx.core")
+    verifier = pytest.importorskip("mlx_vlm.models.quantized_verifier")
+    from vllm_mlx.models.eagle3 import prepare_qwen3_verifier
+
+    ids = mx.array([[1, 2, 3, 4]])
+    target = nn.Module()
+    target.language_model = nn.Module()
+    target.language_model.proj = nn.QuantizedLinear(64, 64, bits=4)
+    seen = []
+    drafter = SimpleNamespace(
+        prefill_from_target_hidden=lambda tokens, hidden: seen.append(tokens.tolist())
+    )
+    calls = []
+
+    def project(layer, x):
+        calls.append(x.shape)
+        return layer(x)
+
+    monkeypatch.setattr(verifier, "optimized_affine_linear", project)
+    prepare_qwen3_verifier(target, drafter)
+    proj = target.language_model.proj
+    x = mx.ones((1, 2, 64))
+    assert target.chunked_prefill_policy(input_ids=ids, draft_model=drafter)
+    proj(x)
+    assert not calls
+    drafter.prefill_from_target_hidden(ids[:, -1:], mx.ones((1, 4, 64)))
+    assert seen == [ids.tolist()]
+    proj(x)
+    proj(x[:, :1])
+    assert calls == [x.shape]
+    target.chunked_prefill_policy(input_ids=ids, draft_model=None)
+    proj(x)
+    assert calls == [x.shape]
 
 
 def test_eagle3_preflight_reads_capture_layers_from_upstream_drafter(monkeypatch):
