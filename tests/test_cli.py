@@ -309,10 +309,21 @@ def test_serve_command_rejects_eagle3_batching_before_download(monkeypatch, caps
     )
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"mllm_draft_block_size": 1}, "Eagle3 draft block size must be at least 2"),
+        ({"max_kv_size": 256}, "Eagle3 cannot enforce --max-kv-size"),
+        (
+            {"eagle3_draft_bits": 4, "mllm_draft_model": None},
+            "--eagle3-draft-bits requires --mllm-draft-model",
+        ),
+    ],
+)
 def test_serve_command_rejects_eagle3_block_size_below_two_before_download(
-    monkeypatch, capsys
+    monkeypatch, capsys, overrides, message
 ):
-    """Eagle3 block size one must fail before a model download begins."""
+    """Invalid Eagle3 settings must fail before a model download begins."""
     import vllm_mlx
     from vllm_mlx import cli
     from vllm_mlx.utils import download
@@ -335,17 +346,14 @@ def test_serve_command_rejects_eagle3_block_size_below_two_before_download(
         lambda *args, **kwargs: pytest.fail("model download must not start"),
     )
 
+    args = _serve_args(
+        mllm=True, mllm_draft_model="eagle3-drafter", mllm_draft_kind="eagle3"
+    )
+    vars(args).update(overrides)
     with pytest.raises(SystemExit):
-        cli.serve_command(
-            _serve_args(
-                mllm=True,
-                mllm_draft_model="eagle3-drafter",
-                mllm_draft_kind="eagle3",
-                mllm_draft_block_size=1,
-            )
-        )
+        cli.serve_command(args)
 
-    assert "Eagle3 draft block size must be at least 2" in capsys.readouterr().out
+    assert message in capsys.readouterr().out
 
 
 def test_memory_budget_help_describes_scope_and_limitations(capsys):

@@ -237,6 +237,10 @@ class SimpleEngine(BaseEngine):
         self._trust_remote_code = trust_remote_code
         self._enable_cache = enable_cache
         self._is_mllm = force_mllm or is_mllm_model(self._model_path)
+        if mllm_draft_model and mllm_draft_kind == "eagle3" and not self._is_mllm:
+            raise ValueError(
+                "Eagle3 requires the mlx-vlm backend. Set force_mllm=True for text models."
+            )
         self._mtp = mtp
         self._mtp_num_draft_tokens = mtp_num_draft_tokens
         self._prefill_step_size = prefill_step_size

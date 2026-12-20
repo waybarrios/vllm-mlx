@@ -170,6 +170,29 @@ def test_eagle3_rejects_requantizing_a_packed_drafter(monkeypatch):
     assert drafter.fc.bits == 4
 
 
+@pytest.mark.parametrize("block_size", [0, 1])
+def test_eagle3_rejects_short_blocks_in_python(block_size):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    with pytest.raises(ValueError, match="Eagle3 draft block size must be at least 2"):
+        MLXMultimodalLM(
+            "target",
+            draft_model="draft",
+            draft_kind="eagle3",
+            draft_block_size=block_size,
+        )
+
+
+def test_eagle3_rejects_plain_text_engine_without_mllm(monkeypatch):
+    from vllm_mlx.engine import simple
+
+    monkeypatch.setattr(simple, "is_mllm_model", lambda name: False)
+    with pytest.raises(ValueError, match="force_mllm"):
+        simple.SimpleEngine(
+            "target", mllm_draft_model="draft", mllm_draft_kind="eagle3"
+        )
+
+
 def test_eagle3_rejects_ignored_cache_limit():
     from vllm_mlx.models.mllm import MLXMultimodalLM
 
@@ -226,6 +249,35 @@ def test_qwen3_eagle3_verification_replays_full_prompt_and_resets(monkeypatch):
     target.chunked_prefill_policy(input_ids=ids, draft_model=None)
     proj(x)
     assert calls == [x.shape]
+
+
+@pytest.mark.parametrize("length", [2, 9])
+def test_qwen3_verifier_fallback_preserves_token_order(monkeypatch, length):
+    nn = pytest.importorskip("mlx.nn")
+    mx = pytest.importorskip("mlx.core")
+    verifier = pytest.importorskip("mlx_vlm.models.quantized_verifier")
+    from vllm_mlx.models.eagle3 import prepare_qwen3_verifier
+
+    target = nn.Module()
+    target.language_model = nn.Module()
+    projection = nn.QuantizedLinear(64, 64, bits=4)
+    target.language_model.proj = projection
+    drafter = SimpleNamespace(prefill_from_target_hidden=lambda ids, hidden: None)
+    calls = []
+    monkeypatch.setattr(
+        verifier, "optimized_affine_linear", lambda layer, x: calls.append(x.shape)
+    )
+    prepare_qwen3_verifier(target, drafter)
+    ids = mx.array([[1]])
+    target.chunked_prefill_policy(input_ids=ids, draft_model=drafter)
+    drafter.prefill_from_target_hidden(ids, mx.ones((1, 1, 64)))
+    x = mx.arange(length * 64, dtype=mx.float32).reshape(1, length, 64)
+    expected = mx.concatenate(
+        [projection(t) for t in mx.split(x, length, axis=1)], axis=1
+    )
+    actual = target.language_model.proj(x)
+    assert calls == ([x.shape] if length <= 8 else [])
+    assert mx.array_equal(actual, expected).item()
 
 
 def test_eagle3_preflight_reads_capture_layers_from_upstream_drafter(monkeypatch):

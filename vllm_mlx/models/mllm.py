@@ -1754,10 +1754,13 @@ class MLXMultimodalLM:
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.default_draft_enabled = default_draft_enabled
-        if draft_model and draft_kind == "eagle3" and max_kv_size:
-            raise ValueError(
-                "Eagle3 cannot enforce --max-kv-size. Omit the limit or the drafter."
-            )
+        if draft_model and draft_kind == "eagle3":
+            if draft_block_size is not None and draft_block_size < 2:
+                raise ValueError("Eagle3 draft block size must be at least 2")
+            if max_kv_size:
+                raise ValueError(
+                    "Eagle3 cannot enforce --max-kv-size. Omit the limit or the drafter."
+                )
         if eagle3_draft_bits is not None and (
             eagle3_draft_bits not in (4, 8) or draft_kind != "eagle3" or not draft_model
         ):
