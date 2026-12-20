@@ -105,6 +105,14 @@ def serve_command(args):
     mllm_draft_model = getattr(args, "mllm_draft_model", None)
     mllm_draft_kind = getattr(args, "mllm_draft_kind", None)
     mllm_draft_block_size = getattr(args, "mllm_draft_block_size", None)
+    eagle3_draft_bits = getattr(args, "eagle3_draft_bits", None)
+    if eagle3_draft_bits is not None and (
+        not mllm_draft_model or mllm_draft_kind != "eagle3"
+    ):
+        print(
+            "Error: --eagle3-draft-bits requires --mllm-draft-model and --mllm-draft-kind eagle3"
+        )
+        sys.exit(1)
     default_mllm_draft = getattr(args, "default_mllm_draft", False)
     if mllm_draft_model and models_config:
         print("Error: --mllm-draft-model cannot be used with --models-config")
@@ -115,11 +123,27 @@ def serve_command(args):
     if default_mllm_draft and not mllm_draft_model:
         print("Error: --default-mllm-draft requires --mllm-draft-model")
         sys.exit(1)
+    if mllm_draft_model and mllm_draft_kind == "eagle3" and max_kv_size:
+        print(
+            "Error: Eagle3 cannot enforce --max-kv-size. Omit the limit or the drafter."
+        )
+        sys.exit(1)
+    if mllm_draft_model and args.continuous_batching and mllm_draft_kind == "eagle3":
+        print("Error: Eagle3 uses SimpleEngine and cannot use continuous batching")
+        sys.exit(1)
     if mllm_draft_model and args.continuous_batching and mllm_draft_kind != "mtp":
         print(
             "Error: --mllm-draft-model with --continuous-batching "
             "requires --mllm-draft-kind mtp"
         )
+        sys.exit(1)
+    if (
+        mllm_draft_model
+        and mllm_draft_kind == "eagle3"
+        and mllm_draft_block_size is not None
+        and mllm_draft_block_size < 2
+    ):
+        print("Error: Eagle3 draft block size must be at least 2")
         sys.exit(1)
     if mllm_draft_block_size is not None and mllm_draft_block_size <= 0:
         print("Error: --mllm-draft-block-size must be a positive integer")
@@ -481,6 +505,7 @@ def serve_command(args):
             mllm_draft_model=mllm_draft_model,
             mllm_draft_kind=mllm_draft_kind,
             mllm_draft_block_size=mllm_draft_block_size,
+            eagle3_draft_bits=eagle3_draft_bits,
             default_mllm_draft=default_mllm_draft,
             warm_prompts_path=getattr(args, "warm_prompts", None),
             auto_unload_idle_seconds=args.auto_unload_idle_seconds,
@@ -1464,8 +1489,18 @@ Examples:
         "--mllm-draft-kind",
         type=str,
         default=None,
-        choices=["mtp"],
-        help="mlx-vlm draft kind for --mllm-draft-model.",
+        choices=["mtp", "eagle3"],
+        help=(
+            "mlx-vlm draft kind for --mllm-draft-model. Eagle3 uses "
+            "SimpleEngine and cannot use continuous batching."
+        ),
+    )
+    serve_parser.add_argument(
+        "--eagle3-draft-bits",
+        type=int,
+        choices=(4, 8),
+        default=None,
+        help="Quantize Eagle3 linear layers at load time. Leaves the target unchanged.",
     )
     serve_parser.add_argument(
         "--mllm-draft-block-size",

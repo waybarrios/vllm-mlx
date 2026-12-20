@@ -2025,6 +2025,7 @@ class TestSimpleEngineConcurrency:
             def __init__(self):
                 self.model = object()
                 self.loaded = False
+                self.draft_kind = "dflash"
 
             def load(self):
                 self.loaded = True

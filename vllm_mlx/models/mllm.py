@@ -314,6 +314,7 @@ def _build_mllm_chat_messages(
     all_image_urls: list[str],
     video_frame_counts: dict[int, int],
     video_audio_counts: dict[int, int] | None = None,
+    model_type: str | None = None,
 ) -> list[dict]:
     """Build chat-template messages without reordering multimodal content parts."""
     chat_messages: list[dict] = []
@@ -329,6 +330,14 @@ def _build_mllm_chat_messages(
             video_frame_count=video_frame_counts.get(msg_idx, 0),
             video_audio_count=(video_audio_counts or {}).get(msg_idx, 0),
         )
+        # These text templates expect strings. Lists can break rendering or
+        # leak the representation of the content parts into the prompt.
+        if (
+            model_type in ("mistral", "llama", "qwen3")
+            and isinstance(content, list)
+            and all(part["type"] == "text" for part in content)
+        ):
+            content = "".join(part["text"] for part in content)
         chat_message = {"role": role, "content": content}
 
         if role == "assistant":
@@ -466,8 +475,8 @@ def load_assistant_drafter(model_path: str):
     for its own regular models) instead of assuming a single fixed
     architecture. This covers the MTP drafter families mlx-vlm ships under
     ``mlx_vlm.speculative.drafters`` (``gemma4_assistant``, ``qwen3_5_mtp``,
-    ``deepseek_v4_mtp``, ...) with one code path. Other speculative modes such
-    as Eagle3 and DFlash require generation paths vllm-mlx does not expose yet.
+    ``deepseek_v4_mtp``, ...) with one code path. Eagle3 uses a separate
+    loader in ``MLXMultimodalLM._load_draft_model`` on SimpleEngine.
 
     Deliberately uses ``load_model`` rather than ``mlx_vlm.utils.load``:
     standalone assistant/MTP drafters are small predictor heads, not
@@ -558,6 +567,131 @@ def load_gemma4_assistant_drafter(model_path: str):
     mx.eval(model.parameters())
     model.eval()
     return model
+
+
+def _eagle3_metadata_value(model, name: str):
+    """Return comparable model metadata when the model exposes it."""
+    config = getattr(model, "config", None)
+    candidates = (model, config, getattr(config, "text_config", None))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        value = (
+            candidate.get(name)
+            if isinstance(candidate, dict)
+            else getattr(candidate, name, None)
+        )
+        if value is not None:
+            return value
+    return None
+
+
+def _eagle3_config_value(config, name: str):
+    if isinstance(config, dict):
+        return config.get(name)
+    return getattr(config, name, None)
+
+
+def _eagle3_drafter_target_metadata_value(drafter, name: str):
+    """Return Eagle3 metadata that describes the target, not the drafter."""
+    target_name = f"target_{name}"
+    config = getattr(drafter, "config", None)
+    for candidate in (drafter, config):
+        value = _eagle3_config_value(candidate, target_name)
+        if value is not None:
+            return value
+    transformer_config = _eagle3_config_value(config, "transformer_layer_config")
+    return _eagle3_config_value(transformer_config, name)
+
+
+def _validate_eagle3_target(target, drafter, raw_config: dict) -> None:
+    """Validate the target capabilities required by mlx-vlm Eagle3."""
+    language_model = getattr(target, "language_model", target)
+    if _eagle3_metadata_value(
+        language_model, "model_type"
+    ) == "gemma4_text" and _eagle3_metadata_value(language_model, "enable_moe_block"):
+        raise ValueError(
+            "Gemma 4 MoE with Eagle3 can change greedy output. Omit the drafter and use target-only generation."
+        )
+    rollback = getattr(language_model, "rollback_speculative_cache", None)
+    if not callable(rollback):
+        raise ValueError(
+            "Eagle3 target is incompatible: language model must provide "
+            "callable rollback_speculative_cache"
+        )
+
+    layers = getattr(language_model, "layers", None)
+    layer_count = None
+    if layers is not None:
+        try:
+            layer_count = len(layers)
+        except TypeError:
+            pass
+    if layer_count is None:
+        layer_count = _eagle3_metadata_value(language_model, "num_hidden_layers")
+
+    drafter_config = getattr(drafter, "config", None)
+    # Speculators defaults refer to the verifier depth. mlx-vlm 0.8.1
+    # otherwise uses the single draft layer and selects [1, 0, 0].
+    layer_fields = (
+        "target_layer_ids",
+        "capture_layer_ids",
+        "eagle_aux_hidden_state_layer_ids",
+    )
+    if (
+        raw_config.get("speculators_model_type") == "eagle3"
+        and not any(key in raw_config for key in layer_fields)
+        and isinstance(layer_count, int)
+    ):
+        ids = [2, layer_count // 2, layer_count - 3]
+        drafter_config.target_layer_ids = ids
+        drafter_config.capture_layer_ids = [index - 1 for index in ids]
+    capture_layer_ids = _eagle3_config_value(drafter_config, "capture_layer_ids")
+    if capture_layer_ids is None:
+        capture_layer_ids = _eagle3_config_value(drafter_config, "target_layer_ids")
+    if not capture_layer_ids or not all(
+        isinstance(layer_id, int) and not isinstance(layer_id, bool)
+        for layer_id in capture_layer_ids
+    ):
+        raise ValueError(
+            "Eagle3 target is incompatible: capture_layer_ids must be a non-empty "
+            "sequence of integers"
+        )
+    if len(capture_layer_ids) != 3:
+        raise ValueError(
+            "Eagle3 target is incompatible: capture_layer_ids must contain exactly "
+            "three layer IDs"
+        )
+    if len(set(capture_layer_ids)) != len(capture_layer_ids):
+        raise ValueError(
+            "Eagle3 target is incompatible: capture_layer_ids must not contain duplicates"
+        )
+    if any(layer_id < 0 for layer_id in capture_layer_ids):
+        raise ValueError(
+            "Eagle3 target is incompatible: capture_layer_ids must not contain "
+            "negative values"
+        )
+
+    if layer_count is not None and any(
+        layer_id >= layer_count for layer_id in capture_layer_ids
+    ):
+        raise ValueError(
+            "Eagle3 target is incompatible: capture_layer_ids contains a layer "
+            "outside the target layer count"
+        )
+
+    for property_name in ("hidden_size", "vocab_size"):
+        target_value = _eagle3_metadata_value(language_model, property_name)
+        drafter_value = _eagle3_drafter_target_metadata_value(drafter, property_name)
+        if (
+            target_value is not None
+            and drafter_value is not None
+            and target_value != drafter_value
+        ):
+            raise ValueError(
+                f"Eagle3 target is incompatible: {property_name} differs "
+                f"(target={target_value}, drafter={drafter_value})"
+            )
 
 
 class MTPDrafterLoadError(RuntimeError):
@@ -1596,6 +1730,7 @@ class MLXMultimodalLM:
         draft_kind: str | None = None,
         draft_block_size: int | None = None,
         default_draft_enabled: bool = False,
+        eagle3_draft_bits: int | None = None,
     ):
         """
         Initialize the MLX multimodal language model.
@@ -1609,6 +1744,7 @@ class MLXMultimodalLM:
             draft_model: Optional MLLM speculative draft/assistant model path.
             draft_kind: Optional mlx-vlm draft kind, for example "mtp".
             draft_block_size: Optional speculative block size passed to mlx-vlm.
+            eagle3_draft_bits: Optional 4- or 8-bit quantization of Eagle3 projections.
         """
         self.model_name = model_name
         self.trust_remote_code = trust_remote_code
@@ -1618,6 +1754,20 @@ class MLXMultimodalLM:
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.default_draft_enabled = default_draft_enabled
+        if draft_model and draft_kind == "eagle3":
+            if draft_block_size is not None and draft_block_size < 2:
+                raise ValueError("Eagle3 draft block size must be at least 2")
+            if max_kv_size:
+                raise ValueError(
+                    "Eagle3 cannot enforce --max-kv-size. Omit the limit or the drafter."
+                )
+        if eagle3_draft_bits is not None and (
+            eagle3_draft_bits not in (4, 8) or draft_kind != "eagle3" or not draft_model
+        ):
+            raise ValueError(
+                "eagle3_draft_bits requires an Eagle3 drafter and 4 or 8 bits"
+            )
+        self.eagle3_draft_bits = eagle3_draft_bits
 
         self.model: Any | None = None
         self.processor: Any | None = None
@@ -1684,6 +1834,33 @@ class MLXMultimodalLM:
     def _load_draft_model(self):
         if self.draft_kind == "mtp":
             return load_mtp_drafter(self.draft_model_path, target_model=self.model)
+
+        if self.draft_kind == "eagle3":
+            from mlx_vlm.speculative import load_drafter
+            from mlx_vlm.speculative.drafters import validate_drafter_compatibility
+            from mlx_vlm.utils import get_model_path, load_config
+
+            requested_kind = self.draft_kind
+            path = get_model_path(self.draft_model_path)
+            draft_model, resolved_kind = load_drafter(str(path), kind="eagle3")
+            if requested_kind != resolved_kind:
+                raise ValueError(
+                    "MLLM draft kind mismatch: requested "
+                    f"'{requested_kind}', resolved '{resolved_kind}' for checkpoint "
+                    f"'{self.draft_model_path}'"
+                )
+            _validate_eagle3_target(self.model, draft_model, load_config(path))
+            validate_drafter_compatibility(self.model, draft_model, resolved_kind)
+            if self.eagle3_draft_bits is not None:
+                from .eagle3 import quantize_eagle3_drafter
+
+                quantize_eagle3_drafter(self.model, draft_model, self.eagle3_draft_bits)
+            if getattr(self.model, "model_type", None) == "qwen3":
+                from .eagle3 import prepare_qwen3_verifier
+
+                prepare_qwen3_verifier(self.model, draft_model)
+            self.draft_kind = resolved_kind
+            return draft_model
 
         from mlx_vlm.utils import load
 
@@ -2508,6 +2685,7 @@ class MLXMultimodalLM:
             all_image_urls=all_image_urls,
             video_frame_counts=_msg_video_frame_counts,
             video_audio_counts={k: len(v) for k, v in _msg_extra_audio.items()},
+            model_type=getattr(self.model, "model_type", None),
         )
 
         # Process images
@@ -2910,6 +3088,7 @@ class MLXMultimodalLM:
             all_image_urls=all_image_urls,
             video_frame_counts=_msg_video_frame_counts,
             video_audio_counts={k: len(v) for k, v in _msg_extra_audio.items()},
+            model_type=getattr(self.model, "model_type", None),
         )
 
         all_images = []

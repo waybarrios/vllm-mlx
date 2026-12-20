@@ -4417,6 +4417,7 @@ def load_model(
     lazy_load_model: bool = False,
     default_mllm_draft: bool = False,
     model_path: str | None = None,
+    eagle3_draft_bits: int | None = None,
 ):
     """
     Load a model (auto-detects MLLM vs LLM).
@@ -4444,6 +4445,7 @@ def load_model(
         mllm_draft_model: Optional MLLM speculative draft/assistant model path.
         mllm_draft_kind: Optional mlx-vlm draft kind, for example "mtp".
         mllm_draft_block_size: Optional speculative block size passed to mlx-vlm.
+        eagle3_draft_bits: Optional 4- or 8-bit quantization of Eagle3 projections.
         auto_unload_idle_seconds: Idle time before auto-unloading the main model.
             When non-zero, the main model is managed through lifecycle
             residency instead of being loaded immediately in this function.
@@ -4470,14 +4472,29 @@ def load_model(
         raise ValueError("Max request tokens must be at least 1")
     if max_tokens > max_request_tokens:
         raise ValueError("Default max tokens cannot exceed max request tokens")
+    if eagle3_draft_bits is not None and (
+        eagle3_draft_bits not in (4, 8)
+        or not mllm_draft_model
+        or mllm_draft_kind != "eagle3"
+    ):
+        raise ValueError("eagle3_draft_bits requires an Eagle3 drafter and 4 or 8 bits")
     if mllm_draft_model and not force_mllm:
         raise ValueError("MLLM draft models require force_mllm/--mllm")
     if default_mllm_draft and not mllm_draft_model:
         raise ValueError("default_mllm_draft requires an MLLM draft model")
+    if mllm_draft_model and use_batching and mllm_draft_kind == "eagle3":
+        raise ValueError("Eagle3 uses SimpleEngine and cannot use continuous batching")
     if mllm_draft_model and use_batching and mllm_draft_kind != "mtp":
         raise ValueError(
             "Continuous-batching MLLM draft models require mllm_draft_kind='mtp'"
         )
+    if (
+        mllm_draft_model
+        and mllm_draft_kind == "eagle3"
+        and mllm_draft_block_size is not None
+        and mllm_draft_block_size < 2
+    ):
+        raise ValueError("Eagle3 draft block size must be at least 2")
     if mllm_draft_block_size is not None and mllm_draft_block_size <= 0:
         raise ValueError("MLLM draft block size must be a positive integer")
     if mllm_draft_model and (auto_unload_idle_seconds > 0 or lazy_load_model):
@@ -4619,6 +4636,7 @@ def load_model(
             mllm_draft_model=mllm_draft_model,
             mllm_draft_kind=mllm_draft_kind,
             mllm_draft_block_size=mllm_draft_block_size,
+            eagle3_draft_bits=eagle3_draft_bits,
             prefix_trie_cache=prefix_trie_cache,
             prefix_trie_cache_size=prefix_trie_cache_size,
             prefix_trie_cache_memory_mb=prefix_trie_cache_memory_mb,
@@ -4837,7 +4855,7 @@ async def status():
     # Extract batch_generator throughput when available (MLLM scheduler).
     bg = stats.get("batch_generator", {})
 
-    return {
+    payload = {
         "status": "running" if stats.get("running") else "stopped",
         "model": _model_name,
         "residency": lifecycle,
@@ -4862,6 +4880,9 @@ async def status():
         "mtp": stats.get("mtp") or {"enabled": False},
         "requests": stats.get("requests", []),
     }
+    if "speculative" in stats:
+        payload["speculative"] = stats["speculative"]
+    return payload
 
 
 @app.get("/v1/cache/stats", dependencies=[Depends(verify_api_key)])
@@ -8423,6 +8444,7 @@ def main():
         mllm_draft_model=args.mllm_draft_model,
         mllm_draft_kind=args.mllm_draft_kind,
         mllm_draft_block_size=args.mllm_draft_block_size,
+        eagle3_draft_bits=args.eagle3_draft_bits,
         prefix_trie_cache=args.prefix_trie_cache,
         prefix_trie_cache_size=args.prefix_trie_cache_size,
         prefix_trie_cache_memory_mb=args.prefix_trie_cache_memory_mb,
@@ -8503,8 +8525,18 @@ Examples:
         "--mllm-draft-kind",
         type=str,
         default=None,
-        choices=["mtp"],
-        help="mlx-vlm draft kind for --mllm-draft-model.",
+        choices=["mtp", "eagle3"],
+        help=(
+            "mlx-vlm draft kind for --mllm-draft-model. Eagle3 uses "
+            "SimpleEngine and cannot use continuous batching."
+        ),
+    )
+    parser.add_argument(
+        "--eagle3-draft-bits",
+        type=int,
+        choices=(4, 8),
+        default=None,
+        help="Quantize Eagle3 linear layers at load time. Leaves the target unchanged.",
     )
     parser.add_argument(
         "--mllm-draft-block-size",
