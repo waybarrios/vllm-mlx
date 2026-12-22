@@ -130,12 +130,16 @@ class MCPClient:
                 )
                 return True
 
+            except asyncio.CancelledError:
+                await self._close_connection()
+                raise
             except Exception as e:
                 await self._close_connection()
-                self._tools = []
                 self._state = MCPServerState.ERROR
                 self._error = str(e)
-                logger.error(f"Failed to connect to MCP server '{self.name}': {e}")
+                logger.error(
+                    "Failed to connect to MCP server '%s'", self.name, exc_info=True
+                )
                 return False
 
     async def _connect_stdio(self):
@@ -231,12 +235,14 @@ class MCPClient:
                 return
 
             await self._close_connection()
-            self._state = MCPServerState.DISCONNECTED
-            self._tools = []
             logger.info(f"Disconnected from MCP server '{self.name}'")
 
     async def _close_connection(self):
         """Close opened SDK contexts without acquiring the client lock."""
+        self._state = MCPServerState.DISCONNECTED
+        self._tools = []
+        self._read = self._write = None
+        cancelled = None
         for attr in ("_session", "_stdio_client", "_sse_client"):
             context = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -244,10 +250,16 @@ class MCPClient:
                 continue
             try:
                 await context.__aexit__(None, None, None)
-            except Exception as e:
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except Exception:
                 logger.warning(
-                    f"Error closing MCP connection context for '{self.name}': {e}"
+                    "Error closing MCP connection context for '%s'",
+                    self.name,
+                    exc_info=True,
                 )
+        if cancelled is not None:
+            raise cancelled
 
     async def call_tool(
         self,

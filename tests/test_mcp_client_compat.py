@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Focused MCP SDK compatibility and failed-connect cleanup tests."""
 
-from types import SimpleNamespace
 import asyncio
+import sys
+from types import SimpleNamespace
 
+import anyio
 import pytest
 
 from vllm_mlx.mcp.client import MCPClient
-from vllm_mlx.mcp.types import MCPServerState, MCPTransport
+from vllm_mlx.mcp.types import MCPServerState, MCPTool, MCPTransport
 
 
 def _client() -> MCPClient:
@@ -130,3 +132,75 @@ async def test_connect_closes_partial_contexts_and_returns_promptly(monkeypatch)
     assert client._tools == []
     assert session_context.exited == 1
     assert stdio_context.exited == 1
+
+
+@pytest.mark.anyio
+async def test_cancelled_disconnect_clears_state_and_allows_reconnect(monkeypatch):
+    client = _client()
+    started = asyncio.Event()
+    transport_closed = asyncio.Event()
+
+    class Session:
+        async def __aexit__(self, *_args):
+            started.set()
+            await asyncio.Event().wait()
+
+    class Transport:
+        async def __aexit__(self, *_args):
+            transport_closed.set()
+
+    client._state = MCPServerState.CONNECTED
+    client._session = Session()
+    client._stdio_client = Transport()
+    client._tools = [MCPTool(server_name="test", name="stale", description="")]
+    task = asyncio.create_task(client.disconnect())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert transport_closed.is_set()
+    assert client.state is MCPServerState.DISCONNECTED
+    assert client.tools == []
+
+    async def reconnect():
+        raise RuntimeError("new connection attempted")
+
+    monkeypatch.setattr(client, "_connect_stdio", reconnect)
+    assert await client.connect() is False
+    assert client.get_status().error == "new connection attempted"
+
+
+@pytest.mark.anyio
+async def test_connect_discover_and_call_over_real_sdk_stdio(tmp_path):
+    server = tmp_path / "mcp_server.py"
+    server.write_text(
+        "try:\n"
+        "    from mcp.server.mcpserver import MCPServer\n"
+        "except ImportError:\n"
+        "    from mcp.server.fastmcp import FastMCP as MCPServer\n"
+        "server = MCPServer('compatibility')\n"
+        "@server.tool()\n"
+        "def example(count: int) -> str:\n"
+        "    if count < 0:\n"
+        "        raise ValueError('count must be nonnegative')\n"
+        "    return f'count={count}'\n"
+        "server.run(transport='stdio')\n"
+    )
+    client = _client()
+    client.config.command = sys.executable
+    client.config.args = [str(server)]
+    client.config.timeout = 5
+    with anyio.fail_after(20):
+        assert await client.connect(), client.get_status()
+        try:
+            assert (
+                client.tools[0].input_schema["properties"]["count"]["type"] == "integer"
+            )
+            result = await client.call_tool("example", {"count": 3})
+            assert result.content == "count=3" and not result.is_error
+            assert (await client.call_tool("example", {"count": -1})).is_error
+        finally:
+            await client.disconnect()
+    assert not client.is_connected and not client.tools
