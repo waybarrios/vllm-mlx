@@ -9,15 +9,18 @@ modeling stack at inference time — only the tokenizer is needed
 from transformers.
 """
 
+from typing import cast
+
 import mlx.core as mx
 import mlx.nn as nn
 
 
 def classifier_forward(
     input_ids: mx.array,
-    attention_mask: mx.array,
+    attention_mask: mx.array | None,
     weights: dict[str, mx.array],
     config: dict,
+    token_type_ids: mx.array | None = None,
 ) -> mx.array:
     """
     Run a BERT-family classifier forward pass on MLX.
@@ -27,6 +30,10 @@ def classifier_forward(
         attention_mask: (batch, seq_len) attention mask (1=attend, 0=pad).
         weights: Dict mapping weight name -> mx.array.
         config: Model config dict (from config.json).
+        token_type_ids: (batch, seq_len) segment IDs from the tokenizer.
+            BERT cross-encoders train the document segment as type 1 (#880).
+            None falls back to zeros, for tokenizers that emit no segment
+            IDs (RoBERTa/XLM-R families).
 
     Returns:
         logits: (batch, num_labels) classification logits.
@@ -51,7 +58,12 @@ def classifier_forward(
 
     batch_size, seq_len = input_ids.shape
     position_ids = _position_ids_for_config(config, input_ids, attention_mask)
-    token_type_ids = mx.zeros_like(input_ids)
+    if token_type_ids is None:
+        token_type_ids = mx.zeros_like(input_ids)
+    else:
+        # MLX does not bounds-check lookups, so IDs outside the table use row 0.
+        in_table = (token_type_ids >= 0) & (token_type_ids < tok_type_emb.shape[0])
+        token_type_ids = mx.where(in_table, token_type_ids, 0)
 
     hidden = word_emb[input_ids] + pos_emb[position_ids] + tok_type_emb[token_type_ids]
     hidden = _layer_norm(hidden, ln_w, ln_b, eps)
@@ -75,7 +87,8 @@ def classifier_forward(
     pooler_w = weights.get(f"{prefix}.pooler.dense.weight")
     pooler_b = weights.get(f"{prefix}.pooler.dense.bias")
     if pooler_w is not None:
-        pooled = mx.tanh(cls_hidden @ pooler_w.T + pooler_b)
+        # BERT pooler weights include the matching dense bias tensor.
+        pooled = mx.tanh(cls_hidden @ pooler_w.T + cast("mx.array", pooler_b))
     else:
         pooled = cls_hidden
 

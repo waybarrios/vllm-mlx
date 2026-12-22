@@ -12,9 +12,11 @@ This module provides two implementations:
 
 import copy
 import logging
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -24,9 +26,24 @@ try:
 except ImportError:
     HAS_MLX = False
 
-from .paged_cache import BlockTable, PagedCacheManager
+from .paged_cache import BlockCacheData, BlockTable, PagedCacheManager
 
 logger = logging.getLogger(__name__)
+
+
+def _locked(method):
+    """Hold the cache's lock for the whole call.
+
+    A standalone ``EngineCore`` looks up prefixes on the caller's thread while
+    its worker stores and evicts entries.
+    """
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 @dataclass
@@ -110,6 +127,7 @@ class PrefixCacheManager:
         # LRU tracking: OrderedDict keyed by (model_key, tuple(tokens)), insertion
         # order = least-recently-used first. move_to_end() and popitem() are O(1).
         self._lru: OrderedDict = OrderedDict()
+        self._lock = threading.RLock()
 
         # Statistics
         self.stats = PrefixCacheStats()
@@ -131,7 +149,7 @@ class PrefixCacheManager:
             return None, None, None, 0
 
         current = self._cache[self.model_key]
-        path = []
+        path: List[int] = []
 
         # Traverse trie following token sequence
         for i, tok in enumerate(tokens):
@@ -163,6 +181,7 @@ class PrefixCacheManager:
 
         return None, None, None, 0
 
+    @_locked
     def fetch_cache(self, tokens: List[int]) -> Tuple[Optional[List[Any]], List[int]]:
         """
         Find cached prefix for the given tokens.
@@ -220,6 +239,7 @@ class PrefixCacheManager:
         self.stats.misses += 1
         return None, tokens
 
+    @_locked
     def store_cache(self, tokens: List[int], prompt_cache: List[Any]) -> None:
         """
         Store computed cache for future reuse.
@@ -293,7 +313,7 @@ class PrefixCacheManager:
             return
 
         # Navigate to entry
-        path = [(self._cache[model_key], None)]
+        path: List[Tuple[Dict, Optional[int]]] = [(self._cache[model_key], None)]
         current = self._cache[model_key]
 
         for tok in tokens:
@@ -308,29 +328,54 @@ class PrefixCacheManager:
 
         # Clean up empty branches (bottom-up)
         for i in range(len(path) - 1, 0, -1):
-            node, tok = path[i]
+            node, cleanup_token = path[i]
             parent, _ = path[i - 1]
             if not node:  # Empty dict
-                del parent[tok]
+                del parent[cleanup_token]
 
     def _can_trim_cache(self, prompt_cache: List[Any]) -> bool:
-        """Check if cache can be trimmed."""
+        """Check if cache can be trimmed.
+
+        Compatibility note: trim-capable layers without ``is_trimmable``
+        (old KVCache) are trusted via ``hasattr(cache, "trim")``.
+        """
         if not prompt_cache:
             return False
-        # Check if first cache layer has is_trimmable method
-        first_cache = prompt_cache[0]
-        if hasattr(first_cache, "is_trimmable"):
-            trimmable = first_cache.is_trimmable()
-            if not trimmable:
-                logger.debug(
-                    "Prefix cache reuse skipped: cache is not trimmable "
-                    "(RotatingKVCache does not support trimming)"
-                )
-            return trimmable
-        return hasattr(first_cache, "trim")
+        # Fail-closed: any layer vetoing via is_trimmable blocks the stack.
+        for cache in prompt_cache:
+            fn = getattr(cache, "is_trimmable", None)
+            if callable(fn):
+                try:
+                    if not fn():
+                        logger.debug(
+                            "Prefix cache reuse skipped: %s is not trimmable",
+                            type(cache).__name__,
+                        )
+                        return False
+                except Exception:
+                    logger.debug(
+                        "Prefix cache reuse skipped: is_trimmable check "
+                        "failed for %s",
+                        type(cache).__name__,
+                        exc_info=True,
+                    )
+                    return False
+            elif fn is not None:
+                if not bool(fn):
+                    logger.debug(
+                        "Prefix cache reuse skipped: %s is not trimmable",
+                        type(cache).__name__,
+                    )
+                    return False
+        return all(hasattr(cache, "trim") for cache in prompt_cache)
 
     def _trim_cache(self, prompt_cache: List[Any], num_tokens: int) -> List[Any]:
         """Trim cache by removing num_tokens from the end."""
+        if num_tokens <= 0:
+            return prompt_cache
+        # Fail-closed: never partially trim a mixed stack.
+        if not self._can_trim_cache(prompt_cache):
+            return prompt_cache
         for cache in prompt_cache:
             if hasattr(cache, "trim"):
                 cache.trim(num_tokens)
@@ -344,6 +389,7 @@ class PrefixCacheManager:
         """Reset statistics."""
         self.stats = PrefixCacheStats()
 
+    @_locked
     def clear(self) -> None:
         """Clear all cached entries."""
         self._cache.clear()
@@ -412,6 +458,7 @@ class BlockAwarePrefixCache:
         self.model_key = id(model)
         self.paged_cache = paged_cache_manager
         self.block_size = paged_cache_manager.block_size
+        self._lock = paged_cache_manager._lock
 
         # Hash table for quick prefix lookup
         # Maps hash(tokens[:block_size*n]) -> (tokens, block_ids)
@@ -425,6 +472,7 @@ class BlockAwarePrefixCache:
         self._misses = 0
         self._tokens_saved = 0
 
+    @_locked
     def fetch_cache(
         self,
         request_id: str,
@@ -442,6 +490,20 @@ class BlockAwarePrefixCache:
             - block_table: BlockTable if prefix found, None otherwise
             - remaining_tokens: Tokens that need processing
         """
+        # A reused request id starts over. Free its old blocks only after the
+        # lookup, which may need them.
+        self._request_tables.pop(request_id, None)
+        previous = self.paged_cache.request_tables.pop(request_id, None)
+        try:
+            return self._fetch_locked(request_id, tokens)
+        finally:
+            self._free_table(previous)
+
+    def _fetch_locked(
+        self,
+        request_id: str,
+        tokens: List[int],
+    ) -> Tuple[Optional[BlockTable], List[int]]:
         if not tokens:
             return None, tokens
 
@@ -501,6 +563,7 @@ class BlockAwarePrefixCache:
         logger.debug(f"Cache miss for {request_id}")
         return None, tokens
 
+    @_locked
     def store_cache(
         self,
         request_id: str,
@@ -548,13 +611,25 @@ class BlockAwarePrefixCache:
             # All tokens already cached
             return block_table
 
-        # Allocate blocks for new tokens
-        num_new_blocks = (len(new_tokens) + self.block_size - 1) // self.block_size
+        # Allocate blocks for new tokens. Lookups only match whole blocks, so a
+        # partial last block could never be reused.
+        num_new_blocks = len(new_tokens) // self.block_size
+
+        parent_hash = ""
+        for start_idx in range(0, existing_tokens, self.block_size):
+            end_idx = min(start_idx + self.block_size, existing_tokens)
+            parent_hash = self.paged_cache.compute_block_hash(
+                tokens[start_idx:end_idx], parent_hash
+            )
 
         for i in range(num_new_blocks):
             start_idx = i * self.block_size
             end_idx = min(start_idx + self.block_size, len(new_tokens))
             block_tokens = new_tokens[start_idx:end_idx]
+            previous_hash = parent_hash
+            parent_hash = self.paged_cache.compute_block_hash(
+                block_tokens, previous_hash
+            )
 
             # Token range in the original sequence (accounting for existing tokens)
             global_start = existing_tokens + start_idx
@@ -562,7 +637,9 @@ class BlockAwarePrefixCache:
 
             # Check if this block already exists (deduplication)
             if len(block_tokens) == self.block_size:
-                existing_block = self.paged_cache.find_cached_block(block_tokens)
+                existing_block = self.paged_cache.find_cached_block(
+                    block_tokens, previous_hash
+                )
                 if existing_block:
                     # Reuse existing block
                     self.paged_cache.increment_ref(existing_block.block_id)
@@ -570,19 +647,18 @@ class BlockAwarePrefixCache:
                     block_table.num_tokens += len(block_tokens)
                     continue
 
-            # Allocate new block
+            # Allocate new block, evicting finished requests when none is free
+            while self.paged_cache.free_blocks == 0:
+                if not self._evict_oldest_request(request_id):
+                    break
             block = self.paged_cache.allocate_block()
             if not block:
-                # Handle memory pressure
-                if not self.paged_cache.handle_memory_pressure(1):
-                    logger.warning(f"Cannot allocate block for {request_id}")
-                    break
-                block = self.paged_cache.allocate_block()
-                if not block:
-                    break
+                logger.warning(f"Cannot allocate block for {request_id}")
+                break
 
             # Store block data
             block.token_count = len(block_tokens)
+            self.paged_cache.stats.total_tokens_cached += len(block_tokens)
             block_table.block_ids.append(block.block_id)
             block_table.num_tokens += len(block_tokens)
 
@@ -600,7 +676,12 @@ class BlockAwarePrefixCache:
 
             # Register hash for full blocks (for deduplication)
             if len(block_tokens) == self.block_size:
-                self.paged_cache.register_block_hash(block, block_tokens)
+                self.paged_cache.register_block_hash(block, block_tokens, previous_hash)
+
+        if not block_table.block_ids:
+            # Nothing reusable, so keep no entry that could evict one later.
+            self.paged_cache.request_tables.pop(request_id, None)
+            return None
 
         # Update prefix index
         self._update_prefix_index(tokens, block_table.block_ids)
@@ -611,6 +692,10 @@ class BlockAwarePrefixCache:
             cache_data=cache_data,
             last_access=time.time(),
         )
+        # A repeat can need no new block, so the block limit alone does not
+        # bound the number of entries.
+        if len(self._request_tables) > self.paged_cache.max_blocks:
+            self._evict_oldest_request(request_id)
 
         blocks_with_data = sum(
             1
@@ -633,7 +718,7 @@ class BlockAwarePrefixCache:
         start_idx: int,
         end_idx: int,
         total_tokens: int,
-    ) -> Optional[List[Optional[Dict[str, Any]]]]:
+    ) -> Optional[BlockCacheData]:
         """
         Extract per-layer cache data for a single block.
 
@@ -650,7 +735,7 @@ class BlockAwarePrefixCache:
             return None
 
         try:
-            block_slices: List[Optional[Dict[str, Any]]] = []
+            block_slices: BlockCacheData = []
             for layer_state in cache_data:
                 if "state" not in layer_state:
                     block_slices.append(None)
@@ -798,6 +883,7 @@ class BlockAwarePrefixCache:
         entry.last_access = time.time()
         return cache_data, was_copied
 
+    @_locked
     def release_cache(self, request_id: str) -> None:
         """
         Release cache blocks for a completed request.
@@ -807,8 +893,53 @@ class BlockAwarePrefixCache:
         """
         entry = self._request_tables.pop(request_id, None)
         if entry:
-            self.paged_cache.delete_block_table(request_id)
+            self._free_table(self.paged_cache.request_tables.pop(request_id, None))
             logger.debug(f"Released cache for {request_id}")
+
+    @_locked
+    def release_unstored(self, request_id: str) -> None:
+        """Release the blocks of a request that ended without storing a cache."""
+        if request_id not in self._request_tables:
+            self._free_table(self.paged_cache.request_tables.pop(request_id, None))
+
+    def _free_table(self, table: Optional[BlockTable]) -> None:
+        """Drop a table's references and forget the blocks nothing else uses."""
+        if table is None:
+            return
+        freed = {
+            block_id
+            for block_id in table.block_ids
+            if self.paged_cache.free_block(block_id)
+        }
+        if not freed:
+            return
+        for block_id in freed:
+            self.paged_cache._maybe_evict_cached_block(
+                self.paged_cache.blocks[block_id]
+            )
+        # A table holds its whole prefix, so a block is never freed before the
+        # blocks that follow it. Checking the last one is enough.
+        self._prefix_index = {
+            key: value
+            for key, value in self._prefix_index.items()
+            if value[1][-1] not in freed
+        }
+
+    def _evict_oldest_request(self, keep: str) -> bool:
+        """Release the least recently used finished request, except ``keep``.
+
+        Unfinished requests have no entry in ``_request_tables`` and hold their
+        own references, so their blocks stay allocated.
+        """
+        oldest = min(
+            (key for key in self._request_tables if key != keep),
+            key=lambda key: self._request_tables[key].last_access,
+            default=None,
+        )
+        if oldest is None:
+            return False
+        self.release_cache(oldest)
+        return True
 
     def fork_cache(
         self,
@@ -846,6 +977,7 @@ class BlockAwarePrefixCache:
 
         return forked_table
 
+    @_locked
     def reconstruct_cache(
         self,
         block_table: BlockTable,
@@ -896,12 +1028,14 @@ class BlockAwarePrefixCache:
 
             reconstructed_caches = []
             for layer_idx in range(num_layers):
-                layer_entries = [
+                raw_layer_entries = [
                     block_data[layer_idx]
                     for block_data in all_block_data
                     if layer_idx < len(block_data)
                 ]
-                layer_entries = [entry for entry in layer_entries if entry is not None]
+                layer_entries = [
+                    entry for entry in raw_layer_entries if entry is not None
+                ]
                 if not layer_entries:
                     return None
 
@@ -1027,6 +1161,7 @@ class BlockAwarePrefixCache:
         self._tokens_saved = 0
         self.paged_cache.reset_stats()
 
+    @_locked
     def clear(self) -> None:
         """Clear all cached data."""
         self._request_tables.clear()

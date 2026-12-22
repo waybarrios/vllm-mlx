@@ -3,9 +3,455 @@
 
 import json
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
+
+
+def _install_eagle3_loader(
+    monkeypatch, *, resolved_kind="eagle3", drafter=None, raw_config=None
+):
+    drafter = drafter or _upstream_eagle3_drafter()
+    calls = []
+    speculative = ModuleType("mlx_vlm.speculative")
+
+    def load_drafter(path, kind):
+        calls.append((path, kind))
+        return drafter, resolved_kind
+
+    speculative.load_drafter = load_drafter
+    drafters = ModuleType("mlx_vlm.speculative.drafters")
+    drafters.validate_drafter_compatibility = lambda *args: calls.append(args)
+    mlx_vlm = ModuleType("mlx_vlm")
+    mlx_vlm.__path__ = []
+    mlx_vlm.speculative = speculative
+    speculative.drafters = drafters
+    utils = ModuleType("mlx_vlm.utils")
+    utils.get_model_path = lambda path: path
+    utils.load_config = lambda path: raw_config or {}
+    utils.load = lambda path: pytest.fail("Eagle3 must not load a drafter processor")
+    monkeypatch.setitem(sys.modules, "mlx_vlm", mlx_vlm)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative", speculative)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters", drafters)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.utils", utils)
+    return calls
+
+
+def _upstream_eagle3_drafter(
+    *,
+    capture_layer_ids=(0, 1, 2),
+    target_layer_ids=(0, 1, 2),
+    target_hidden_size=8,
+    target_vocab_size=10,
+    internal_hidden_size=4,
+):
+    """Match mlx-vlm 0.6.5 Eagle3's config and model metadata layout."""
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            capture_layer_ids=capture_layer_ids,
+            target_layer_ids=target_layer_ids,
+            target_hidden_size=target_hidden_size,
+            transformer_layer_config=SimpleNamespace(
+                hidden_size=internal_hidden_size,
+                vocab_size=target_vocab_size,
+            ),
+        ),
+        target_hidden_size=target_hidden_size,
+        target_vocab_size=target_vocab_size,
+    )
+
+
+def _eagle3_target(*, rollback=True, layer_count=4, hidden_size=8, vocab_size=10):
+    language_model = SimpleNamespace(
+        layers=[object()] * layer_count,
+        config=SimpleNamespace(hidden_size=hidden_size, vocab_size=vocab_size),
+    )
+    if rollback:
+        language_model.rollback_speculative_cache = lambda *args: None
+    return SimpleNamespace(language_model=language_model)
+
+
+def test_eagle3_loader_uses_model_only_drafter_and_retains_resolved_kind(monkeypatch):
+    """A separate processor load would wrongly bind Eagle3 to a second tokenizer."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    calls = _install_eagle3_loader(monkeypatch)
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = _eagle3_target()
+
+    assert model._load_draft_model() is not None
+    assert model.draft_kind == "eagle3"
+    assert calls[0] == ("eagle3-drafter", "eagle3")
+    assert calls[1][0] is model.model
+    assert calls[1][2] == "eagle3"
+
+
+def test_eagle3_speculators_uses_target_depth_for_omitted_layers(monkeypatch):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    # mlx-vlm 0.8.1 derives these defaults from the one-layer drafter.
+    drafter = _upstream_eagle3_drafter(
+        capture_layer_ids=[1, 0, 0], target_layer_ids=[2, 0, 0]
+    )
+    _install_eagle3_loader(
+        monkeypatch, drafter=drafter, raw_config={"speculators_model_type": "eagle3"}
+    )
+    model = MLXMultimodalLM("target", draft_model="draft", draft_kind="eagle3")
+    model.model = _eagle3_target(layer_count=32)
+    config = model._load_draft_model().config
+    assert config.target_layer_ids == [2, 16, 29]
+    assert config.capture_layer_ids == [1, 15, 28]
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["capture_layer_ids", "target_layer_ids", "eagle_aux_hidden_state_layer_ids"],
+)
+def test_eagle3_keeps_explicit_invalid_layers_for_validation(monkeypatch, field):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = _upstream_eagle3_drafter(capture_layer_ids=[1, 0, 0])
+    _install_eagle3_loader(
+        monkeypatch,
+        drafter=drafter,
+        raw_config={"speculators_model_type": "eagle3", field: [1, 0, 0]},
+    )
+    model = MLXMultimodalLM("target", draft_model="draft", draft_kind="eagle3")
+    model.model = _eagle3_target(layer_count=32)
+    with pytest.raises(ValueError, match="duplicates"):
+        model._load_draft_model()
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_eagle3_only_quantizes_drafter_projections(monkeypatch, bits):
+    nn = pytest.importorskip("mlx.nn")
+    mx = pytest.importorskip("mlx.core")
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = nn.Module()
+    drafter.config = _upstream_eagle3_drafter().config
+    drafter.fc = nn.Linear(64, 64, bias=False)
+    drafter.lm_head = nn.Linear(64, 64, bias=False)
+    drafter.embed_tokens = nn.Embedding(64, 64)
+    drafter.d2t = mx.arange(64)
+    drafter.set_dtype(mx.bfloat16)
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM(
+        "target", draft_model="draft", draft_kind="eagle3", eagle3_draft_bits=bits
+    )
+    model.model = _eagle3_target()
+    lm = model.model.language_model
+    lm.lm_head = nn.Linear(64, 64)
+    lm.model = SimpleNamespace(embed_tokens=nn.Embedding(64, 64))
+    lm.model.embed_tokens.set_dtype(mx.float16)
+    loaded = model._load_draft_model()
+    assert loaded.fc.bits == loaded.lm_head.bits == bits
+    assert loaded.fc.scales.dtype == mx.float16
+    assert type(loaded.embed_tokens) is nn.Embedding
+    assert loaded.embed_tokens.weight.dtype == mx.bfloat16
+    assert loaded.d2t.dtype == mx.int32
+    assert type(lm.lm_head) is nn.Linear
+
+
+def test_eagle3_rejects_requantizing_a_packed_drafter(monkeypatch):
+    nn = pytest.importorskip("mlx.nn")
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = nn.Module()
+    drafter.config = _upstream_eagle3_drafter().config
+    drafter.fc = nn.QuantizedLinear(64, 64, bits=4)
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM(
+        "target", draft_model="draft", draft_kind="eagle3", eagle3_draft_bits=8
+    )
+    model.model = _eagle3_target()
+    with pytest.raises(ValueError, match="already quantized"):
+        model._load_draft_model()
+    assert drafter.fc.bits == 4
+
+
+@pytest.mark.parametrize("block_size", [0, 1])
+def test_eagle3_rejects_short_blocks_in_python(block_size):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    with pytest.raises(ValueError, match="Eagle3 draft block size must be at least 2"):
+        MLXMultimodalLM(
+            "target",
+            draft_model="draft",
+            draft_kind="eagle3",
+            draft_block_size=block_size,
+        )
+
+
+def test_eagle3_rejects_plain_text_engine_without_mllm(monkeypatch):
+    from vllm_mlx.engine import simple
+
+    monkeypatch.setattr(simple, "is_mllm_model", lambda name: False)
+    with pytest.raises(ValueError, match="force_mllm"):
+        simple.SimpleEngine(
+            "target", mllm_draft_model="draft", mllm_draft_kind="eagle3"
+        )
+
+
+def test_eagle3_rejects_ignored_cache_limit():
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    with pytest.raises(ValueError, match="--max-kv-size"):
+        MLXMultimodalLM(
+            "target", draft_model="draft", draft_kind="eagle3", max_kv_size=128
+        )
+
+
+def test_eagle3_rejects_gemma4_moe_before_serving(monkeypatch):
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    _install_eagle3_loader(monkeypatch)
+    model = MLXMultimodalLM("target", draft_model="draft", draft_kind="eagle3")
+    model.model = _eagle3_target()
+    model.model.language_model.config.model_type = "gemma4_text"
+    model.model.language_model.config.enable_moe_block = True
+    with pytest.raises(ValueError, match="Gemma 4 MoE"):
+        model._load_draft_model()
+
+
+def test_qwen3_eagle3_verification_replays_full_prompt_and_resets(monkeypatch):
+    nn = pytest.importorskip("mlx.nn")
+    mx = pytest.importorskip("mlx.core")
+    verifier = pytest.importorskip("mlx_vlm.models.quantized_verifier")
+    from vllm_mlx.models.eagle3 import prepare_qwen3_verifier
+
+    ids = mx.array([[1, 2, 3, 4]])
+    target = nn.Module()
+    target.language_model = nn.Module()
+    target.language_model.proj = nn.QuantizedLinear(64, 64, bits=4)
+    seen = []
+    drafter = SimpleNamespace(
+        prefill_from_target_hidden=lambda tokens, hidden: seen.append(tokens.tolist())
+    )
+    calls = []
+
+    def project(layer, x):
+        calls.append(x.shape)
+        return layer(x)
+
+    monkeypatch.setattr(verifier, "optimized_affine_linear", project)
+    prepare_qwen3_verifier(target, drafter)
+    proj = target.language_model.proj
+    x = mx.ones((1, 2, 64))
+    assert target.chunked_prefill_policy(input_ids=ids, draft_model=drafter)
+    proj(x)
+    assert not calls
+    drafter.prefill_from_target_hidden(ids[:, -1:], mx.ones((1, 4, 64)))
+    assert seen == [ids.tolist()]
+    proj(x)
+    proj(x[:, :1])
+    assert calls == [x.shape]
+    target.chunked_prefill_policy(input_ids=ids, draft_model=None)
+    proj(x)
+    assert calls == [x.shape]
+
+
+@pytest.mark.parametrize("length", [2, 9])
+def test_qwen3_verifier_fallback_preserves_token_order(monkeypatch, length):
+    nn = pytest.importorskip("mlx.nn")
+    mx = pytest.importorskip("mlx.core")
+    verifier = pytest.importorskip("mlx_vlm.models.quantized_verifier")
+    from vllm_mlx.models.eagle3 import prepare_qwen3_verifier
+
+    target = nn.Module()
+    target.language_model = nn.Module()
+    projection = nn.QuantizedLinear(64, 64, bits=4)
+    target.language_model.proj = projection
+    drafter = SimpleNamespace(prefill_from_target_hidden=lambda ids, hidden: None)
+    calls = []
+    monkeypatch.setattr(
+        verifier, "optimized_affine_linear", lambda layer, x: calls.append(x.shape)
+    )
+    prepare_qwen3_verifier(target, drafter)
+    ids = mx.array([[1]])
+    target.chunked_prefill_policy(input_ids=ids, draft_model=drafter)
+    drafter.prefill_from_target_hidden(ids, mx.ones((1, 1, 64)))
+    x = mx.arange(length * 64, dtype=mx.float32).reshape(1, length, 64)
+    expected = mx.concatenate(
+        [projection(t) for t in mx.split(x, length, axis=1)], axis=1
+    )
+    actual = target.language_model.proj(x)
+    assert calls == ([x.shape] if length <= 8 else [])
+    assert mx.array_equal(actual, expected).item()
+
+
+def test_eagle3_preflight_reads_capture_layers_from_upstream_drafter(monkeypatch):
+    """Gemma targets do not retain capture layers after their forward call."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = _upstream_eagle3_drafter(capture_layer_ids=(0, 1, 3))
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = _eagle3_target(layer_count=4)
+
+    assert model._load_draft_model() is not None
+
+
+def test_eagle3_preflight_falls_back_to_drafter_target_layers(monkeypatch):
+    """Drafters without explicit capture layers use their target-layer fallback."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    drafter = _upstream_eagle3_drafter(
+        capture_layer_ids=None, target_layer_ids=(0, 1, 3)
+    )
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = _eagle3_target(layer_count=4)
+
+    assert model._load_draft_model() is not None
+
+
+def test_eagle3_explicit_kind_mismatch_fails_at_startup(monkeypatch):
+    """Serving a resolved algorithm other than the requested algorithm is unsafe."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    _install_eagle3_loader(monkeypatch, resolved_kind="other")
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = _eagle3_target()
+
+    with pytest.raises(
+        ValueError, match="requested 'eagle3'.*resolved 'other'.*eagle3-drafter"
+    ):
+        model._load_draft_model()
+
+
+@pytest.mark.parametrize("resolved_kind", ["mtp", "dflash"])
+def test_eagle3_kind_mismatch_keeps_requested_kind_for_retry(
+    monkeypatch, resolved_kind
+):
+    """A failed resolution must retry the Eagle3 loader, never another kind."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    calls = _install_eagle3_loader(monkeypatch, resolved_kind=resolved_kind)
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = _eagle3_target()
+
+    for _ in range(2):
+        with pytest.raises(
+            ValueError, match=f"requested 'eagle3'.*resolved '{resolved_kind}'"
+        ):
+            model._load_draft_model()
+        assert model.draft_kind == "eagle3"
+
+    assert calls == [
+        ("eagle3-drafter", "eagle3"),
+        ("eagle3-drafter", "eagle3"),
+    ]
+
+
+def test_eagle3_preflight_rejects_missing_rollback(monkeypatch):
+    """Eagle3 must fail before generation without target cache rollback."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    _install_eagle3_loader(monkeypatch)
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = _eagle3_target(rollback=False)
+
+    with pytest.raises(ValueError, match="rollback_speculative_cache"):
+        model._load_draft_model()
+
+
+@pytest.mark.parametrize(
+    ("drafter", "property"),
+    [
+        (_upstream_eagle3_drafter(capture_layer_ids=()), "capture_layer_ids"),
+        (_upstream_eagle3_drafter(capture_layer_ids=(0, 0)), "capture_layer_ids"),
+        (_upstream_eagle3_drafter(capture_layer_ids=(-1,)), "capture_layer_ids"),
+        (_upstream_eagle3_drafter(capture_layer_ids=(4,)), "capture_layer_ids"),
+        (_upstream_eagle3_drafter(capture_layer_ids=(0, 1)), "capture_layer_ids"),
+        (
+            _upstream_eagle3_drafter(capture_layer_ids=(0, 1, 2, 3)),
+            "capture_layer_ids",
+        ),
+    ],
+)
+def test_eagle3_preflight_rejects_invalid_target_contract(
+    monkeypatch, drafter, property
+):
+    """Eagle3 must fail before generation when its target contract is incomplete."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = _eagle3_target()
+
+    with pytest.raises(ValueError, match=property):
+        model._load_draft_model()
+
+
+@pytest.mark.parametrize(
+    ("target", "drafter", "property"),
+    [
+        (
+            _eagle3_target(hidden_size=8),
+            _upstream_eagle3_drafter(target_hidden_size=9),
+            "hidden_size",
+        ),
+        (
+            _eagle3_target(vocab_size=10),
+            _upstream_eagle3_drafter(target_vocab_size=11),
+            "vocab_size",
+        ),
+    ],
+)
+def test_eagle3_preflight_rejects_incompatible_drafter_metadata(
+    monkeypatch, target, drafter, property
+):
+    """Comparable target and drafter metadata must agree before Eagle3 starts."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    _install_eagle3_loader(monkeypatch, drafter=drafter)
+    model = MLXMultimodalLM("target", draft_model="eagle3-drafter", draft_kind="eagle3")
+    model.model = target
+
+    with pytest.raises(ValueError, match=property):
+        model._load_draft_model()
+
+
+def test_eagle3_generation_kwargs_forward_resolved_kind():
+    """Generation must use mlx-vlm's resolved Eagle3 kind and configured block size."""
+    from vllm_mlx.models.mllm import MLXMultimodalLM
+
+    model = MLXMultimodalLM(
+        "target", draft_model="eagle3-drafter", draft_kind="eagle3", draft_block_size=4
+    )
+    model._draft_model = SimpleNamespace(accept_lens=[])
+
+    assert model._draft_generation_kwargs({"mllm_draft": True}) == {
+        "draft_model": model._draft_model,
+        "draft_kind": "eagle3",
+        "draft_block_size": 4,
+    }
+
+
+@pytest.mark.parametrize(
+    ("drafter", "expected"),
+    [
+        (SimpleNamespace(supports_continuous_batching=True), True),
+        (SimpleNamespace(supports_continuous_batching=False), False),
+        (SimpleNamespace(supports_continuous_batching=None), None),
+        (SimpleNamespace(supports_continuous_batching="false"), None),
+        (SimpleNamespace(), None),
+    ],
+)
+def test_simple_engine_reports_explicit_drafter_batch_capability(drafter, expected):
+    from vllm_mlx.engine.simple import SimpleEngine
+
+    engine = SimpleEngine(
+        "qwen4-exp",
+        force_mllm=True,
+        mllm_draft_model="assistant",
+        mllm_draft_kind="mtp",
+    )
+    engine._loaded = True
+    engine._model = SimpleNamespace(_draft_model=drafter)
+
+    assert engine.get_stats()["mtp"]["continuous_batching_supported"] is expected
 
 
 def _write_drafter_config(tmp_path, config):
@@ -460,7 +906,7 @@ def test_simple_engine_reports_configured_mllm_drafter_status():
         "draft_kind": "mtp",
         "draft_block_size": 4,
         "default_enabled": True,
-        "continuous_batching_supported": True,
+        "continuous_batching_supported": None,
     }
 
 

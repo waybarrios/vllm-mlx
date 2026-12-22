@@ -34,8 +34,9 @@ vllm-mlx serve --models-config <yaml> [options]
 | `--enable-metrics` | Expose Prometheus metrics on `/metrics` | False |
 | `--continuous-batching` | Enable batching for multi-user | False |
 | `--mllm-draft-model` | Local path or Hugging Face repo ID for an mlx-vlm assistant/draft model. Requires `--mllm`. | None |
-| `--mllm-draft-kind` | Assistant drafter kind. Use `mtp` for continuous batching. | None |
-| `--mllm-draft-block-size` | Speculative block size passed to mlx-vlm. | None |
+| `--mllm-draft-kind` | Select `mtp` or [`eagle3`](../guides/multimodal.md#eagle3-draft-decoding). Only `mtp` supports continuous batching. | None |
+| `--mllm-draft-block-size` | Override the mlx-vlm draft block size. Minimum 2 for Eagle3 and 1 for MTP. | None |
+| `--eagle3-draft-bits` | Quantize Eagle3 draft projections to `4` or `8` bits in memory. Requires `--mllm-draft-model` and `--mllm-draft-kind eagle3`. Omit for already quantized drafters. | None |
 | `--default-mllm-draft` | Enable the configured assistant by default. Requests can override with `mllm_draft`. | False |
 | `--cache-memory-mb` | Cache memory limit in MB | Auto |
 | `--cache-memory-percent` | Fraction of RAM for cache | 0.20 |
@@ -210,6 +211,8 @@ TTFT, TPOT, throughput, cache deltas, and Metal memory. Workload mode adds
 per-case quality checks, repeated samples for variance, and comparison-only
 product policy timeouts. Workload cases can embed `messages` directly or point
 `request_path` at an existing OpenAI-compatible request JSON.
+Capacity-envelope mode produces a versioned concurrency/SLO evidence artifact;
+see [Capacity-envelope benchmarking](../guides/capacity-envelope.md).
 
 ### Usage
 
@@ -225,6 +228,7 @@ vllm-mlx bench-serve --url http://localhost:8000 [options]
 | `--model` | API model id | Auto-detect |
 | `--prompts` | Comma-separated prompt sets or files for sweep mode | `short,medium,long` |
 | `--workload` | Declarative workload JSON for contract mode | None |
+| `--capacity-envelope` | Run the versioned capacity-envelope JSON benchmark | False |
 | `--concurrency` | Comma-separated concurrency levels for sweep mode | `1,4` |
 | `--max-tokens` | Max tokens for sweep mode | `256` |
 | `--repetitions` | Repetitions per sweep configuration or workload case | `3` |
