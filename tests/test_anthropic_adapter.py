@@ -8,6 +8,8 @@ These are pure logic tests with no MLX dependency.
 
 import json
 
+import pytest
+
 from vllm_mlx.api.anthropic_adapter import (
     _convert_message,
     _convert_stop_reason,
@@ -254,6 +256,77 @@ class TestConvertMessage:
         assert result[0].content == ""
 
 
+class TestConvertMessageThinking:
+    """Replayed thinking blocks must reach the chat template as reasoning_content."""
+
+    def test_thinking_before_tool_use_kept(self):
+        msg = AnthropicMessage(
+            role="assistant",
+            content=[
+                AnthropicContentBlock(type="thinking", thinking="Need to list files."),
+                AnthropicContentBlock(
+                    type="tool_use", id="call_1", name="Bash", input={"command": "ls"}
+                ),
+            ],
+        )
+        result = _convert_message(msg)
+        assert len(result) == 1
+        assert result[0].reasoning_content == "Need to list files."
+        assert result[0].tool_calls[0]["function"]["name"] == "Bash"
+
+    def test_thinking_before_text_kept(self):
+        msg = AnthropicMessage(
+            role="assistant",
+            content=[
+                AnthropicContentBlock(type="thinking", thinking="Line 3 holds 21."),
+                AnthropicContentBlock(type="text", text="21"),
+            ],
+        )
+        result = _convert_message(msg)
+        assert result[0].content == "21"
+        assert result[0].reasoning_content == "Line 3 holds 21."
+
+    def test_thinking_parses_from_raw_dict(self):
+        # Clients send a signature field alongside thinking; it must not be rejected.
+        msg = AnthropicMessage.model_validate(
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": ""},
+                    {"type": "text", "text": "done"},
+                ],
+            }
+        )
+        assert _convert_message(msg)[0].reasoning_content == "plan"
+
+    def test_no_thinking_leaves_reasoning_unset(self):
+        msg = AnthropicMessage(
+            role="assistant",
+            content=[AnthropicContentBlock(type="text", text="hi")],
+        )
+        assert _convert_message(msg)[0].reasoning_content is None
+
+    def test_request_carries_reasoning_to_openai_messages(self):
+        req = AnthropicRequest(
+            model="m",
+            max_tokens=10,
+            messages=[
+                AnthropicMessage(role="user", content="q"),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        AnthropicContentBlock(type="thinking", thinking="why"),
+                        AnthropicContentBlock(type="text", text="a"),
+                    ],
+                ),
+                AnthropicMessage(role="user", content="q2"),
+            ],
+        )
+        out = anthropic_to_openai(req)
+        assistant = [m for m in out.messages if m.role == "assistant"]
+        assert assistant[0].reasoning_content == "why"
+
+
 class TestAnthropicToOpenai:
     """Tests for anthropic_to_openai conversion."""
 
@@ -359,6 +432,142 @@ class TestAnthropicToOpenai:
         assert result.messages[0].role == "user"
         assert result.messages[1].role == "assistant"
         assert result.messages[2].role == "user"
+
+    def test_mid_stream_system_role_merges_to_single_leading_system(self):
+        msgs = [
+            AnthropicMessage(role="user", content="hello"),
+            AnthropicMessage(role="system", content="Be terse."),
+        ]
+        req = self._make_request(system="You are Claude Code.", messages=msgs)
+
+        result = anthropic_to_openai(req)
+
+        system_messages = [
+            message for message in result.messages if message.role == "system"
+        ]
+        assert len(system_messages) == 1
+        assert result.messages[0].role == "system"
+        assert result.messages[0].content == "You are Claude Code.\n\nBe terse."
+        assert result.messages[1].role == "user"
+        assert result.messages[1].content == "hello"
+
+    def test_mid_stream_system_role_without_top_level_system(self):
+        msgs = [
+            AnthropicMessage(role="user", content="hi"),
+            AnthropicMessage(role="system", content="Answer in one word."),
+        ]
+        req = self._make_request(messages=msgs)
+
+        result = anthropic_to_openai(req)
+
+        assert len(result.messages) == 2
+        assert result.messages[0].role == "system"
+        assert result.messages[0].content == "Answer in one word."
+        assert result.messages[1].role == "user"
+        assert result.messages[1].content == "hi"
+
+    @pytest.mark.parametrize(
+        "content",
+        ["", [], [AnthropicContentBlock(type="text", text="")]],
+        ids=["string", "empty-blocks", "text-block"],
+    )
+    def test_empty_system_messages_merge_to_single_leading_system(self, content):
+        req = self._make_request(
+            messages=[
+                AnthropicMessage(role="user", content="hello"),
+                AnthropicMessage(role="system", content=content),
+                AnthropicMessage(role="assistant", content="hi"),
+                AnthropicMessage(role="system", content=content),
+                AnthropicMessage(role="user", content="continue"),
+            ]
+        )
+
+        result = anthropic_to_openai(req)
+
+        assert [(message.role, message.content) for message in result.messages] == [
+            ("system", ""),
+            ("user", "hello"),
+            ("assistant", "hi"),
+            ("user", "continue"),
+        ]
+
+    def test_multiple_system_messages_preserve_system_and_turn_order(self):
+        msgs = [
+            AnthropicMessage(role="user", content="first question"),
+            AnthropicMessage(role="system", content="First instruction."),
+            AnthropicMessage(role="assistant", content="first answer"),
+            AnthropicMessage(role="system", content="Second instruction."),
+            AnthropicMessage(role="user", content="second question"),
+        ]
+        req = self._make_request(system="Top-level instruction.", messages=msgs)
+
+        result = anthropic_to_openai(req)
+
+        assert [(message.role, message.content) for message in result.messages] == [
+            (
+                "system",
+                "Top-level instruction.\n\nFirst instruction.\n\nSecond instruction.",
+            ),
+            ("user", "first question"),
+            ("assistant", "first answer"),
+            ("user", "second question"),
+        ]
+
+    def test_typed_system_blocks_ignore_empty_unknown_and_preserve_tool_order(self):
+        msgs = [
+            AnthropicMessage(role="user", content="Find the weather."),
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    AnthropicContentBlock(
+                        type="tool_use",
+                        id="call_weather",
+                        name="get_weather",
+                        input={"city": "Bogota"},
+                    )
+                ],
+            ),
+            AnthropicMessage(
+                role="system",
+                content=[
+                    AnthropicContentBlock(type="text", text="Be concise."),
+                    AnthropicContentBlock(type="text", text=""),
+                    AnthropicContentBlock(type="cache_control"),
+                    AnthropicContentBlock(type="text", text="Use Celsius."),
+                ],
+            ),
+            AnthropicMessage(
+                role="user",
+                content=[
+                    AnthropicContentBlock(
+                        type="tool_result",
+                        tool_use_id="call_weather",
+                        content="18 C",
+                    )
+                ],
+            ),
+        ]
+        req = self._make_request(
+            system=(
+                "x-anthropic-billing-header: account=test; cch=rotating\n"
+                "You are Claude Code."
+            ),
+            messages=msgs,
+        )
+
+        result = anthropic_to_openai(req)
+
+        assert [message.role for message in result.messages] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+        ]
+        assert result.messages[0].content == (
+            "You are Claude Code.\n\nBe concise.\nUse Celsius."
+        )
+        assert result.messages[2].tool_calls[0]["id"] == "call_weather"
+        assert result.messages[3].tool_call_id == "call_weather"
 
 
 class TestOpenaiToAnthropic:

@@ -8,10 +8,14 @@ from vllm_mlx/api/utils.py. No MLX dependency.
 
 import json
 
+import pytest
+
+import vllm_mlx.api.utils as api_utils
 from vllm_mlx.api.models import ContentPart, ImageUrl, Message
 from vllm_mlx.api.utils import (
     MLLM_PATTERNS,
     SPECIAL_TOKENS_PATTERN,
+    MllmRouteUndetermined,
     _check_legacy_string_patterns,
     _config_indicates_vlm,
     _content_to_text,
@@ -20,6 +24,7 @@ from vllm_mlx.api.utils import (
     extract_multimodal_content,
     is_mllm_model,
     is_vlm_model,
+    resolve_mllm_route,
 )
 
 
@@ -263,6 +268,75 @@ class TestIsMllmModelConfigPriority:
         )
         assert is_mllm_model(str(model_dir)) is True
 
+    @pytest.mark.parametrize("supported", [True, False])
+    def test_empty_vision_config_needs_mlx_lm_support_to_be_text_only(
+        self, tmp_path, monkeypatch, supported
+    ):
+        """A model that mlx-lm cannot load keeps going through mlx-vlm."""
+        monkeypatch.setattr(api_utils, "_mlx_lm_supports", lambda _type: supported)
+        model_dir = self._write_config(
+            tmp_path,
+            "lfm3-text",
+            {
+                "model_type": "lfm3",
+                "architectures": ["Lfm3ForCausalLM"],
+                "vision_config": {},
+            },
+        )
+        assert is_mllm_model(str(model_dir)) is not supported
+
+    def test_mlx_lm_supports_only_known_model_types(self):
+        pytest.importorskip("mlx_lm.models.cache")
+
+        assert api_utils._mlx_lm_supports("llama") is True
+        assert api_utils._mlx_lm_supports("not_a_model") is False
+        assert api_utils._mlx_lm_supports("../llama") is False
+        assert api_utils._mlx_lm_supports(None) is False
+
+    @pytest.mark.parametrize("video_key", ["video_token_id", "video_token_index"])
+    def test_empty_vision_config_with_video_token_indicates_vlm(
+        self, tmp_path, monkeypatch, video_key
+    ):
+        monkeypatch.setattr(api_utils, "_mlx_lm_supports", lambda _type: True)
+        model_dir = self._write_config(
+            tmp_path,
+            "video-vlm",
+            {
+                "architectures": ["CustomForCausalLM"],
+                "vision_config": {},
+                video_key: 91,
+            },
+        )
+        assert is_mllm_model(str(model_dir)) is True
+
+    @pytest.mark.parametrize("video_key", ["video_token_id", "video_token_index"])
+    def test_null_video_token_is_not_a_vlm_marker(
+        self, tmp_path, monkeypatch, video_key
+    ):
+        monkeypatch.setattr(api_utils, "_mlx_lm_supports", lambda _type: True)
+        model_dir = self._write_config(
+            tmp_path,
+            "text-null-video",
+            {
+                "architectures": ["CustomForCausalLM"],
+                "vision_config": {},
+                video_key: None,
+            },
+        )
+        assert is_mllm_model(str(model_dir)) is False
+
+    def test_empty_audio_config_still_indicates_vlm(self, tmp_path):
+        model_dir = self._write_config(
+            tmp_path,
+            "audio",
+            {"architectures": ["CustomForCausalLM"], "audio_config": {}},
+        )
+        assert is_mllm_model(str(model_dir)) is True
+
+    def test_empty_vision_config_without_architecture_indicates_vlm(self, tmp_path):
+        model_dir = self._write_config(tmp_path, "bare", {"vision_config": {}})
+        assert is_mllm_model(str(model_dir)) is True
+
     def test_audio_config_key_indicates_vlm(self, tmp_path):
         model_dir = self._write_config(
             tmp_path,
@@ -277,6 +351,14 @@ class TestIsMllmModelConfigPriority:
         model_dir = tmp_path / "Qwen3-VL-7B"
         model_dir.mkdir()
         assert is_mllm_model(str(model_dir)) is True
+
+    def test_unreachable_directory_has_no_config(self, tmp_path, monkeypatch):
+        def deny(_path):
+            raise PermissionError("no access")
+
+        monkeypatch.setattr(api_utils.Path, "is_dir", deny)
+
+        assert _try_read_config_json(str(tmp_path)) is None
 
     def test_malformed_config_falls_back_gracefully(self, tmp_path):
         model_dir = tmp_path / "broken-vl-model"
@@ -318,6 +400,100 @@ class TestIsMllmModelConfigPriority:
 
     def test_config_indicates_vlm_handles_non_list_architectures(self):
         assert _config_indicates_vlm({"architectures": "Qwen3ForCausalLM"}) is False
+
+
+class TestResolveMllmRoute:
+    """Tests for resolve_mllm_route, the config-json-first routing decision
+    used ahead of engine construction on the single-model CLI path.
+
+    Regression coverage for issue #748: a bare HF repo id (no local
+    directory to inspect yet) used to bypass config.json inspection
+    entirely and fall straight to the legacy substring matcher, so a model
+    like "mlx-community/Qwen3.8-27B-8bit" (declares vision_config, but
+    matches no MLLM_PATTERNS entry) silently routed to the text-only
+    engine. resolve_mllm_route is meant to be called with an
+    already-resolved local snapshot path (e.g. from
+    ensure_model_downloaded()) so this same repo id gets authoritative
+    config.json inspection instead.
+    """
+
+    @staticmethod
+    def _write_config(tmp_path, name, payload):
+        model_dir = tmp_path / name
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps(payload))
+        return model_dir
+
+    def test_explicit_override_wins_regardless_of_config(self, tmp_path):
+        model_dir = self._write_config(
+            tmp_path,
+            "text-model",
+            {"architectures": ["Qwen3ForCausalLM"]},
+        )
+        route = resolve_mllm_route(
+            "mlx-community/text-model", str(model_dir), force_mllm=True
+        )
+        assert route.is_mllm is True
+        assert route.source == "explicit"
+
+    def test_bare_repo_id_with_resolved_vlm_config_routes_mllm(self, tmp_path):
+        # "Qwen3.8" matches nothing in MLLM_PATTERNS (the exact #748 repro),
+        # but its resolved config.json declares vision_config.
+        model_dir = self._write_config(
+            tmp_path,
+            "Qwen3.8-27B-8bit",
+            {"model_type": "qwen3_8", "vision_config": {"hidden_size": 1024}},
+        )
+        assert _check_legacy_string_patterns("mlx-community/Qwen3.8-27B-8bit") is False
+
+        route = resolve_mllm_route("mlx-community/Qwen3.8-27B-8bit", str(model_dir))
+
+        assert route.is_mllm is True
+        assert route.source == "config"
+
+    def test_bare_repo_id_with_resolved_text_only_config_routes_llm(self, tmp_path):
+        # An ordinary text-only repo: resolved config.json has no VLM
+        # markers, and the name matches no legacy pattern either.
+        model_dir = self._write_config(
+            tmp_path,
+            "Qwen3.8-27B-8bit",
+            {"model_type": "qwen3_8", "architectures": ["Qwen3ForCausalLM"]},
+        )
+
+        route = resolve_mllm_route("mlx-community/Qwen3.8-27B-8bit", str(model_dir))
+
+        assert route.is_mllm is False
+        assert route.source == "config"
+
+    def test_resolved_snapshot_missing_config_fails_closed(self, tmp_path):
+        # Resolution genuinely produced a snapshot directory (as
+        # ensure_model_downloaded() would), but it has no config.json and
+        # the repo id matches no legacy pattern either: refuse to guess.
+        model_dir = tmp_path / "mystery-repo"
+        model_dir.mkdir()
+
+        with pytest.raises(MllmRouteUndetermined):
+            resolve_mllm_route("someorg/mystery-repo", str(model_dir))
+
+    def test_resolved_snapshot_missing_config_but_name_matches_pattern(self, tmp_path):
+        model_dir = tmp_path / "llava-mystery"
+        model_dir.mkdir()
+
+        route = resolve_mllm_route("someorg/llava-mystery", str(model_dir))
+
+        assert route.is_mllm is True
+        assert route.source == "pattern"
+
+    def test_no_resolved_path_falls_back_to_pattern_like_before(self):
+        # Mirrors is_mllm_model()'s existing behaviour for callers that
+        # never resolved anything (e.g. bare repo id, no download step).
+        route = resolve_mllm_route("mlx-community/Qwen3-VL-4B-Instruct-3bit", None)
+        assert route.is_mllm is True
+        assert route.source == "pattern"
+
+        route = resolve_mllm_route("mlx-community/Qwen3-8B-4bit", None)
+        assert route.is_mllm is False
+        assert route.source == "pattern"
 
 
 class TestExtractMultimodalContent:
@@ -658,6 +834,60 @@ class TestExtractMultimodalContent:
         assert isinstance(result[0]["content"], str)
         assert "Checking now." in result[0]["content"]
         assert "tool_calls" in result[0]
+
+    @pytest.mark.parametrize("preserve_native", [False, True])
+    @pytest.mark.parametrize("as_model", [False, True])
+    def test_assistant_tool_calls_preserve_media(self, preserve_native, as_model):
+        """Tool-call formatting must not skip media or change its order."""
+        messages = [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "before.png"}}],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Inspecting."},
+                    {"type": "image_url", "image_url": {"url": "first.png"}},
+                    {"type": "text", "text": "Checking."},
+                    {"type": "image_url", "image_url": {"url": "second.png"}},
+                    {"type": "video_url", "video_url": {"url": "clip.mp4"}},
+                    {"type": "audio_url", "audio_url": {"url": "voice.wav"}},
+                ],
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "zoom", "arguments": '{"scale": 2}'},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "after.png"}}],
+            },
+        ]
+        if as_model:
+            messages = [Message(**message) for message in messages]
+
+        processed, images, videos, audios = extract_multimodal_content(
+            messages, preserve_native_format=preserve_native
+        )
+
+        assert images == ["before.png", "first.png", "second.png", "after.png"]
+        assert videos == ["clip.mp4"]
+        assert audios == ["voice.wav"]
+        assert processed[1]["role"] == "assistant"
+        if preserve_native:
+            assert processed[1]["content"] == "Inspecting.\nChecking."
+            assert processed[1]["tool_calls"][0]["function"] == {
+                "name": "zoom",
+                "arguments": {"scale": 2},
+            }
+        else:
+            assert processed[1]["content"] == (
+                'Inspecting.\nChecking.\n[Calling tool: zoom({"scale": 2})]'
+            )
 
 
 class TestContentToText:
