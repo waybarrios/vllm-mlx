@@ -25,6 +25,7 @@ Note:
 import argparse
 import base64
 from pathlib import Path
+from typing import Any
 
 import gradio as gr
 import requests
@@ -108,6 +109,34 @@ def build_message_content(text: str, files: list[str] | None = None) -> list | s
     return content if content else text
 
 
+# Historical image/video bytes are intentionally not replayed on every turn.
+# Reattaching is explicit and avoids repeatedly decoding and prefilling the same
+# large media payload for ordinary text follow-ups.
+OMITTED_MEDIA_NOTE = (
+    "[A media attachment from this earlier turn is not included in this request. "
+    "Ask the user to reattach it before making new claims about its visual content.]"
+)
+
+
+def _history_message_has_media(content: Any) -> bool:
+    """Whether one Gradio history message carried an attachment.
+
+    Read from the message itself rather than from state kept by the chat
+    function: the history belongs to the browser session that sent it, so
+    nothing is shared between sessions, and an edited, retried or cleared
+    conversation cannot inherit another conversation's markers. Gradio 6 sends
+    typed parts (``{"type": "file", "file": {...}}``); Gradio 4/5 send
+    ``{"path": ...}`` dicts or file tuples.
+    """
+    if isinstance(content, tuple):
+        return True
+    if isinstance(content, dict):
+        return content.get("type") == "file" or "path" in content or "file" in content
+    if isinstance(content, list):
+        return any(_history_message_has_media(part) for part in content)
+    return False
+
+
 def create_chat_function(
     server_url: str,
     max_tokens: int,
@@ -126,8 +155,6 @@ def create_chat_function(
     Returns:
         Chat function compatible with gr.ChatInterface
     """
-    # Store media from previous messages to include in context
-    media_cache: dict[int, list[dict[str, str | dict[str, str]]]] = {}
 
     def chat(message: dict, history: list) -> str:
         """
@@ -140,8 +167,6 @@ def create_chat_function(
         Returns:
             Assistant response text
         """
-        nonlocal media_cache
-
         # Extract text and files from message
         text = message.get("text", "") if isinstance(message, dict) else message
         files = message.get("files", []) if isinstance(message, dict) else []
@@ -149,71 +174,32 @@ def create_chat_function(
         # Build messages list for API
         messages = []
 
-        # Process history - keep media content for multimodal context
-        for i, msg in enumerate(history):
+        for msg in history:
             if isinstance(msg, dict):
-                role = msg.get("role", "user")
-                content = msg.get("content", "")
+                turns = [(msg.get("role", "user"), msg.get("content", ""))]
+            elif isinstance(msg, (list, tuple)) and len(msg) == 2:
+                # Older ChatInterface versions supply user/assistant pairs.
+                turns = list(zip(("user", "assistant"), msg))
+            else:
+                continue
 
-                # Check if this message had media cached
-                if i in media_cache and role == "user":
-                    # Rebuild multimodal content with cached media
-                    rebuilt_content: list[dict[str, str | dict[str, str]]]
-                    if isinstance(content, str):
-                        rebuilt_content = [{"type": "text", "text": content}]
-                    elif isinstance(content, list):
-                        # Extract just text parts
-                        text_parts = [
-                            p.get("text", "")
-                            for p in content
-                            if isinstance(p, dict) and p.get("type") == "text"
-                        ]
-                        rebuilt_content = (
-                            [{"type": "text", "text": " ".join(text_parts)}]
-                            if text_parts
-                            else []
-                        )
-                    else:
-                        rebuilt_content = [{"type": "text", "text": str(content)}]
+            for role, content in turns:
+                if content is None:
+                    continue
+                had_media = role == "user" and _history_message_has_media(content)
+                parts = content if isinstance(content, list) else [content]
+                words = []
+                for part in parts:
+                    if isinstance(part, str):
+                        words.append(part)
+                    elif isinstance(part, dict) and "text" in part:
+                        words.append(part["text"])
+                if had_media:
+                    words.append(OMITTED_MEDIA_NOTE)
+                messages.append({"role": role, "content": " ".join(words)})
 
-                    # Add cached media
-                    for media_item in media_cache[i]:
-                        rebuilt_content.append(media_item)
-
-                    messages.append({"role": role, "content": rebuilt_content})
-                else:
-                    # No media, just text
-                    if isinstance(content, list):
-                        text_parts = [
-                            p.get("text", "")
-                            for p in content
-                            if isinstance(p, dict) and p.get("type") == "text"
-                        ]
-                        content = " ".join(text_parts)
-                    elif isinstance(content, dict):
-                        content = content.get("text", str(content))
-                    messages.append({"role": role, "content": content})
-
-        # Build current message content and cache media
         current_content = build_message_content(text, files if files else None)
         messages.append({"role": "user", "content": current_content})
-
-        # Cache media for this message (will be at index len(history) after this turn)
-        if files:
-            current_idx = len(history)
-            media_items: list[dict[str, str | dict[str, str]]] = []
-            for file_path in files:
-                data_url, media_type = encode_file_to_base64(file_path)
-                if media_type == "image":
-                    media_items.append(
-                        {"type": "image_url", "image_url": {"url": data_url}}
-                    )
-                elif media_type == "video":
-                    media_items.append(
-                        {"type": "video_url", "video_url": {"url": data_url}}
-                    )
-            if media_items:
-                media_cache[current_idx] = media_items
 
         # Send request to server
         try:
@@ -378,7 +364,10 @@ Note: Make sure the vllm-mlx server is running with a multimodal model:
         demo = gr.ChatInterface(
             fn=chat_fn,
             title="vllm-mlx Multimodal Chat",
-            description="Chat with vision-language models on Apple Silicon. Upload images or videos!",
+            description=(
+                "Upload images or videos to analyze them in this turn. "
+                "Reattach a file for another analysis in a later turn."
+            ),
             multimodal=True,
             textbox=gr.MultimodalTextbox(
                 file_types=["image", "video"],
