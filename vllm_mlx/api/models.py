@@ -9,6 +9,7 @@ These models define the request and response schemas for:
 - MCP (Model Context Protocol) integration
 """
 
+import os
 import re
 import time
 import uuid
@@ -262,12 +263,38 @@ class ChatCompletionChoice(BaseModel):
     finish_reason: str | None = "stop"
 
 
+def public_cached_tokens(value: object) -> int | None:
+    """Only disclose measured prefix reuse in explicitly isolated deployments."""
+    if (
+        os.getenv("VLLM_MLX_ISOLATED_CACHE") == "1"
+        and type(value) is int
+        and value >= 0
+    ):
+        return value
+    return None
+
+
+class PromptTokensDetails(BaseModel):
+    """Optional request-owned prompt cache usage."""
+
+    cached_tokens: int
+
+
 class Usage(BaseModel):
     """Token usage statistics."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    prompt_tokens_details: PromptTokensDetails | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler) -> dict:
+        """Omit cache details when request-level accounting is unavailable."""
+        data = handler(self)
+        if self.prompt_tokens_details is None:
+            data.pop("prompt_tokens_details", None)
+        return data
 
 
 class GenerationMetadata(BaseModel):

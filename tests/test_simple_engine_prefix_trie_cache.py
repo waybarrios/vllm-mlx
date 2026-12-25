@@ -175,14 +175,14 @@ async def test_prefix_trie_cache_reuses_growing_conversation_prefix():
         patch("mlx_lm.models.cache.make_prompt_cache", return_value=[FakeCache()]),
         patch("mlx_lm.stream_generate", side_effect=fake_stream_generate),
     ):
-        await _collect(
+        first = await _collect(
             engine,
             [
                 {"role": "system", "content": "Rules"},
                 {"role": "user", "content": "first"},
             ],
         )
-        await _collect(
+        second = await _collect(
             engine,
             [
                 {"role": "system", "content": "Rules"},
@@ -196,6 +196,8 @@ async def test_prefix_trie_cache_reuses_growing_conversation_prefix():
     assert stats["hits"] == 1
     assert stats["tokens_saved"] > 0
     assert stats["inserts"] == 2
+    assert first[-1].cached_tokens == 0
+    assert second[-1].cached_tokens == stats["tokens_saved"]
     assert len(fake_stream_generate.seen_prompts[1]) < len(
         FakeTokenizer().encode(
             FakeTokenizer().apply_chat_template(
@@ -218,8 +220,8 @@ async def test_prefix_trie_cache_reuses_prefix_without_system_message():
         patch("mlx_lm.models.cache.make_prompt_cache", return_value=[FakeCache()]),
         patch("mlx_lm.stream_generate", side_effect=fake_stream_generate),
     ):
-        await _collect(engine, [{"role": "user", "content": "first"}])
-        await _collect(
+        first = await _collect(engine, [{"role": "user", "content": "first"}])
+        second = await _collect(
             engine,
             [
                 {"role": "user", "content": "first"},
@@ -231,6 +233,8 @@ async def test_prefix_trie_cache_reuses_prefix_without_system_message():
     stats = engine.get_stats()["prefix_trie_cache"]
     assert stats["hits"] == 1
     assert stats["inserts"] == 2
+    assert first[-1].cached_tokens == 0
+    assert second[-1].cached_tokens == stats["tokens_saved"]
     assert len(fake_stream_generate.seen_prompts[1]) < len(
         FakeTokenizer().encode(
             FakeTokenizer().apply_chat_template(

@@ -13,7 +13,7 @@ import uuid
 from typing import Literal
 from typing import Any
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, model_serializer
 
 
 class ResponseTextFormat(BaseModel):
@@ -111,7 +111,7 @@ class ResponseFunctionTool(BaseModel):
 class ResponsesInputTokenDetails(BaseModel):
     """Input token breakdown."""
 
-    cached_tokens: int = 0
+    cached_tokens: int
 
 
 class ResponsesOutputTokenDetails(BaseModel):
@@ -126,12 +126,17 @@ class ResponsesUsage(BaseModel):
     input_tokens: int
     output_tokens: int
     total_tokens: int
-    input_tokens_details: ResponsesInputTokenDetails = Field(
-        default_factory=ResponsesInputTokenDetails
-    )
+    input_tokens_details: ResponsesInputTokenDetails | None = None
     output_tokens_details: ResponsesOutputTokenDetails = Field(
         default_factory=ResponsesOutputTokenDetails
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler) -> dict:
+        data = handler(self)
+        if self.input_tokens_details is None:
+            data.pop("input_tokens_details", None)
+        return data
 
 
 class ResponseError(BaseModel):
