@@ -795,6 +795,19 @@ class BatchedEngine(BaseEngine):
         mx.clear_cache()
         logger.info("BatchedEngine stopped")
 
+    async def _extract_chat_media(
+        self, messages: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
+        _, images, videos, audios = extract_multimodal_content(messages)
+        if self._is_mllm and videos:
+            from ..models.mllm import expand_video_parts
+
+            # The batch generator treats video frames as images. Expand them
+            # before templating so every image gets a placeholder in order.
+            messages = await asyncio.to_thread(expand_video_parts, messages)
+            _, images, videos, audios = extract_multimodal_content(messages)
+        return messages, images, videos, audios
+
     def _apply_chat_template(
         self,
         messages: list[dict[str, Any]],
@@ -1166,8 +1179,8 @@ class BatchedEngine(BaseEngine):
 
         # Extract images/videos/audio from messages (OpenAI multimodal format)
         # Note: We only use extracted media here, messages are already processed by server
-        _, extracted_images, extracted_videos, extracted_audios = (
-            extract_multimodal_content(messages)
+        messages, extracted_images, extracted_videos, extracted_audios = (
+            await self._extract_chat_media(messages)
         )
         all_images = (images or []) + extracted_images
         all_videos = (videos or []) + extracted_videos
@@ -1299,8 +1312,8 @@ class BatchedEngine(BaseEngine):
 
         # Extract images/videos/audio from messages (OpenAI multimodal format)
         # Note: We only use extracted media here, messages are already processed by server
-        _, extracted_images, extracted_videos, extracted_audios = (
-            extract_multimodal_content(messages)
+        messages, extracted_images, extracted_videos, extracted_audios = (
+            await self._extract_chat_media(messages)
         )
         all_images = (images or []) + extracted_images
         all_videos = (videos or []) + extracted_videos
