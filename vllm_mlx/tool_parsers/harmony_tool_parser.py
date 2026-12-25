@@ -22,10 +22,12 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
+from ..reasoning.harmony_parser import HarmonyReasoningParser, public_harmony_text
 from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    ToolParserTokenizer,
 )
 
 
@@ -39,18 +41,19 @@ def _generate_tool_id() -> str:
 # mid-block output, or args that would span into a later channel, must not
 # become a structured tool call with malformed/glued args.
 _COMMENTARY_BLOCK_PATTERN = re.compile(
-    r"<\|channel\|>commentary\s+to=functions\.(\w+)"
+    r"(?:<\|start\|>assistant(?P<role_metadata>[^<]*))?"
+    r"<\|channel\|>commentary\b(?P<channel_metadata>[^<]*)"
     r"(?:\s*<\|constrain\|>\w+)?"
-    r"\s*<\|message\|>((?:(?!<\|channel\|>).)*?)"
+    r"\s*<\|message\|>(?P<arguments>(?:(?!<\|channel\|>).)*?)"
     r"(?P<terminator><\|call\|>|<\|end\|>|<\|return\|>|<\|start\|>|<\|channel\|>|\Z)",
     re.DOTALL,
 )
 
-# Pattern: <|channel|>final ... <|return|>
-_FINAL_BLOCK_PATTERN = re.compile(
-    r"<\|channel\|>final\s*<\|message\|>(.*?)<\|return\|>",
-    re.DOTALL,
-)
+# Tokens that can end a commentary block.
+_BLOCK_END_PATTERN = re.compile(r"<\|(?:call|end|return|start)\|>|<\|channel\|>final")
+_MAX_BLOCK_END_LENGTH = len("<|channel|>final")
+
+_TOOL_RECIPIENT_PATTERN = re.compile(r"(?:^|\s)to=functions\.([A-Za-z0-9_-]+)(?=\s|$)")
 
 
 @ToolParserManager.register_module(["harmony", "gpt-oss"])
@@ -68,6 +71,12 @@ class HarmonyToolParser(ToolParser):
 
     SUPPORTS_NATIVE_TOOL_FORMAT = False
 
+    def __init__(self, tokenizer: ToolParserTokenizer | None = None):
+        super().__init__(tokenizer)
+        self._channels = HarmonyReasoningParser()
+        # (position, name, arguments) of every call already streamed.
+        self._emitted_calls: set[tuple[int, str, str]] = set()
+
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
     ) -> ExtractedToolCallInformation:
@@ -81,8 +90,16 @@ class HarmonyToolParser(ToolParser):
 
         # Extract tool calls from commentary channel blocks
         for match in _COMMENTARY_BLOCK_PATTERN.finditer(model_output):
-            tool_name = match.group(1)
-            args_str = match.group(2).strip()
+            metadata = (
+                (match.group("role_metadata") or "")
+                + " "
+                + match.group("channel_metadata")
+            )
+            recipient = _TOOL_RECIPIENT_PATTERN.search(metadata)
+            if recipient is None:
+                continue
+            tool_name = recipient.group(1)
+            args_str = match.group("arguments").strip()
             terminator = match.group("terminator")
             # End-of-string and a following channel boundary mean the args
             # did not stop at an explicit call terminator: truncated or moved
@@ -116,22 +133,15 @@ class HarmonyToolParser(ToolParser):
                     }
                 )
 
-        # Extract final channel content
-        final_match = _FINAL_BLOCK_PATTERN.search(model_output)
-        content = final_match.group(1).strip() if final_match else None
+        # Streaming reads public text with the same parser, so both agree.
+        content = public_harmony_text(model_output)
 
         if tool_calls:
             return ExtractedToolCallInformation(
                 tools_called=True,
                 tool_calls=tool_calls,
-                content=content,
+                content=content or None,
             )
-
-        # No tool calls: return all text as content
-        # If there's a final channel, use that; otherwise return the raw output
-        # stripped of control tokens
-        if content is None:
-            content = _strip_control_tokens(model_output)
 
         return ExtractedToolCallInformation(
             tools_called=False,
@@ -155,99 +165,55 @@ class HarmonyToolParser(ToolParser):
         A commentary block completes when an explicit terminator arrives
         (<|call|>, <|end|>, <|return|>, <|start|>) or when the model moves on
         to the <|channel|>final block; the completed call is emitted once
-        (deduplicated by name + arguments). Final-channel content is emitted
-        as regular content deltas and plain text passes through unchanged.
+        (deduplicated by block index, name and arguments). Final-channel content
+        is emitted as regular content deltas and plain text passes unchanged.
         """
-        if not hasattr(self, "_emitted_streaming_signatures"):
-            self._emitted_streaming_signatures: set[tuple[str, str]] = set()
-
-        # No harmony channel at all: plain text passes through
-        if "<|channel|>" not in current_text:
-            return {"content": delta_text}
-
-        # A commentary block completed: an explicit terminator arrived in this
-        # delta, or the model moved on to the final channel.
-        block_completed = any(
-            tok in delta_text
-            for tok in ("<|call|>", "<|end|>", "<|return|>", "<|start|>")
-        ) or (
-            "<|channel|>final" in current_text
-            and "<|channel|>final" not in previous_text
+        result: dict[str, Any] = {}
+        delta = self._channels.extract_reasoning_streaming(
+            previous_text, current_text, delta_text
         )
+        if delta and delta.content:
+            result["content"] = delta.content
 
-        if block_completed:
-            result = self.extract_tool_calls(current_text)
-            if result.tools_called:
-                emitted = []
-                for i, tc in enumerate(result.tool_calls):
-                    signature = (tc["name"], tc["arguments"])
-                    if signature not in self._emitted_streaming_signatures:
-                        self._emitted_streaming_signatures.add(signature)
-                        emitted.append(
-                            {
-                                "index": i,
-                                "id": tc["id"],
-                                "type": "function",
-                                "function": {
-                                    "name": tc["name"],
-                                    "arguments": tc["arguments"],
-                                },
-                            }
-                        )
-                if emitted:
-                    return {"tool_calls": emitted}
+        # Look only at the end of the text, with enough of the previous chunks
+        # to see a token that was split between them.
+        tail = current_text[-(len(delta_text) + _MAX_BLOCK_END_LENGTH - 1) :]
+        seen = len(tail) - len(delta_text)
+        if any(match.end() > seen for match in _BLOCK_END_PATTERN.finditer(tail)):
+            result.update(self._extract_unemitted_tool_calls(current_text) or {})
+        return result or None
 
-        # In the final channel, emit content
-        if "<|channel|>final" in current_text and "<|call|>" not in current_text:
-            # Only emit content after <|message|> in the final channel
-            if "<|message|>" in current_text:
-                final_start = current_text.rfind("<|channel|>final")
-                msg_start = current_text.find("<|message|>", final_start)
-                if msg_start >= 0:
-                    msg_content = current_text[msg_start + len("<|message|>") :]
-                    # Strip trailing control tokens
-                    msg_content = msg_content.replace("<|return|>", "").strip()
-                    if msg_content and not _is_control_token(delta_text):
-                        return {"content": delta_text}
+    def _extract_unemitted_tool_calls(self, current_text: str) -> dict[str, Any] | None:
+        result = self.extract_tool_calls(current_text)
+        emitted = []
+        for i, tc in enumerate(result.tool_calls):
+            signature = (i, tc["name"], tc["arguments"])
+            if signature not in self._emitted_calls:
+                self._emitted_calls.add(signature)
+                emitted.append(
+                    {
+                        "index": i,
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": tc["arguments"],
+                        },
+                    }
+                )
+        return {"tool_calls": emitted} if emitted else None
 
-        # Building tool call or in analysis channel, suppress output
-        return None
+    def finalize_streaming(self, current_text: str) -> dict[str, Any] | None:
+        """Release held text and emit a valid call that ended with the stream."""
+        result: dict[str, Any] = {}
+        delta = self._channels.finalize_stream()
+        if delta and delta.content:
+            result["content"] = delta.content
+        result.update(self._extract_unemitted_tool_calls(current_text) or {})
+        return result or None
 
     def reset(self) -> None:
         """Reset parser state for a new request."""
         super().reset()
-        self._emitted_streaming_signatures = set()
-
-
-def _strip_control_tokens(text: str) -> str:
-    """Remove Harmony control tokens from text."""
-    tokens = [
-        "<|start|>",
-        "<|end|>",
-        "<|message|>",
-        "<|channel|>",
-        "<|constrain|>",
-        "<|return|>",
-        "<|call|>",
-    ]
-    result = text
-    for token in tokens:
-        result = result.replace(token, "")
-    # Clean up channel names and constrain values
-    result = re.sub(r"(?:analysis|commentary|final)\s*", "", result)
-    result = re.sub(r"to=functions\.\w+\s*", "", result)
-    result = re.sub(r"json\s*", "", result)
-    return result.strip()
-
-
-def _is_control_token(text: str) -> bool:
-    """Check if text is a Harmony control token."""
-    return text.strip() in {
-        "<|start|>",
-        "<|end|>",
-        "<|message|>",
-        "<|channel|>",
-        "<|constrain|>",
-        "<|return|>",
-        "<|call|>",
-    }
+        self._channels.reset_state()
+        self._emitted_calls = set()

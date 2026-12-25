@@ -52,7 +52,8 @@ default, including when tools declare arrays or other non-string parameters.
 To opt into schema-aware recovery, send the request extension
 `"tool_argument_recovery": "buffered"` (with the OpenAI Python client, use
 `extra_body={"tool_argument_recovery": "buffered"}`). The default is `"none"`;
-other values are rejected by request validation.
+other values are rejected by request validation. The `harmony` parser sends each
+call whole, so its arguments already have their declared types in both modes.
 
 Buffered mode emits each call's ID/name when established and continues emitting
 independent content/reasoning. Only argument bytes wait until the entire

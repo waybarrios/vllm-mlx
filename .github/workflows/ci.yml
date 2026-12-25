@@ -234,6 +234,7 @@ jobs:
             tests/test_eagle3_server_validation.py \
             tests/test_mllm_assistant_drafter.py \
             tests/test_server.py \
+            tests/test_gpt_oss_tool_parsing.py \
             tests/test_metrics.py \
             tests/test_paged_cache.py \
             tests/test_prefix_cache.py \

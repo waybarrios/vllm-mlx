@@ -21,6 +21,184 @@ from vllm_mlx.reasoning.harmony_parser import HarmonyReasoningParser
 from vllm_mlx.tool_parsers import ToolParserManager
 from vllm_mlx.tool_parsers.harmony_tool_parser import HarmonyToolParser
 
+
+@pytest.mark.parametrize("parser_name", ["harmony", "gpt_oss"])
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_harmony_projection_keeps_each_body_at_eos(parser_name, fragmented):
+    """Header order and chunk boundaries must not change public channel bodies."""
+    raw = (
+        "<|channel|>analysis<|message|>Need weather.<|end|>"
+        "<|channel|>commentary<|message|>Checking now.<|end|>"
+        "<|start|>assistant to=functions.get_weather<|channel|>commentary"
+        '<|message|>{"city":"Paris"}<|call|>'
+        "<|start|>assistant<|channel|>final<|message|>Safe answer."
+    )
+    parser = get_parser(parser_name)()
+    assert parser.extract_reasoning(raw) == (
+        "Need weather.",
+        "Checking now.Safe answer.",
+    )
+    previous = ""
+    thoughts, contents = [], []
+    for chunk in list(raw) if fragmented else [raw]:
+        current = previous + chunk
+        delta = parser.extract_reasoning_streaming(previous, current, chunk)
+        if delta:
+            thoughts.append(delta.reasoning or "")
+            contents.append(delta.content or "")
+        previous = current
+    final = parser.finalize_stream()
+    if final:
+        thoughts.append(final.reasoning or "")
+        contents.append(final.content or "")
+    assert "".join(thoughts) == "Need weather."
+    assert "".join(contents) == "Checking now.Safe answer."
+
+
+@pytest.mark.parametrize("parser_name", ["harmony", "gpt_oss"])
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_harmony_projection_holds_public_control_fragments(parser_name, fragmented):
+    raw = (
+        "<|channel|>analysis<|message|>Thinking.<|im_end|>"
+        "<|channel|>final<|message|>Safe.<|im_end|><|return|>"
+    )
+    parser = get_parser(parser_name)()
+    previous = ""
+    thoughts, contents = [], []
+    for chunk in list(raw) if fragmented else [raw]:
+        current = previous + chunk
+        delta = parser.extract_reasoning_streaming(previous, current, chunk)
+        if delta:
+            thoughts.append(delta.reasoning or "")
+            contents.append(delta.content or "")
+        previous = current
+    assert "".join(thoughts) == "Thinking."
+    assert "".join(contents) == "Safe."
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "<|start|>assistant to=functions.get-weather<|channel|>commentary",
+        "<|channel|>commentary to=functions.get-weather",
+    ],
+)
+def test_harmony_tool_recipient_order_and_hyphenated_name(header):
+    result = HarmonyToolParser().extract_tool_calls(
+        header + '<|message|>{"city":"Paris"}'
+    )
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0]["name"] == "get-weather"
+    assert json.loads(result.tool_calls[0]["arguments"]) == {"city": "Paris"}
+    assert not result.content
+
+
+def _feed(parser, chunks):
+    """Stream ``chunks`` and return the reasoning and the content."""
+    text, thoughts, contents = "", [], []
+    for chunk in chunks:
+        previous, text = text, text + chunk
+        delta = parser.extract_reasoning_streaming(previous, text, chunk)
+        if delta:
+            thoughts.append(delta.reasoning or "")
+            contents.append(delta.content or "")
+    delta = parser.finalize_stream()
+    if delta:
+        thoughts.append(delta.reasoning or "")
+        contents.append(delta.content or "")
+    return "".join(thoughts), "".join(contents)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 5, 7, 1000])
+@pytest.mark.parametrize("parser_name", ["harmony", "gpt_oss"])
+def test_harmony_stream_is_the_same_for_any_chunk_size(parser_name, size):
+    raw = (
+        "<|channel|>analysis<|message|>Is 1 < 2?<|end|>"
+        "<|start|>assistant<|channel|>commentary to=functions.f "
+        '<|constrain|>json<|message|>{"a": "<|unknown|>"}<|call|>'
+        "<|start|>assistant<|channel|>final <|constrain|>JSON<|message|>"
+        '{"b": "<div>"}<|return|>'
+    )
+    chunks = [raw[i : i + size] for i in range(0, len(raw), size)]
+    parser = get_parser(parser_name)()
+    assert _feed(parser, chunks) == ("Is 1 < 2?", '{"b": "<div>"}')
+
+
+@pytest.mark.parametrize("size", [1, 3, 1000])
+def test_lone_marker_text_is_the_same_for_any_chunk_size(size):
+    raw = "Write <|channel|>|> before <|start|>analysis |> here"
+    chunks = [raw[i : i + size] for i in range(0, len(raw), size)]
+    content = "Write |> before analysis |> here"
+    assert _feed(HarmonyReasoningParser(), chunks) == ("", content)
+
+
+def test_harmony_stream_does_not_scan_earlier_text_again(monkeypatch):
+    """Scanning the whole reply for every chunk makes long replies quadratic."""
+    from vllm_mlx.reasoning import harmony_parser
+
+    scanned = 0
+
+    class CountingPattern:
+        def __init__(self, pattern):
+            self._pattern = pattern
+
+        def __getattr__(self, name):
+            method = getattr(self._pattern, name)
+
+            def call(text, *args):
+                nonlocal scanned
+                scanned += len(text)
+                return method(text, *args)
+
+            return call
+
+    for name in ("_CHANNEL_HEADER_PATTERN", "_STRUCTURAL_PATTERN"):
+        monkeypatch.setattr(
+            harmony_parser, name, CountingPattern(getattr(harmony_parser, name))
+        )
+    body = ["word "] * 2000
+    chunks = ["<|channel|>", "final", "<|message|>", *body]
+    assert _feed(HarmonyReasoningParser(), chunks) == ("", "".join(body))
+    assert scanned < 10 * sum(map(len, chunks))
+
+
+class _NoFullScan(str):
+    """Accumulated text that a streaming parser may only slice."""
+
+    def _refuse(self, *_args):
+        raise AssertionError("scanned the whole reply for one chunk")
+
+    __contains__ = find = rfind = replace = split = _refuse
+
+
+@pytest.mark.parametrize("header", ["", "<|channel|>final<|message|>"])
+def test_harmony_tool_stream_does_not_scan_earlier_text_again(header):
+    parser = HarmonyToolParser()
+    parser.extract_tool_calls_streaming("", header, header)
+    text = header + "word "
+    parser.extract_tool_calls_streaming(header, text, "word ")
+    result = parser.extract_tool_calls_streaming(
+        _NoFullScan(text), _NoFullScan(text + "more"), "more"
+    )
+    assert result == {"content": "more"}
+
+
+def test_harmony_tool_stream_finds_a_split_call_terminator():
+    parser = HarmonyToolParser()
+    text, results = "", []
+    for chunk in [
+        "<|channel|>commentary to=functions.f<|message|>",
+        '{"a": 1}',
+        "<|ca",
+        "ll|>",
+    ]:
+        previous, text = text, text + chunk
+        results.append(parser.extract_tool_calls_streaming(previous, text, chunk))
+    assert results[:-1] == [None, None, None]
+    assert results[-1]["tool_calls"][0]["function"]["name"] == "f"
+
+
 # ============================================================================
 # Tool Parser Tests
 # ============================================================================
