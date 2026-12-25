@@ -4915,75 +4915,168 @@ async def cache_stats():
         }
 
 
+async def _clear_engine_runtime_caches(
+    engine: BaseEngine,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Clear one engine's runtime caches; failures are reported, not raised.
+
+    Returns ``(ran, result)``: ``ran`` is False when the engine has no runtime
+    clear or it raised; ``result`` is what the engine returned, or
+    ``{"error": ...}`` on failure.
+    """
+    if not hasattr(engine, "clear_runtime_caches"):
+        return False, None
+    try:
+        owned_clear = getattr(engine, "_clear_runtime_caches_on_owner", None)
+        if owned_clear is not None:
+            return True, await owned_clear()
+        cleared = engine.clear_runtime_caches()
+        if inspect.isawaitable(cleared):
+            cleared = await cleared
+        return True, cleared
+    except Exception as exc:
+        logger.warning("Failed to clear engine caches: %s", exc, exc_info=True)
+        return False, {"error": str(exc)}
+
+
+async def _clear_engine_prefix_cache(engine: BaseEngine) -> bool:
+    """Clear one engine's prefix cache; returns whether it was cleared.
+
+    Only an explicit ``True`` from the engine counts: an engine whose clear
+    returns without clearing (no prefix cache, no core to delegate to) must
+    not be reported as cleared.
+    """
+    if not hasattr(engine, "clear_prefix_cache"):
+        return False
+    try:
+        owned_clear = getattr(engine, "_clear_prefix_cache_on_owner", None)
+        if owned_clear is not None:
+            clear_result = await owned_clear()
+        else:
+            clear_result = engine.clear_prefix_cache()
+            if inspect.isawaitable(clear_result):
+                clear_result = await clear_result
+        return clear_result is True
+    except Exception as e:
+        logger.warning(
+            "[clear_prefix_cache] engine.clear_prefix_cache failed: %s",
+            _sanitize_log_text(e, limit=500),
+        )
+        return False
+
+
+async def _clear_registry_caches(
+    manager: ModelManager,
+    clear: Callable[[BaseEngine], Awaitable[Any]],
+    model: str | None,
+) -> dict[str, Any]:
+    """Run ``clear`` on every loaded registry engine, or only on ``model``.
+
+    Raises 404 if ``model`` is not registered or not currently loaded, so a
+    targeted clear never reports success without touching anything.
+    """
+    if model is not None:
+        _validate_model_name(model)
+    results = await manager.clear_caches(clear, model_name=model)
+    if model is not None and not results:
+        raise HTTPException(
+            status_code=404,
+            detail=f"The model `{model}` is not loaded; there is no cache to clear.",
+        )
+    return results
+
+
+def _registry_clear_status(outcomes: list[bool]) -> str:
+    """Summarise per-model clear outcomes as cleared, partial or not_supported."""
+    if all(outcomes):
+        return "cleared"
+    if not any(outcomes):
+        return "not_supported"
+    return "partial"
+
+
 @app.delete("/v1/cache", dependencies=[Depends(verify_api_key)])
-async def clear_cache():
-    """Clear all caches."""
-    cleared_engine = None
-    if _engine is not None and hasattr(_engine, "clear_runtime_caches"):
-        try:
-            owned_clear = getattr(_engine, "_clear_runtime_caches_on_owner", None)
-            if owned_clear is not None:
-                cleared_engine = await owned_clear()
-            else:
-                cleared_engine = _engine.clear_runtime_caches()
-                if inspect.isawaitable(cleared_engine):
-                    cleared_engine = await cleared_engine
-        except Exception as exc:
-            logger.warning("Failed to clear engine caches: %s", exc, exc_info=True)
-            cleared_engine = {"error": str(exc)}
+async def clear_cache(model: str | None = None):
+    """Clear all caches.
+
+    In registry mode (``--models-config``) every loaded engine is cleared and
+    reported under ``engine_caches``; ``?model=<name>`` limits the clear to that
+    engine and leaves the process-wide mlx-vlm caches alone. ``status`` is
+    ``not_supported`` or ``partial`` when some engine has no runtime clear or
+    its clear failed, using the same vocabulary as ``/v1/cache/prefix``.
+    """
+    if _model_manager is not None:
+        outcomes = await _clear_registry_caches(
+            _model_manager, _clear_engine_runtime_caches, model
+        )
+        response: dict[str, Any] = {
+            "status": _registry_clear_status([ran for ran, _ in outcomes.values()]),
+            "engine_caches": {name: result for name, (_, result) in outcomes.items()},
+        }
+        if model is not None:
+            return response
+    else:
+        if model is not None:
+            _validate_model_name(model)
+        cleared_engine = None
+        if _engine is not None:
+            _, cleared_engine = await _clear_engine_runtime_caches(_engine)
+        response = {"status": "cleared", "engine_cache": cleared_engine}
 
     try:
-        from mlx_vlm.utils import (
+        # mlx-vlm ships these helpers without stubs mypy can see.
+        from mlx_vlm.utils import (  # type: ignore[attr-defined]
             clear_multimodal_kv_cache,
             clear_pixel_values_cache,
         )
 
         clear_multimodal_kv_cache()
         clear_pixel_values_cache()
-        return {
-            "status": "cleared",
-            "engine_cache": cleared_engine,
-            "caches": ["multimodal_kv", "pixel_values", "pil_image"],
-        }
+        response["caches"] = ["multimodal_kv", "pixel_values", "pil_image"]
     except ImportError:
-        return {
-            "status": "cleared",
-            "engine_cache": cleared_engine,
-            "error": "Cache clear not available (mlx_vlm not loaded)",
-        }
+        response["error"] = "Cache clear not available (mlx_vlm not loaded)"
+    return response
 
 
 @app.delete("/v1/cache/prefix", dependencies=[Depends(verify_api_key)])
-async def clear_prefix_cache():
+async def clear_prefix_cache(model: str | None = None):
     """Clear the text prefix cache used for KV reuse in continuous batching.
 
     If the server was started with ``--warm-prompts``, the warm-up is
     re-run in the background after clear so the next real request still
     hits the cache. Response returns immediately without waiting for
     the re-warm to finish.
+
+    In registry mode (``--models-config``) every loaded engine is cleared and
+    reported per model under ``models``; ``?model=<name>`` limits the clear to
+    that engine. ``--warm-prompts`` is not wired into registry mode, so no
+    re-warm is scheduled there.
     """
+    if _model_manager is not None:
+        results = await _clear_registry_caches(
+            _model_manager, _clear_engine_prefix_cache, model
+        )
+        if not results:
+            return {"status": "no_engine", "rewarm_scheduled": False, "models": {}}
+        return {
+            "status": _registry_clear_status(list(results.values())),
+            "rewarm_scheduled": False,
+            "models": {
+                name: {"status": "cleared" if cleared else "not_supported"}
+                for name, cleared in results.items()
+            },
+        }
+
+    if model is not None:
+        _validate_model_name(model)
     if _engine is None:
         return {"status": "no_engine"}
-    cleared = False
-    if hasattr(_engine, "clear_prefix_cache"):
-        try:
-            owned_clear = getattr(_engine, "_clear_prefix_cache_on_owner", None)
-            if owned_clear is not None:
-                await owned_clear()
-            else:
-                clear_result = _engine.clear_prefix_cache()
-                if inspect.isawaitable(clear_result):
-                    await clear_result
-            cleared = True
-        except Exception as e:
-            logger.warning(
-                "[clear_prefix_cache] engine.clear_prefix_cache failed: %s",
-                _sanitize_log_text(e, limit=500),
-            )
+    engine = _engine
+    cleared = await _clear_engine_prefix_cache(engine)
 
     # Auto re-warm in background if warm-prompts was configured.
     rewarm_scheduled = False
-    if cleared and _warm_prompts_path and hasattr(_engine, "stream_chat"):
+    if cleared and _warm_prompts_path and hasattr(engine, "stream_chat"):
 
         async def _rewarm():
             try:
@@ -4993,7 +5086,7 @@ async def clear_prefix_cache():
                 )
 
                 prompts = load_warmup_file(_warm_prompts_path)
-                result = await warm_prefix_cache(_engine, prompts)
+                result = await warm_prefix_cache(engine, prompts)
                 logger.info(
                     "[clear_prefix_cache] re-warm done: %d completed, %d skipped, %.1fs",
                     result["count"],

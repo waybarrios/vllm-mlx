@@ -496,7 +496,7 @@ def test_cache_persistence_methods_remain_synchronous(
         ("load_cache_from_disk", ("cache",), 1),
         ("save_cache_to_disk", ("cache",), True),
         ("clear_runtime_caches", (), {"memory_aware_cache": True}),
-        ("clear_prefix_cache", (), None),
+        ("clear_prefix_cache", (), True),
     ],
 )
 def test_synchronous_cache_methods_use_model_owner_thread(
@@ -521,6 +521,7 @@ def test_synchronous_cache_methods_use_model_owner_thread(
 
         def clear_prefix_cache(self):
             operation_threads.append(threading.get_ident())
+            return True
 
     engine = object.__new__(module.BatchedEngine)
     engine._generation_executor = None
@@ -544,7 +545,7 @@ def test_synchronous_cache_methods_use_model_owner_thread(
     ("operation", "expected"),
     [
         ("_clear_runtime_caches_on_owner", {"memory_aware_cache": True}),
-        ("_clear_prefix_cache_on_owner", None),
+        ("_clear_prefix_cache_on_owner", True),
     ],
 )
 async def test_cache_mutations_run_on_model_owner_thread(
@@ -561,6 +562,7 @@ async def test_cache_mutations_run_on_model_owner_thread(
 
         def clear_prefix_cache(self):
             mutation_threads.append(threading.get_ident())
+            return True
 
     engine = object.__new__(module.BatchedEngine)
     engine._generation_executor = None

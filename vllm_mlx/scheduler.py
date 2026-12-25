@@ -3662,26 +3662,32 @@ class Scheduler:
         logger.info("[cache_persist] no memory-aware cache to load into")
         return 0
 
-    def clear_prefix_cache(self) -> None:
-        """Clear the in-memory prefix cache (keeps disk cache untouched)."""
+    def clear_prefix_cache(self) -> bool:
+        """Clear the in-memory prefix cache (keeps disk cache untouched).
+
+        Returns whether a prefix cache was cleared; False when none is
+        configured, so callers never report a clear that did not happen.
+        """
         if self.block_aware_cache is not None:
             # Safe with requests in flight: they run on reconstructed arrays,
             # not on blocks, and store into a new block table when they finish.
             self.block_aware_cache.clear()
             _release_freed_metal_buffers()
             logger.info("[clear_prefix_cache] paged cache cleared")
-            return
+            return True
         if self.memory_aware_cache is not None and hasattr(
             self.memory_aware_cache, "clear"
         ):
             self.memory_aware_cache.clear()
             _release_freed_metal_buffers()
             logger.info("[clear_prefix_cache] memory-aware cache cleared")
-            return
+            return True
         if self.prefix_cache is not None and hasattr(self.prefix_cache, "clear"):
             self.prefix_cache.clear()
             _release_freed_metal_buffers()
             logger.info("[clear_prefix_cache] prefix cache cleared")
+            return True
+        return False
 
     def ensure_ssd_tier(self) -> None:
         """Create and attach the configured SSD tier when it is absent."""
