@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from vllm_mlx.tool_parsers.auto_tool_parser import AutoToolParser
 from vllm_mlx.tool_parsers.gemma4_tool_parser import Gemma4ToolParser
 
 
@@ -68,6 +69,51 @@ class TestGemma4ToolParserExtract:
         args1 = json.loads(result.tool_calls[1]["arguments"])
         assert args0 == {"pattern": "README*.md"}
         assert args1 == {"pattern": "CONTRIBUTING.md"}
+
+    def test_multiple_tool_call_blocks(self):
+        """The chat template writes every call in its own block."""
+        output = (
+            "Two things.\n"
+            "<|tool_call>call:first{a:1}<tool_call|>"
+            '<|tool_call>call:second{text:<|"|>a <|tool_call> tag<|"|>}<tool_call|>'
+        )
+        result = self.parser.extract_tool_calls(output)
+        assert [
+            (tc["name"], json.loads(tc["arguments"])) for tc in result.tool_calls
+        ] == [("first", {"a": 1}), ("second", {"text": "a <|tool_call> tag"})]
+        assert result.content == "Two things."
+
+    def test_one_block_per_parallel_call(self):
+        output = (
+            '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>'
+            '<|tool_call>call:get-time{zone:<|"|>UTC<|"|>}<tool_call|>'
+        )
+        result = self.parser.extract_tool_calls(output)
+        assert [
+            (tc["name"], json.loads(tc["arguments"])) for tc in result.tool_calls
+        ] == [
+            ("get_weather", {"city": "Paris"}),
+            ("get-time", {"zone": "UTC"}),
+        ]
+
+    @pytest.mark.parametrize(
+        "deltas",
+        [
+            ["<|tool_call>", "call:a{x:1}", "<tool_call|>"]
+            + ["<|tool_call>", "call:b{y:2}", "<tool_call|>"],
+            ["<|tool_call>call:a{x:1}", "<tool_call|><|tool_call>call:b{y:2}"]
+            + ["<tool_call|>"],
+        ],
+        ids=["one-token-deltas", "multi-token-deltas"],
+    )
+    def test_streaming_sends_each_parallel_call_once(self, deltas):
+        text, sent = "", []
+        for delta in deltas:
+            previous, text = text, text + delta
+            result = self.parser.extract_tool_calls_streaming(previous, text, delta)
+            for tc in (result or {}).get("tool_calls", []):
+                sent.append((tc["index"], tc["function"]["name"]))
+        assert sent == [(0, "a"), (1, "b")]
 
     def test_content_before_tool_call(self):
         output = 'Let me read that file for you.\n<|tool_call>call:read_file{path:<|"|>/tmp/foo<|"|>}<tool_call|>'
@@ -394,6 +440,42 @@ class TestGemma4ToolParserStreaming:
         assert tc["type"] == "function"
         assert tc["index"] == 0
 
+    @pytest.mark.parametrize("parser_cls", [Gemma4ToolParser, AutoToolParser])
+    @pytest.mark.parametrize("separator", ["", "\n"])
+    @pytest.mark.parametrize(
+        "calls",
+        [
+            ("call:f{a:1}", "call:f{a:1}", "call:g{a:2}"),
+            ("call:f(a=1)", "call:f(a=1)", "call:g(a=2)"),
+        ],
+        ids=["braces", "parentheses"],
+    )
+    def test_streaming_sends_each_call_once_under_its_own_index(
+        self, parser_cls, separator, calls
+    ):
+        parser = parser_cls()
+        parser.reset()
+        deltas = []
+        for call in calls:
+            deltas += ["<|tool_call>", call[:-2], call[-2:], "<tool_call|>", separator]
+
+        sent = []
+        text = ""
+        for delta in filter(None, deltas):
+            result = parser.extract_tool_calls_streaming(text, text + delta, delta)
+            text += delta
+            sent += (result or {}).get("tool_calls", [])
+
+        assert [
+            (
+                tc["index"],
+                tc["function"]["name"],
+                json.loads(tc["function"]["arguments"]),
+            )
+            for tc in sent
+        ] == [(0, "f", {"a": 1}), (1, "f", {"a": 1}), (2, "g", {"a": 2})]
+        assert len({tc["id"] for tc in sent}) == 3
+
     def test_streaming_paren_form_emits_when_complete(self):
         """e4b paren form has no end delimiter — emit when parens balance."""
         # Partial: parens not yet closed -> suppress.
@@ -516,6 +598,18 @@ def _stream_tool_text(pieces):
         ("Use ```tool_code\nf(a=1)\n```", ("Use ", ["f"])),
         ("tool_code = f(a=1)\nprint(tool_code)", ("", ["f"])),
         ("<|tool_call>call:f(a=1)<tool_call|>", ("", ["f"])),
+        (
+            "Hi <|tool_call>call:f{a:1}<tool_call|>\n<|tool_call>call:g{a:2}<tool_call|>",
+            ("Hi ", ["f", "g"]),
+        ),
+        (
+            "<|tool_call>call:f(a=1)<tool_call|><|tool_call>call:g(a=2)<tool_call|>",
+            ("", ["f", "g"]),
+        ),
+        ("Hi call:f(a=1)\ncall:g(a=2) bye", ("Hi ", ["f", "g"])),
+        ("call:f(a=1) call:g(a=x) call:f(a=1)", ("", ["f", "f"])),
+        ("call:f(a=1)\n```tool_code\ng(a=2)\nh()\n```", ("", ["f", "g", "h"])),
+        ("call:f(a=1) then call:g(a=", ("", ["f"])),
         ("A ```tool_code block. Done", ("A ```tool_code block. Done", [])),
         ("```py\nprint(1)\n``` call: me", ("```py\nprint(1)\n``` call: me", [])),
     ],
@@ -524,3 +618,77 @@ def test_streaming_result_does_not_depend_on_the_chunks(output, expected):
     for size in range(1, len(output) + 1):
         pieces = [output[i : i + size] for i in range(0, len(output), size)]
         assert _stream_tool_text(pieces) == expected
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ("<think>Maybe call:f()</think>Answer", []),
+        ("call:lookup() Example: tool_code = book()", ["lookup"]),
+        (
+            "<|tool_call>call:f()<tool_call|>"
+            "<|tool_call>```tool_code\ng()\n```<tool_call|>",
+            ["f", "g"],
+        ),
+        (
+            'call:f() <|tool_call>call:get-time{zone:<|"|>call:no()<|"|>}<tool_call|>'
+            "\n  tool_code = g()\ncall:f()",
+            ["f", "get-time", "g", "f"],
+        ),
+        ("<think>Maybe call:f()", []),
+        ("call:broken(\n<|tool_call>call:get-time{}<tool_call|>", ["get-time"]),
+        ('call:f(text="<|tool_call>call:fake{}<tool_call|>")', ["f"]),
+        ('call:f(text="</think>")', ["f"]),
+        ('call:f()\n```tool_code\ng(text="</think>")\n```', ["f", "g"]),
+        ('call:f()<|tool_call>call:g{text:<|"|></think><|"|>}<tool_call|>', ["f", "g"]),
+        ("<think><|tool_call>call:f{}<tool_call|></think>Answer", []),
+        (
+            "<|tool_call>call:f{x:1}<tool_call|>call:g()"
+            "<|tool_call>call:f{x:1}<tool_call|>",
+            ["f", "g", "f"],
+        ),
+        ("<|channel>thought\ncall:f()<channel|>call:g()", ["g"]),
+        ("<|channel>thought\n</think>Maybe call:f()", []),
+        ("<think>call:f()</think>call:f()", ["f"]),
+    ],
+)
+def test_fallback_preserves_source_context(output, expected):
+    complete = Gemma4ToolParser().extract_tool_calls(output)
+    assert [call["name"] for call in complete.tool_calls] == expected
+    for size in range(1, len(output) + 1):
+        parser = Gemma4ToolParser()
+        sent = []
+        for i in range(0, len(output), size):
+            delta = output[i : i + size]
+            result = parser.extract_tool_calls_streaming(
+                output[:i], output[: i + size], delta
+            )
+            sent.extend((result or {}).get("tool_calls", []))
+        assert [
+            (
+                tc["index"],
+                tc["function"]["name"],
+                json.loads(tc["function"]["arguments"]),
+            )
+            for tc in sent
+        ] == [
+            (i, tc["name"], json.loads(tc["arguments"]))
+            for i, tc in enumerate(complete.tool_calls)
+        ]
+
+
+def test_implicit_thought_close_after_plain_delta():
+    pieces = ["Maybe ", "call:f()</think>Answer"]
+    assert not Gemma4ToolParser().extract_tool_calls("".join(pieces)).tools_called
+    assert _stream_tool_text(pieces)[1] == []
+
+
+@pytest.mark.parametrize(
+    "unfinished",
+    ["```tool_code\n", "<|tool_call>call:g{", "call:g("],
+)
+def test_implicit_thought_close_after_incomplete_marker(unfinished):
+    output = f"call:f()\n{unfinished}</think>Answer"
+    assert not Gemma4ToolParser().extract_tool_calls(output).tools_called
+    assert _stream_tool_text([output])[1] == []
+    assert _stream_tool_text(["call:", output[5:]])[1] == []

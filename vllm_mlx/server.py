@@ -45,6 +45,7 @@ from dataclasses import dataclass
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -59,9 +60,10 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Iterator,
     Sequence,
 )
-from contextlib import aclosing, suppress
+from contextlib import aclosing, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, NoReturn, TypedDict, TypeVar, overload
 
 import uvicorn
@@ -194,7 +196,7 @@ from .model_registry import (
     load_registry_config,
     log_memory_budget_report,
 )
-from .metrics import metrics as _metrics
+from .metrics import InferenceTracker, metrics as _metrics
 from .models.mllm import UnsafeRemoteURLError, _validate_url_safety, is_url
 from .reasoning import DeltaMessage, get_parser as get_reasoning_parser
 from .reasoning.base import ReasoningParser
@@ -935,6 +937,11 @@ def _coerce_logit_bias(logit_bias: dict[str, float]) -> dict[int, float]:
                 status_code=400,
                 detail=f"logit_bias token id must be an integer string: {token_id!r}",
             ) from exc
+        if not math.isfinite(float(bias)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"logit_bias value must be a finite number: {token_id}",
+            )
     return coerced
 
 
@@ -1066,9 +1073,12 @@ def _prepare_chat_completion_invocation(
 
     if request.tools and request.tool_choice != "none":
         template_tools = convert_tools_for_template(request.tools)
-        template_tools, messages = _apply_forced_tool_choice(
-            request.tool_choice, template_tools, messages, chat_kwargs
-        )
+        try:
+            template_tools, messages = _apply_forced_tool_choice(
+                request.tool_choice, template_tools, messages, chat_kwargs
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         chat_kwargs["tools"] = template_tools
 
     parser_name = _tool_call_parser if _enable_auto_tool_choice else None
@@ -1152,9 +1162,12 @@ def _prepare_anthropic_invocation(
 
     if openai_request.tools and openai_request.tool_choice != "none":
         template_tools = convert_tools_for_template(openai_request.tools)
-        template_tools, messages = _apply_forced_tool_choice(
-            openai_request.tool_choice, template_tools, messages, chat_kwargs
-        )
+        try:
+            template_tools, messages = _apply_forced_tool_choice(
+                openai_request.tool_choice, template_tools, messages, chat_kwargs
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         chat_kwargs["tools"] = template_tools
 
     if json_logits_processor is not None:
@@ -2147,7 +2160,25 @@ def _metrics_result_from_status(status_code: int) -> str:
         return "timeout"
     if status_code >= 500:
         return "error"
+    if status_code >= 400:
+        return "client_error"
     return "success"
+
+
+@contextmanager
+def _finish_tracker_on_error(tracker: InferenceTracker) -> Iterator[None]:
+    """Count a request that fails before its generation starts."""
+    try:
+        yield
+    except HTTPException as exc:
+        tracker.finish(result=_metrics_result_from_status(exc.status_code))
+        raise
+    except asyncio.CancelledError:
+        tracker.finish(result="cancelled")
+        raise
+    except Exception:
+        tracker.finish(result="error")
+        raise
 
 
 def _metrics_path_for_request(request: Request) -> str:
@@ -3278,6 +3309,9 @@ async def _run_responses_request(
 
     cleaned_text: str | None
     cleaned_text, tool_calls = _parse_tool_calls_with_parser(output.text, chat_request)
+    cleaned_text, tool_calls = _drop_tool_calls_drafted_in_reasoning(
+        output.text, chat_request, cleaned_text, tool_calls, engine
+    )
     reasoning_text = None
     if _reasoning_parser:
         reasoning_text, remaining_text = _reasoning_parser.extract_reasoning(
@@ -3683,8 +3717,12 @@ async def _stream_responses_request(
         )
         sequence += 1
 
+    cleaned_text: str | None
     cleaned_text, tool_calls = _parse_tool_calls_with_parser(
         raw_accumulated_text, chat_request
+    )
+    cleaned_text, tool_calls = _drop_tool_calls_drafted_in_reasoning(
+        raw_accumulated_text, chat_request, cleaned_text, tool_calls, engine
     )
     final_text = accumulated_text
     if cleaned_text and not final_text and not tool_calls:
@@ -4031,6 +4069,45 @@ def _extract_reasoning_and_tool_calls(
         # A call can still be recovered, but the text is all reasoning.
         cleaned_text = ""
     return reasoning_text, cleaned_text, tool_calls
+
+
+def _drop_tool_calls_drafted_in_reasoning(
+    output_text: str,
+    request: ChatCompletionRequest,
+    cleaned_text: str | None,
+    tool_calls: list[ToolCall] | None,
+    engine: BaseEngine,
+) -> tuple[str | None, list[ToolCall] | None]:
+    """Drop calls that only appear in the reasoning of a Responses output.
+
+    ``cleaned_text`` and ``tool_calls`` come from parsing the full output.
+    """
+    if not tool_calls or not _reasoning_parser:
+        return cleaned_text, tool_calls
+
+    visible_text: str | None = _strip_harmony_analysis_blocks(output_text)
+    visible_calls: list[ToolCall] | None
+    if visible_text != output_text:
+        visible_text, visible_calls = _parse_tool_calls_with_parser(
+            visible_text or "", request
+        )
+    elif _explicit_reasoning_markers_present(output_text):
+        _, visible_text, visible_calls = _extract_reasoning_and_tool_calls(
+            output_text, request, engine=engine
+        )
+    else:
+        return cleaned_text, tool_calls
+
+    def signatures(calls: list[ToolCall] | None) -> list[tuple[str, str]]:
+        return sorted((c.function.name, c.function.arguments) for c in calls or ())
+
+    # Reasoning parsers may promote calls out of the reasoning, which reorders
+    # them or adds one. This only removes calls, so ignore that outcome.
+    if len(visible_calls or ()) > len(tool_calls) or signatures(
+        visible_calls
+    ) == signatures(tool_calls):
+        return cleaned_text, tool_calls
+    return visible_text, visible_calls
 
 
 def _detect_native_tool_support() -> bool:
@@ -6178,13 +6255,15 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     # Resolve repetition penalty for completions
     comp_rep_penalty = request.repetition_penalty
 
-    engine = await _acquire_default_engine_for_request(
-        raw_request,
-        total_timeout=total_timeout,
-        deadline=deadline,
-        model=request.model,
-    )
+    with _finish_tracker_on_error(tracker):
+        engine = await _acquire_default_engine_for_request(
+            raw_request,
+            total_timeout=total_timeout,
+            deadline=deadline,
+            model=request.model,
+        )
     if engine is None:
+        tracker.finish(result="client_closed")
         return Response(status_code=499)
     release_on_exit = True
 
@@ -6386,26 +6465,28 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         _sanitize_log_text(last_user_preview, limit=300),
     )
 
-    engine = await _acquire_default_engine_for_request(
-        raw_request,
-        total_timeout=total_timeout,
-        deadline=deadline,
-        model=request.model,
-    )
+    with _finish_tracker_on_error(tracker):
+        engine = await _acquire_default_engine_for_request(
+            raw_request,
+            total_timeout=total_timeout,
+            deadline=deadline,
+            model=request.model,
+        )
     if engine is None:
+        tracker.finish(result="client_closed")
         return Response(status_code=499)
 
     release_on_exit = True
     try:
-        try:
-            prepared = _prepare_chat_completion_invocation(
-                engine,
-                request,
-                effective_max_tokens,
-            )
-        except UnsafeRemoteURLError as exc:
-            tracker.finish(result="client_error")
-            _raise_remote_media_http_error(exc)
+        with _finish_tracker_on_error(tracker):
+            try:
+                prepared = _prepare_chat_completion_invocation(
+                    engine,
+                    request,
+                    effective_max_tokens,
+                )
+            except UnsafeRemoteURLError as exc:
+                _raise_remote_media_http_error(exc)
 
         if request.stream:
             response, release_on_exit = await _build_chat_streaming_response(
@@ -6789,6 +6870,7 @@ async def create_anthropic_message(
         else:
             raise
     anthropic_request = AnthropicRequest(**body)
+    tracker.stream = anthropic_request.stream
 
     _validate_model_name(anthropic_request.model)
     effective_max_tokens = _resolve_request_max_tokens(anthropic_request.max_tokens)
@@ -6823,26 +6905,30 @@ async def create_anthropic_message(
     try:
         openai_request = anthropic_to_openai(anthropic_request)
     except ValueError as exc:
+        tracker.finish(result="client_error")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     total_timeout, deadline = _start_request_budget(None)
-    engine = await _acquire_default_engine_for_request(
-        request,
-        total_timeout=total_timeout,
-        deadline=deadline,
-        model=openai_request.model,
-    )
+    with _finish_tracker_on_error(tracker):
+        engine = await _acquire_default_engine_for_request(
+            request,
+            total_timeout=total_timeout,
+            deadline=deadline,
+            model=openai_request.model,
+        )
     if engine is None:
+        tracker.finish(result="client_closed")
         return Response(status_code=499)
     release_on_exit = True
 
     try:
         # Preparation can reject media URLs after acquisition, so it must
         # share the same lease cleanup as generation failures.
-        prepared = _prepare_anthropic_endpoint_invocation(
-            engine,
-            openai_request,
-            effective_max_tokens,
-        )
+        with _finish_tracker_on_error(tracker):
+            prepared = _prepare_anthropic_endpoint_invocation(
+                engine,
+                openai_request,
+                effective_max_tokens,
+            )
         if anthropic_request.stream:
             anthropic_terminal = (
                 f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
@@ -8433,13 +8519,29 @@ def main():
     # Pre-load embedding model if specified
     load_embedding_model(args.embedding_model, lock=True)
 
+    # Route on the resolved snapshot's config.json, as `vllm-mlx serve` does. The
+    # name-based guess only selects which files to download.
+    from .api.utils import MllmRouteUndetermined, resolve_mllm_route
+    from .utils.download import ensure_model_downloaded
+
+    model_path = str(
+        ensure_model_downloaded(
+            args.model, is_mllm=args.mllm or is_mllm_model(args.model)
+        )
+    )
+    try:
+        mllm_route = resolve_mllm_route(args.model, model_path, force_mllm=args.mllm)
+    except MllmRouteUndetermined as exc:
+        raise SystemExit(f"Error: {exc}") from exc
+
     # Load model before starting server
     load_model(
         args.model,
+        model_path=model_path,
         use_batching=args.continuous_batching,
         max_tokens=args.max_tokens,
         max_request_tokens=args.max_request_tokens,
-        force_mllm=args.mllm,
+        force_mllm=mllm_route.is_mllm,
         trust_remote_code=args.trust_remote_code,
         mllm_draft_model=args.mllm_draft_model,
         mllm_draft_kind=args.mllm_draft_kind,
