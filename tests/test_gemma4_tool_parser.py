@@ -69,6 +69,40 @@ class TestGemma4ToolParserExtract:
         assert args0 == {"pattern": "README*.md"}
         assert args1 == {"pattern": "CONTRIBUTING.md"}
 
+    def test_one_block_per_parallel_call(self):
+        output = (
+            '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>'
+            '<|tool_call>call:get-time{zone:<|"|>UTC<|"|>}<tool_call|>'
+        )
+        result = self.parser.extract_tool_calls(output)
+        assert [
+            (tc["name"], json.loads(tc["arguments"])) for tc in result.tool_calls
+        ] == [
+            ("get_weather", {"city": "Paris"}),
+            ("get-time", {"zone": "UTC"}),
+        ]
+
+    @pytest.mark.parametrize(
+        "deltas",
+        [
+            ["<|tool_call>", "call:a{x:1}", "<tool_call|>"]
+            + ["<|tool_call>", "call:b{y:2}", "<tool_call|>"],
+            ["<|tool_call>call:a{x:1}", "<tool_call|><|tool_call>call:b{y:2}"]
+            + ["<tool_call|>"],
+            ['<|tool_call>call:a{x:<|"|>call:f(1)', '<|"|>}', "<tool_call|>"]
+            + ["<|tool_call>call:b{y:2}", "<tool_call|>"],
+        ],
+        ids=["one-token-deltas", "multi-token-deltas", "fallback-form-in-argument"],
+    )
+    def test_streaming_sends_each_parallel_call_once(self, deltas):
+        text, sent = "", []
+        for delta in deltas:
+            previous, text = text, text + delta
+            result = self.parser.extract_tool_calls_streaming(previous, text, delta)
+            for tc in (result or {}).get("tool_calls", []):
+                sent.append((tc["index"], tc["function"]["name"]))
+        assert sent == [(0, "a"), (1, "b")]
+
     def test_content_before_tool_call(self):
         output = 'Let me read that file for you.\n<|tool_call>call:read_file{path:<|"|>/tmp/foo<|"|>}<tool_call|>'
         result = self.parser.extract_tool_calls(output)
