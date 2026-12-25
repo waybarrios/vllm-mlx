@@ -61,9 +61,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
+        env:
+          MCP_REQUIREMENT: ${{ matrix.python-version == '3.10' && 'mcp>=1,<2' || 'mcp>=2,<3' }}
         run: |
           python -m pip install --upgrade pip
-          pip install pytest anyio pytest-cov pydantic fastapi jsonschema httpx psutil transformers requests
+          pip install pytest anyio pytest-cov pydantic fastapi 'jsonschema>=4.18.0' httpx psutil transformers requests "$MCP_REQUIREMENT"
 
       - name: Run unit tests (no MLX required)
         run: |
@@ -71,6 +73,7 @@ jobs:
             tests/test_client_acceptance_runner.py \
             tests/test_client_acceptance_clients.py \
             tests/test_client_acceptance_observe.py \
+            tests/test_mcp_client_compat.py \
             tests/test_mcp_security.py \
             tests/test_structured_output.py \
             tests/test_reasoning_parser.py \
