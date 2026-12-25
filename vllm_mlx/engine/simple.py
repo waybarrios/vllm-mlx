@@ -2448,9 +2448,10 @@ class SimpleEngine(BaseEngine):
 
         Scores token importance with the draft model, sparse-prefills the target
         model, then generates autoregressively. Falls back to normal generation
-        on any error.
+        on any error raised before the first chunk was sent.
         """
         from threading import Event
+        from types import SimpleNamespace
 
         assert self._model is not None
         model = self._model.model
@@ -2458,6 +2459,10 @@ class SimpleEngine(BaseEngine):
         tokenizer = getattr(self._model, "tokenizer")
         n_tokens = len(tokens)
         cancel_requested = Event()
+        loop = asyncio.get_running_loop()
+        response_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        # Only the generation worker touches this flag.
+        emitted = False
 
         def _request_cancel() -> None:
             cancel_requested.set()
@@ -2466,19 +2471,28 @@ class SimpleEngine(BaseEngine):
             if cancel_requested.is_set():
                 raise _SpecPrefillCancelled()
 
+        def _emit_response(text: str, finish_reason: str | None) -> None:
+            nonlocal emitted
+            emitted = True
+            resp = SimpleNamespace(text=text, finish_reason=finish_reason)
+            loop.call_soon_threadsafe(response_queue.put_nowait, ("resp", resp))
+
         def _run_all():
             try:
-                return _run_specprefill()
+                _run_specprefill()
             except _SpecPrefillCancelled:
                 raise
             except Exception as e:
+                if emitted:
+                    # The client already has part of this answer; starting over
+                    # on the normal path would send it twice.
+                    raise
                 logger.error("SpecPrefill failed, falling back to normal path: %s", e)
-                return _run_normal()
+                _run_normal()
 
         def _run_specprefill():
             """Score tokens, sparse prefill, generate autoregressively."""
             import time
-            from types import SimpleNamespace
 
             import mlx.core as mx
             from mlx_lm.models.cache import make_prompt_cache
@@ -2554,12 +2568,7 @@ class SimpleEngine(BaseEngine):
                 first_text = tokenizer.decode([first_token_id])
                 eos_id = tokenizer.eos_token_id
 
-                results = [
-                    SimpleNamespace(
-                        text=first_text,
-                        finish_reason="stop" if first_token_id == eos_id else None,
-                    )
-                ]
+                _emit_response(first_text, "stop" if first_token_id == eos_id else None)
 
                 if first_token_id != eos_id:
                     for chunk in self._model.stream_generate(
@@ -2572,23 +2581,13 @@ class SimpleEngine(BaseEngine):
                     ):
                         _cancel_check()
                         new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
-                        results.append(
-                            SimpleNamespace(
-                                text=new_text,
-                                finish_reason=getattr(chunk, "finish_reason", None),
-                            )
-                        )
-
-                return results
+                        _emit_response(new_text, getattr(chunk, "finish_reason", None))
 
             finally:
                 cleanup_rope(model)
 
         def _run_normal():
             """Fallback: normal generation without specprefill."""
-            from types import SimpleNamespace
-
-            results = []
             for chunk in self._model.stream_generate(
                 prompt=prompt,
                 max_tokens=max_tokens,
@@ -2599,41 +2598,51 @@ class SimpleEngine(BaseEngine):
             ):
                 _cancel_check()
                 new_text = chunk.text if hasattr(chunk, "text") else str(chunk)
-                results.append(
-                    SimpleNamespace(
-                        text=new_text,
-                        finish_reason=getattr(chunk, "finish_reason", None),
-                    )
-                )
-            return results
+                _emit_response(new_text, getattr(chunk, "finish_reason", None))
 
-        all_resps = await self._run_blocking_serialized(
-            _run_all, on_cancel=_request_cancel
-        )
+        async def _produce_responses() -> None:
+            try:
+                await self._run_blocking_serialized(_run_all, on_cancel=_request_cancel)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                response_queue.put_nowait(("error", exc))
+            else:
+                response_queue.put_nowait(("done", None))
+
+        producer_task = asyncio.create_task(_produce_responses())
 
         # Yield results as GenerationOutput
         accumulated_text = ""
         token_count = 0
         finished = False
-        for i, resp in enumerate(all_resps):
-            token_count += 1
-            new_text = resp.text
-            accumulated_text += new_text
+        try:
+            while not finished:
+                kind, payload = await response_queue.get()
+                if kind == "done":
+                    break
+                if kind == "error":
+                    raise payload
 
-            is_last = i == len(all_resps) - 1
-            finished = is_last or token_count >= max_tokens
+                token_count += 1
+                accumulated_text += payload.text
+                finished = (
+                    payload.finish_reason is not None or token_count >= max_tokens
+                )
 
-            yield GenerationOutput(
-                text=accumulated_text,
-                new_text=new_text,
-                prompt_tokens=n_tokens,
-                completion_tokens=token_count,
-                finished=finished,
-                finish_reason=resp.finish_reason or ("stop" if finished else None),
-            )
-
-            if finished:
-                break
+                yield GenerationOutput(
+                    text=accumulated_text,
+                    new_text=payload.text,
+                    prompt_tokens=n_tokens,
+                    completion_tokens=token_count,
+                    finished=finished,
+                    finish_reason=payload.finish_reason
+                    or ("stop" if finished else None),
+                )
+        finally:
+            if not producer_task.done():
+                _request_cancel()
+            await producer_task
 
         if not finished:
             yield GenerationOutput(
@@ -2642,7 +2651,7 @@ class SimpleEngine(BaseEngine):
                 prompt_tokens=n_tokens,
                 completion_tokens=token_count,
                 finished=True,
-                finish_reason="length",
+                finish_reason="stop" if token_count else "length",
             )
 
     async def _stream_generate_text(

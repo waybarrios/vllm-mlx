@@ -3,6 +3,7 @@
 
 import asyncio
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -3458,7 +3459,7 @@ class TestSimpleEngineConcurrency:
                 ):
                     outputs.append(chunk.new_text)
 
-        assert outputs == ["A"]
+        assert "".join(outputs) == "A"
         assert callable(captured["score"])
         assert captured["score"] is captured["prefill"]
         assert captured["select_chunks_kwargs"]["backbone_pct"] == 0.25
@@ -3583,6 +3584,144 @@ class TestSimpleEngineConcurrency:
                 with pytest.raises(asyncio.CancelledError):
                     await task
         assert await asyncio.to_thread(prefill_cancelled.wait, 1.0)
+
+
+class TestSpecPrefillStreaming:
+    """SpecPrefill must hand each chunk to the client as it is generated."""
+
+    @staticmethod
+    @contextmanager
+    def _engine(stream_generate, *, score_error=None):
+        from vllm_mlx.engine.simple import SimpleEngine
+
+        with (
+            patch("vllm_mlx.engine.simple.is_mllm_model", return_value=False),
+            patch("mlx_lm.models.cache.make_prompt_cache", return_value=[]),
+            patch(
+                "mlx_lm.sample_utils.make_sampler",
+                return_value=lambda logits: mx.array([1], dtype=mx.int32),
+            ),
+            patch(
+                "vllm_mlx.specprefill.score_tokens",
+                return_value=mx.array([0.5], dtype=mx.float32),
+                side_effect=score_error,
+            ),
+            patch(
+                "vllm_mlx.specprefill.select_chunks",
+                return_value=mx.array([0], dtype=mx.int32),
+            ),
+            patch(
+                "vllm_mlx.specprefill.sparse_prefill",
+                return_value=mx.zeros((1, 1, 8), dtype=mx.float32),
+            ),
+            patch("vllm_mlx.specprefill.cleanup_rope"),
+        ):
+            engine = SimpleEngine("test-model")
+            engine._loaded = True
+            engine._draft_model = MagicMock()
+            engine._model = MagicMock()
+            engine._model.tokenizer.decode = MagicMock(return_value="A")
+            engine._model.tokenizer.eos_token_id = 0
+            engine._model.stream_generate.side_effect = stream_generate
+            yield engine
+
+    @staticmethod
+    def _stream(engine, max_tokens=8):
+        return engine._stream_generate_specprefill(
+            prompt="hello",
+            tokens=[1, 2, 3, 4],
+            max_tokens=max_tokens,
+            temperature=0.0,
+            top_p=1.0,
+        )
+
+    @pytest.mark.anyio
+    async def test_chunks_arrive_before_generation_ends(self):
+        """The client sees text while the worker is still generating."""
+        from threading import Event
+
+        release = Event()
+
+        def stream_generate(**_kwargs):
+            yield SimpleNamespace(text="B", finish_reason=None)
+            assert release.wait(10), "chunks were held back until generation ended"
+            yield SimpleNamespace(text="C", finish_reason="length")
+
+        with self._engine(stream_generate) as engine:
+            stream = self._stream(engine)
+            try:
+                first = await asyncio.wait_for(anext(stream), 5)
+                second = await asyncio.wait_for(anext(stream), 5)
+            finally:
+                release.set()
+            rest = [output async for output in stream]
+
+        assert [first.new_text, second.new_text] == ["A", "B"]
+        assert not first.finished and not second.finished
+        assert [output.new_text for output in rest] == ["C"]
+        assert rest[0].text == "ABC"
+        assert rest[0].finished
+        assert rest[0].finish_reason == "length"
+        assert rest[0].completion_tokens == 3
+
+    @pytest.mark.anyio
+    async def test_error_after_first_chunk_does_not_restart_the_answer(self):
+        """A late failure is reported; the fallback would repeat sent text."""
+
+        def stream_generate(**_kwargs):
+            yield SimpleNamespace(text="B", finish_reason=None)
+            raise RuntimeError("decode failed")
+
+        texts = []
+        with self._engine(stream_generate) as engine:
+            with pytest.raises(RuntimeError, match="decode failed"):
+                async for output in self._stream(engine):
+                    texts.append(output.new_text)
+            assert engine._model.stream_generate.call_count == 1
+
+        assert texts == ["A", "B"]
+
+    @pytest.mark.anyio
+    async def test_error_before_first_chunk_falls_back(self):
+        """A scoring failure still falls back to normal generation."""
+
+        def stream_generate(**_kwargs):
+            yield SimpleNamespace(text="X", finish_reason=None)
+            yield SimpleNamespace(text="Y", finish_reason="stop")
+
+        with self._engine(
+            stream_generate, score_error=RuntimeError("scoring failed")
+        ) as engine:
+            outputs = [output async for output in self._stream(engine)]
+
+        assert [output.new_text for output in outputs] == ["X", "Y"]
+        assert outputs[-1].finish_reason == "stop"
+
+    @pytest.mark.anyio
+    async def test_closing_the_stream_stops_generation(self):
+        """A disconnected client does not leave the worker generating."""
+        from threading import Event
+
+        produced = []
+        closed = Event()
+
+        def stream_generate(**_kwargs):
+            for index in range(20):
+                if index:
+                    closed.wait(0.2)
+                produced.append(index)
+                yield SimpleNamespace(text="B", finish_reason=None)
+
+        with self._engine(stream_generate) as engine:
+            stream = self._stream(engine, max_tokens=21)
+            await anext(stream)
+            await anext(stream)
+            closing = asyncio.create_task(stream.aclose())
+            await asyncio.sleep(0.05)
+            closed.set()
+            await asyncio.wait_for(closing, 10)
+
+        assert len(produced) <= 2
 
 
 class TestSimpleEngineNaturalStop:
