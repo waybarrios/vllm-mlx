@@ -127,6 +127,7 @@ from .api.responses_models import (
     ResponseError,
     ResponseFailedEvent,
     ResponseFunctionCallArgumentsDeltaEvent,
+    ResponseFunctionCallArgumentsDoneEvent,
     ResponseFunctionCallItem,
     ResponseFunctionCallOutputItem,
     ResponseFunctionTool,
@@ -3820,7 +3821,7 @@ async def _stream_responses_request(
             ResponseOutputItemAddedEvent(
                 sequence_number=sequence,
                 output_index=output_index,
-                item=item.model_copy(update={"status": "in_progress"}),
+                item=item.model_copy(update={"status": "in_progress", "arguments": ""}),
             ),
         )
         sequence += 1
@@ -3831,6 +3832,16 @@ async def _stream_responses_request(
                 item_id=function_item_id,
                 output_index=output_index,
                 delta=item.arguments,
+            ),
+        )
+        sequence += 1
+        yield _responses_sse_event(
+            "response.function_call_arguments.done",
+            ResponseFunctionCallArgumentsDoneEvent(
+                sequence_number=sequence,
+                item_id=function_item_id,
+                output_index=output_index,
+                arguments=item.arguments,
             ),
         )
         sequence += 1
