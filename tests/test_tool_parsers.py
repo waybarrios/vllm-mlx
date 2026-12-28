@@ -1433,6 +1433,17 @@ class TestAutoToolParser:
         assert result.tools_called
         assert result.tool_calls[0]["name"] == "test_func"
 
+    def test_raw_json_braces_do_not_swallow_the_next_call(self, parser):
+        first = {"name": "write", "parameters": {"text": 'if (s == "a") {'}}
+        second = {"name": "search", "arguments": {"query": "}"}}
+        text = ", ".join(map(json.dumps, [first, second]))
+
+        result = parser.extract_tool_calls(text)
+
+        assert [call["name"] for call in result.tool_calls] == ["write", "search"]
+        assert json.loads(result.tool_calls[0]["arguments"]) == first["parameters"]
+        assert json.loads(result.tool_calls[1]["arguments"]) == second["arguments"]
+
     def test_detects_mistral_args_token(self, parser):
         """Mistral tokenizer v11+ splits name and args on [ARGS]."""
         text = '[TOOL_CALLS]get_weather[ARGS]{"city": "Reykjavik"}'

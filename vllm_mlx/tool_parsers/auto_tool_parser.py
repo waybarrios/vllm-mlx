@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
+from ..utils.json_scanner import iter_json_objects
 from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
@@ -464,40 +465,17 @@ class AutoToolParser(ToolParser):
             except json.JSONDecodeError:
                 pass
 
-        # Find JSON objects with balanced braces
-        depth = 0
-        start = None
-
-        for i, char in enumerate(text):
-            if char == "{":
-                if depth == 0:
-                    start = i
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth < 0:
-                    # Reset on unbalanced braces
-                    depth = 0
-                    start = None
-                    continue
-                if depth == 0 and start is not None:
-                    json_str = text[start : i + 1]
-                    try:
-                        obj = json.loads(json_str)
-                        if isinstance(obj, dict):
-                            # Support both "name" and "type" fields
-                            func_name = obj.get("name") or obj.get("type")
-                            if func_name:
-                                tool_calls.append(
-                                    {
-                                        "id": generate_tool_id(),
-                                        "name": func_name,
-                                        "arguments": self._raw_json_arguments(obj),
-                                    }
-                                )
-                    except json.JSONDecodeError:
-                        pass
-                    start = None
+        for obj in iter_json_objects(text):
+            # Support both "name" and "type" fields (Granite).
+            func_name = obj.get("name") or obj.get("type")
+            if func_name:
+                tool_calls.append(
+                    {
+                        "id": generate_tool_id(),
+                        "name": func_name,
+                        "arguments": self._raw_json_arguments(obj),
+                    }
+                )
 
         return tool_calls
 

@@ -256,6 +256,19 @@ class TestRawJsonToolCallHijackPrevention:
         assert len(tool_calls) == 1
         assert tool_calls[0].function.name == "get_weather"
 
+    @pytest.mark.parametrize("value", ["}", 'say "{"', "C:\\files\\{"])
+    def test_raw_json_braces_in_argument_strings(self, value):
+        from vllm_mlx.api.tool_calling import parse_tool_calls
+
+        args = {"query": value}
+        text = json.dumps({"name": "search", "arguments": args})
+        tools = [{"type": "function", "function": {"name": "search"}}]
+        cleaned, calls = parse_tool_calls(text, request={"tools": tools})
+
+        assert cleaned == ""
+        assert calls is not None and len(calls) == 1
+        assert json.loads(calls[0].function.arguments) == args
+
     def test_no_name_no_arguments_not_tool_call(self):
         """Plain JSON without 'name' stays as content."""
         from vllm_mlx.api.tool_calling import parse_tool_calls

@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple, TypeAlias, Union
 from jsonschema import validate, ValidationError
 
 from ..tool_parsers.auto_tool_parser import parse_nemotron_parameters
+from ..utils.json_scanner import iter_json_objects, scan_balanced_json
 from .models import FunctionCall, ResponseFormat, ToolCall
 
 _JSONValue: TypeAlias = Union[
@@ -101,29 +102,11 @@ def _parse_raw_json_tool_calls(text: str) -> Optional[List[dict]]:
         except json.JSONDecodeError:
             pass
 
-    # Find JSON objects with balanced braces
-    tool_calls = []
-    depth = 0
-    start = None
-
-    for i, char in enumerate(text):
-        if char == "{":
-            if depth == 0:
-                start = i
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0 and start is not None:
-                json_str = text[start : i + 1]
-                try:
-                    obj = json.loads(json_str)
-                    if _looks_like_tool_call(obj):
-                        tool_calls.append(
-                            {"name": obj["name"], "arguments": obj["arguments"]}
-                        )
-                except json.JSONDecodeError:
-                    pass
-                start = None
+    tool_calls = [
+        {"name": obj["name"], "arguments": obj["arguments"]}
+        for obj in iter_json_objects(text)
+        if _looks_like_tool_call(obj)
+    ]
 
     return tool_calls if tool_calls else None
 
@@ -451,44 +434,6 @@ def validate_json_schema(
         return False, str(e.message)
 
 
-def _scan_balanced_json(text: str, start: int) -> Optional[str]:
-    """
-    Walk forward from ``start`` (which must point at ``{`` or ``[``) and
-    return the substring that represents the first balanced JSON value,
-    respecting strings and escapes. Returns ``None`` if the opening bracket
-    is never closed (truncated output).
-    """
-    if start < 0 or start >= len(text):
-        return None
-    opener = text[start]
-    if opener not in "{[":
-        return None
-    closer = "}" if opener == "{" else "]"
-    depth = 0
-    in_string = False
-    escape = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-            continue
-        if ch == opener:
-            depth += 1
-        elif ch == closer:
-            depth -= 1
-            if depth == 0:
-                return text[start : i + 1]
-    return None
-
-
 def _repair_truncated_json(fragment: str) -> _JSONValue:
     """
     Attempt to parse a JSON fragment whose closing brackets were cut off
@@ -639,7 +584,7 @@ def extract_json_from_text(text: str) -> _JSONValue:
     for opener in ("{", "["):
         idx = text.find(opener)
         while idx != -1:
-            candidate = _scan_balanced_json(text, idx)
+            candidate = scan_balanced_json(text, idx)
             if candidate is not None:
                 try:
                     decoded_balanced: _JSONValue = json.loads(candidate)
