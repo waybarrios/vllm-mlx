@@ -6,6 +6,10 @@
 vllm-mlx-bench --model mlx-community/Llama-3.2-1B-Instruct-4bit --prompts 5 --max-tokens 256
 ```
 
+在串行 LLM 测试中，`vllm-mlx-bench` 会在每次请求之间重置并复用 MLX-LM 的反分词器。
+使用 `--warmup 0` 时，首次测量的 TTFT 包含创建反分词器的时间。
+0.7.0 版会为每个请求创建新的反分词器，跨版本比较 TTFT 时请注意这一差异。
+
 ## 测试结果 (M4 Max, 128GB)
 
 | Model | Gen Speed | TTFT* | Memory |
@@ -18,6 +22,22 @@ vllm-mlx-bench --model mlx-community/Llama-3.2-1B-Instruct-4bit --prompts 5 --ma
 | NVIDIA-Nemotron-3-Nano-30B-A3B-MLX-6Bit | 122.9 tok/s | 72.3 ms | 23.98 GB |
 
 *TTFT = 首个 token 的生成时间（模型开始输出前的延迟）
+
+## 测试结果 (M4, Mac mini, 24 GB)
+
+社区在 [Issue #908](https://github.com/waybarrios/vllm-mlx/issues/908) 中分享了以下结果。测试环境为 macOS 26.6.2、vllm-mlx 0.7.0 (`1e9ab4b`)、MLX 0.33.0 和 Python 3.13。
+
+每轮测试均采用 `vllm-mlx-bench` 的默认设置，先预热一次，再测量五条提示，每条最多生成 256 个 token。斜杠两侧分别为第一轮和第二轮的平均值。
+
+| 模型 | 生成速度 (tok/s) | TTFT (ms) | MLX 峰值内存 (GB) |
+|-------|--------------------|-----------|----------------------|
+| Qwen3-0.6B-8bit | 138.8 / 138.6 | 117.6 / 89.9 | 0.74 |
+| Llama-3.2-1B-Instruct-4bit | 131.7 / 131.7 | 105.2 / 89.5 | 0.79 |
+| Qwen2.5-1.5B-Instruct-4bit | 102.6 / 102.6 | 166.7 / 104.3 | 0.90 |
+| Llama-3.2-3B-Instruct-4bit | 53.1 / 53.5 | 132.2 / 133.3 | 1.88 |
+| Qwen3-8B-4bit | 22.9 / 23.0 | 204.6 / 191.5 | 4.45 |
+
+各模型两轮的生成速度差异均小于 1%。五个模型中有四个在第二轮的平均 TTFT 更低。
 
 ## 测试结果 (M1 Max, 64GB)
 

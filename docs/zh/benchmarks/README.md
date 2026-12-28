@@ -48,6 +48,7 @@ python tests/test_prefix_cache.py --model mlx-community/Qwen3-8B-6bit
 | 芯片 | 内存 | Python |
 |------|--------|--------|
 | Apple M4 Max | 128 GB unified | 3.13 |
+| [Apple M4 (Mac mini)](llm.md#测试结果-m4-mac-mini-24-gb) | 24 GB unified | 3.13 |
 | Apple M1 Max | 64 GB unified | 3.12 |
 
 不同 Apple Silicon 芯片的测试结果会有所差异。

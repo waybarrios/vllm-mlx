@@ -6,6 +6,11 @@
 vllm-mlx-bench --model mlx-community/Llama-3.2-1B-Instruct-4bit --prompts 5 --max-tokens 256
 ```
 
+For sequential LLM runs, `vllm-mlx-bench` resets and reuses the MLX-LM detokenizer
+between prompts. With `--warmup 0`, the first measured TTFT includes its creation.
+Version 0.7.0 created a new detokenizer for every prompt, so compare TTFT across
+versions with care.
+
 ## Results (M4 Max, 128GB)
 
 | Model | Gen Speed | TTFT* | Memory |
@@ -18,6 +23,22 @@ vllm-mlx-bench --model mlx-community/Llama-3.2-1B-Instruct-4bit --prompts 5 --ma
 | NVIDIA-Nemotron-3-Nano-30B-A3B-MLX-6Bit | 122.9 tok/s | 72.3 ms | 23.98 GB |
 
 *TTFT = Time to First Token (latency until the model starts generating)
+
+## Results (M4, Mac mini, 24 GB)
+
+Community results from [issue #908](https://github.com/waybarrios/vllm-mlx/issues/908) on macOS 26.6.2 with vllm-mlx 0.7.0 (`1e9ab4b`), MLX 0.33.0 and Python 3.13.
+
+Each pass used the `vllm-mlx-bench` defaults of one warmup and five measured prompts with up to 256 output tokens each. Pairs show the means for pass 1 / pass 2.
+
+| Model | Generation (tok/s) | TTFT (ms) | MLX peak memory (GB) |
+|-------|--------------------|-----------|----------------------|
+| Qwen3-0.6B-8bit | 138.8 / 138.6 | 117.6 / 89.9 | 0.74 |
+| Llama-3.2-1B-Instruct-4bit | 131.7 / 131.7 | 105.2 / 89.5 | 0.79 |
+| Qwen2.5-1.5B-Instruct-4bit | 102.6 / 102.6 | 166.7 / 104.3 | 0.90 |
+| Llama-3.2-3B-Instruct-4bit | 53.1 / 53.5 | 132.2 / 133.3 | 1.88 |
+| Qwen3-8B-4bit | 22.9 / 23.0 | 204.6 / 191.5 | 4.45 |
+
+Generation speed varied by less than 1% for every model. Mean TTFT fell on the second pass for four of the five models.
 
 ## Results (M1 Max, 64GB)
 

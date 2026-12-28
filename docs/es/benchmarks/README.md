@@ -48,6 +48,7 @@ Los benchmarks se recopilaron en las siguientes configuraciones de Apple Silicon
 | Chip | Memoria | Python |
 |------|---------|--------|
 | Apple M4 Max | 128 GB unificada | 3.13 |
+| [Apple M4 (Mac mini)](llm.md#resultados-m4-mac-mini-24-gb) | 24 GB unificada | 3.13 |
 | Apple M1 Max | 64 GB unificada | 3.12 |
 
 Los resultados pueden variar en distintos chips de Apple Silicon.
