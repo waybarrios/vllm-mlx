@@ -56,8 +56,11 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         Returns:
             (reasoning, content) tuple.
         """
-        # If no end token at all, treat as pure content
-        if self.end_token not in model_output:
+        # Without an end token, only a leading start token marks reasoning (cut by
+        # the token limit). Anywhere else the tag is part of the answer.
+        if self.end_token not in model_output and not model_output.lstrip().startswith(
+            self.start_token
+        ):
             return None, model_output
 
         # Use base class implementation (handles both explicit and implicit)
