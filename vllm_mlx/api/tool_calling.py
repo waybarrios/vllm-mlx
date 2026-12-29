@@ -18,8 +18,11 @@ from typing import Any, Dict, List, Optional, Tuple, TypeAlias, Union
 
 from jsonschema import validate, ValidationError
 
-from ..tool_parsers.auto_tool_parser import parse_nemotron_parameters
-from ..utils.json_scanner import iter_json_objects, scan_balanced_json
+from ..tool_parsers.auto_tool_parser import (
+    parse_nemotron_parameters,
+    raw_json_tool_candidates,
+)
+from ..utils.json_scanner import scan_balanced_json
 from .models import FunctionCall, ResponseFormat, ToolCall
 
 _JSONValue: TypeAlias = Union[
@@ -63,7 +66,9 @@ def _looks_like_tool_call(obj: Any) -> bool:
     return isinstance(args, (dict, str))
 
 
-def _parse_raw_json_tool_calls(text: str) -> Optional[List[dict]]:
+def _parse_raw_json_tool_calls(
+    text: str, request: dict[str, Any] | None = None
+) -> Optional[List[dict]]:
     """
     Parse raw JSON tool calls from model output.
 
@@ -77,38 +82,15 @@ def _parse_raw_json_tool_calls(text: str) -> Optional[List[dict]]:
 
     Args:
         text: Raw model output text
+        request: Request containing the declared tools, if available.
 
     Returns:
         List of tool call dicts with 'name' and 'arguments', or None if no valid tool calls found
     """
-    if not text:
+    objects = raw_json_tool_candidates(text, request)
+    if not objects or not all(_looks_like_tool_call(obj) for obj in objects):
         return None
-
-    text = text.strip()
-
-    # Try JSON array first
-    if text.startswith("["):
-        try:
-            parsed = json.loads(text)
-            if (
-                isinstance(parsed, list)
-                and parsed
-                and all(_looks_like_tool_call(item) for item in parsed)
-            ):
-                return [
-                    {"name": item["name"], "arguments": item["arguments"]}
-                    for item in parsed
-                ]
-        except json.JSONDecodeError:
-            pass
-
-    tool_calls = [
-        {"name": obj["name"], "arguments": obj["arguments"]}
-        for obj in iter_json_objects(text)
-        if _looks_like_tool_call(obj)
-    ]
-
-    return tool_calls if tool_calls else None
+    return [{"name": obj["name"], "arguments": obj["arguments"]} for obj in objects]
 
 
 def parse_tool_calls(
@@ -306,7 +288,7 @@ def parse_tool_calls(
     # ``function.name="John"`` tool call (observed on MiniMax-M2).
     tools_requested = bool(request and request.get("tools"))
     if not tool_calls and tools_requested:
-        raw_json_calls = _parse_raw_json_tool_calls(cleaned_text)
+        raw_json_calls = _parse_raw_json_tool_calls(cleaned_text, request)
         if raw_json_calls:
             for call_data in raw_json_calls:
                 tool_calls.append(

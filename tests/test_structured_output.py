@@ -269,6 +269,44 @@ class TestRawJsonToolCallHijackPrevention:
         assert calls is not None and len(calls) == 1
         assert json.loads(calls[0].function.arguments) == args
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '<think>Done</think>[{"name":"f","template":"<div>{"}]',
+            '<think>Done</think>[{"name":"other","arguments":{"text":"{"}}]',
+            '[{"name":"f","arguments":{}},{"name":"other","arguments":{}}]',
+            '<think>Done</think>[0,{"name":"f","arguments":{}}]',
+            '[{"name":"f","arguments":{}},',
+            '{"name":"f","arguments":42}',
+            '<|channel|>final<|message|>[{"name":"f","arguments":{"text":"{"}}]<|return|>',
+        ],
+    )
+    def test_raw_json_reply_stays_visible(self, text):
+        from vllm_mlx.api.tool_calling import parse_tool_calls
+        from vllm_mlx.tool_parsers import AutoToolParser
+
+        request = {"tools": [{"type": "function", "function": {"name": "f"}}]}
+        assert parse_tool_calls(text, request) == (text, None)
+
+        result = AutoToolParser().extract_tool_calls(text, request)
+        assert not result.tools_called
+        assert result.content == text
+
+    def test_declared_raw_call_after_reasoning_preserves_literal_markers(self):
+        from vllm_mlx.api.tool_calling import parse_tool_calls
+        from vllm_mlx.tool_parsers import AutoToolParser
+
+        request = {"tools": [{"type": "function", "function": {"name": "f"}}]}
+        args = {"text": "<|channel|>final {"}
+        text = "<think>Done</think>" + json.dumps([{"name": "f", "arguments": args}])
+
+        cleaned, calls = parse_tool_calls(text, request)
+        assert cleaned == ""
+        assert calls and json.loads(calls[0].function.arguments) == args
+        result = AutoToolParser().extract_tool_calls(text, request)
+        assert result.tools_called
+        assert json.loads(result.tool_calls[0]["arguments"]) == args
+
     def test_no_name_no_arguments_not_tool_call(self):
         """Plain JSON without 'name' stays as content."""
         from vllm_mlx.api.tool_calling import parse_tool_calls

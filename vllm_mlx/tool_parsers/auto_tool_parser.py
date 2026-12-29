@@ -118,6 +118,59 @@ def parse_nemotron_parameters(
     return arguments
 
 
+def raw_json_tool_candidates(
+    text: str, request: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Collect a whole batch for the auto and API raw JSON fallbacks."""
+    text = text.strip()
+    # Only inspect the prefix for control tokens. They can also occur
+    # literally inside a tool argument.
+    prefix = text.partition("{")[0]
+    if "<|channel|>" in prefix:
+        # Harmony addresses tools on the commentary channel. A final answer
+        # can show a complete call as an example.
+        return []
+    if text.startswith("<think>") or "</think>" in prefix:
+        text = text.partition("</think>")[2].lstrip()
+
+    objects: list[dict[str, Any]]
+    if text.startswith("["):
+        # Never salvage individual calls from a truncated or mixed array.
+        try:
+            objects = json.loads(text)
+        except json.JSONDecodeError:
+            return []
+    else:
+        objects = list(iter_json_objects(text))
+
+    # Standalone parser calls have no request. With a request, accepting even
+    # one undeclared entry would turn user data into calls and erase the reply.
+    declared = None
+    if request is not None:
+        declared = {
+            tool["function"]["name"]
+            for tool in request.get("tools") or ()
+            if isinstance(tool, dict)
+            and tool.get("type", "function") == "function"
+            and isinstance(tool.get("function"), dict)
+            and isinstance(tool["function"].get("name"), str)
+        }
+    for obj in objects:
+        if not isinstance(obj, dict):
+            return []
+        name = obj.get("name") or obj.get("type")
+        if not isinstance(name, str) or not name:
+            return []
+        if declared is not None and name not in declared:
+            return []
+        if "arguments" in obj:
+            if not isinstance(obj["arguments"], (dict, str)):
+                return []
+        elif "parameters" not in obj:
+            return []
+    return objects
+
+
 def generate_tool_id() -> str:
     """Generate a unique tool call ID."""
     return f"call_{uuid.uuid4().hex[:8]}"
@@ -404,7 +457,7 @@ class AutoToolParser(ToolParser):
 
         # 8. Fallback: Try raw JSON
         if not tool_calls:
-            raw_calls = self._parse_raw_json_tool_calls(cleaned_text)
+            raw_calls = self._parse_raw_json_tool_calls(cleaned_text, request)
             if raw_calls:
                 tool_calls.extend(raw_calls)
                 cleaned_text = ""
@@ -430,54 +483,18 @@ class AutoToolParser(ToolParser):
             return str(args)
         return json.dumps(call.get("parameters", {}), ensure_ascii=False)
 
-    def _parse_raw_json_tool_calls(self, text: str) -> list[dict[str, Any]]:
-        """
-        Parse raw JSON tool calls from text.
-
-        Handles:
-        - Single JSON object with a tool name and optional arguments or parameters
-        - JSON array: [{...}, {...}]
-        """
-        if not text:
-            return []
-
-        text = text.strip()
-        tool_calls = []
-
-        # Try JSON array first
-        if text.startswith("["):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, list):
-                    for item in parsed:
-                        if isinstance(item, dict):
-                            # Support "name" and "type" fields (Granite)
-                            func_name = item.get("name") or item.get("type")
-                            if func_name:
-                                tool_calls.append(
-                                    {
-                                        "id": generate_tool_id(),
-                                        "name": func_name,
-                                        "arguments": self._raw_json_arguments(item),
-                                    }
-                                )
-                    return tool_calls
-            except json.JSONDecodeError:
-                pass
-
-        for obj in iter_json_objects(text):
-            # Support both "name" and "type" fields (Granite).
-            func_name = obj.get("name") or obj.get("type")
-            if func_name:
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": self._raw_json_arguments(obj),
-                    }
-                )
-
-        return tool_calls
+    def _parse_raw_json_tool_calls(
+        self, text: str, request: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Accept Granite's type and Llama's parameters alongside name/arguments."""
+        return [
+            {
+                "id": generate_tool_id(),
+                "name": obj.get("name") or obj["type"],
+                "arguments": self._raw_json_arguments(obj),
+            }
+            for obj in raw_json_tool_candidates(text, request)
+        ]
 
     def _extract_legacy_tool_calls_streaming(
         self,
