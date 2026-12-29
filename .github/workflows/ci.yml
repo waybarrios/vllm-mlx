@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  # Recheck dependency updates even if the last merge reused a PR result.
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -14,8 +18,23 @@ concurrency:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      apple: ${{ steps.apple.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Decide whether Apple Silicon tests are needed
+        id: apple
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 -I scripts/ci_apple_silicon.py
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -28,10 +47,10 @@ jobs:
           pip install ruff black
 
       - name: Run ruff
-        run: ruff check vllm_mlx/ tests/ scripts/client_acceptance/ scripts/retry_apple_silicon.py --select E,F,W --ignore E402,E501,E731,F811,F841
+        run: ruff check vllm_mlx/ tests/ scripts/client_acceptance/ scripts/retry_apple_silicon.py scripts/ci_apple_silicon.py --select E,F,W --ignore E402,E501,E731,F811,F841
 
       - name: Run black
-        run: black --check vllm_mlx/ tests/ scripts/client_acceptance/ scripts/retry_apple_silicon.py
+        run: black --check vllm_mlx/ tests/ scripts/client_acceptance/ scripts/retry_apple_silicon.py scripts/ci_apple_silicon.py
 
   type-check:
     runs-on: ubuntu-latest
@@ -73,6 +92,7 @@ jobs:
       - name: Run unit tests (no MLX required)
         run: |
           pytest \
+            tests/test_ci_apple_silicon.py \
             tests/test_ci_retry.py \
             tests/test_client_acceptance_runner.py \
             tests/test_client_acceptance_clients.py \
@@ -204,6 +224,9 @@ jobs:
 
   test-apple-silicon:
     needs: [lint, test-matrix, test-python-3-14]
+    if: needs.lint.outputs.apple != 'docs' && needs.lint.outputs.apple != 'reused'
+    env:
+      PYTEST_ADDOPTS: --durations=10 --durations-min=1
     # Keep all waiting PRs. Main and the alternate image have separate queues
     # so a backlog on the first image cannot delay the fallback.
     concurrency:
@@ -214,7 +237,24 @@ jobs:
     runs-on: ${{ github.run_attempt == '2' && 'macos-26' || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
-        id: checkout
+        with:
+          persist-credentials: false
+
+      # Record the temporary merge SHA in GitHub's job metadata. The workflow
+      # run's head_sha alone identifies only the PR branch.
+      - name: Verify PR ${{ github.event.number }} checkout ${{ github.sha }}
+        if: github.event_name == 'pull_request'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Set up uv for both Python versions
+        id: uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+          cache-suffix: mlx-py311-py313
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test Apple Silicon on Python 3.11
         uses: ./.github/actions/test-apple-silicon
@@ -222,7 +262,7 @@ jobs:
           python-version: "3.11"
 
       - name: Test Apple Silicon on Python 3.13
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.uv.outcome == 'success' }}
         uses: ./.github/actions/test-apple-silicon
         with:
           python-version: "3.13"
@@ -238,11 +278,16 @@ jobs:
           UNIT: ${{ needs.test-matrix.result }}
           PY314: ${{ needs.test-python-3-14.result }}
           MAC: ${{ needs.test-apple-silicon.result }}
+          MODE: ${{ needs.lint.outputs.apple }}
         run: |
           echo "Lint $LINT, Linux $UNIT, Python 3.14 $PY314, Apple Silicon $MAC" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$LINT" != success || "$UNIT" != success || "$PY314" != success ]]; then
             echo "::error::Linux prerequisites did not pass. Check lint and the Python test jobs."
             exit 1
+          fi
+          if [[ "$MAC" == skipped && ( "$MODE" == docs || "$MODE" == reused ) ]]; then
+            echo "Apple Silicon decision: $MODE. See the lint summary." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
           case "$MAC" in
             success) exit 0 ;;
