@@ -12,7 +12,7 @@ These models define the request and response schemas for:
 import re
 import time
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, model_serializer, model_validator
 
@@ -309,7 +309,7 @@ class CompletionRequest(BaseModel):
     """Request for text completion."""
 
     model: str
-    prompt: str | list[str]
+    prompt: str | Annotated[list[str], Field(min_length=1)]
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None

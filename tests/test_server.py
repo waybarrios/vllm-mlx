@@ -265,6 +265,96 @@ class TestCompletionRequest:
                 model="test-model", prompt="Once upon a time", max_tokens=0
             )
 
+    def test_only_prompt_arrays_must_be_nonempty(self):
+        from vllm_mlx.server import CompletionRequest
+
+        with pytest.raises(ValidationError, match="prompt"):
+            CompletionRequest(model="test-model", prompt=[])
+        assert CompletionRequest(model="test-model", prompt="").prompt == ""
+
+
+class TestStreamingCompletionPrompts:
+    @pytest.fixture
+    def streams(self, monkeypatch):
+        import vllm_mlx.server as server
+        from vllm_mlx.engine.base import GenerationOutput
+
+        calls = []
+        tracker = MagicMock()
+
+        class Engine:
+            async def stream_generate(self, prompt, **kwargs):
+                calls.append(prompt)
+                if prompt == "fail":
+                    raise RuntimeError("generation failed")
+                yield GenerationOutput(
+                    text=prompt,
+                    new_text=prompt,
+                    prompt_tokens=len(prompt),
+                    completion_tokens=1,
+                    finished=False,
+                )
+                yield GenerationOutput(
+                    text=prompt + "!",
+                    new_text="!",
+                    prompt_tokens=len(prompt),
+                    completion_tokens=2,
+                    finish_reason="length" if prompt == "two" else "stop",
+                )
+
+        monkeypatch.setattr(server, "_model_name", "test-model")
+        monkeypatch.setattr(server, "_model_manager", None)
+        monkeypatch.setattr(server, "_residency_manager", None)
+        monkeypatch.setattr(server, "_engine", Engine())
+        monkeypatch.setattr(
+            server._metrics, "track_inference", lambda *a, **kw: tracker
+        )
+
+        def post(prompts):
+            response = TestClient(server.app).post(
+                "/v1/completions",
+                json={"model": "test-model", "prompt": prompts, "stream": True},
+            )
+            assert response.status_code == 200
+            lines = [
+                line for line in response.iter_lines() if line.startswith("data: ")
+            ]
+            assert lines[-1] == "data: [DONE]"
+            return [json.loads(line[6:]) for line in lines[:-1]]
+
+        return post, calls, tracker
+
+    def test_streams_every_prompt_and_reports_usage_once(self, streams):
+        post, calls, tracker = streams
+        chunks = post(["a", "two"])
+        assert calls == ["a", "two"]
+        assert len({chunk["id"] for chunk in chunks}) == 1
+        choices = [chunk["choices"][0] for chunk in chunks]
+        assert [(c["index"], c["text"], c["finish_reason"]) for c in choices] == [
+            (0, "a", None),
+            (0, "!", "stop"),
+            (1, "two", None),
+            (1, "!", "length"),
+        ]
+        assert all("usage" not in chunk for chunk in chunks[:-1])
+        assert chunks[-1]["usage"] == {
+            "prompt_tokens": 4,
+            "completion_tokens": 4,
+            "total_tokens": 8,
+        }
+        tracker.finish.assert_called_once_with(
+            result="success", prompt_tokens=4, completion_tokens=4
+        )
+
+    def test_later_error_stops_the_stream_before_the_next_prompt(self, streams):
+        post, calls, tracker = streams
+        chunks = post(["a", "fail", "unreachable"])
+        assert calls == ["a", "fail"]
+        assert "error" in chunks[-1]
+        tracker.finish.assert_called_once_with(
+            result="error", prompt_tokens=1, completion_tokens=2
+        )
+
 
 class TestCompletionMllmDraft:
     """Test completion assistant-drafter overrides."""
