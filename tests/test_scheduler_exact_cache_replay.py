@@ -306,6 +306,7 @@ def test_rotating_full_hit_replays_only_before_wrap(monkeypatch, max_size):
 
 @pytest.mark.parametrize("rotating", [False, True], ids=["flat", "rotating"])
 @pytest.mark.parametrize("length", [4, 9])
+@pytest.mark.usefixtures("mlx_full_precision")
 def test_scheduled_replay_matches_cold_greedy_tokens(monkeypatch, length, rotating):
     model = _llama()
     tokens = list(range(1, length + 1))

@@ -87,3 +87,17 @@ def _bind_mlx_default_stream():
         mx.set_default_stream(mx.new_stream(mx.default_device()))
     except ImportError:
         pass
+
+
+@pytest.fixture
+def mlx_full_precision():
+    """Compare FP32 results across different batch sizes and prefill shapes."""
+    import mlx.core as mx
+
+    # On M5, a full prefill can use TF32 while single-token decoding does not.
+    # Keep the original tolerances and restore the caller's precision afterwards.
+    if not hasattr(mx, "config"):  # Older MLX versions predate this setting.
+        yield
+        return
+    with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+        yield
