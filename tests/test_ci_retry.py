@@ -56,8 +56,9 @@ def test_retry_only_unassigned_mac_on_current_fork(run, responses):
     assert retry.retry_job_id(run, responses.__getitem__) == 123
 
 
-def test_second_retry_on_main(run, responses):
-    run.update(event="push", head_branch="main", run_attempt=2)
+@pytest.mark.parametrize("event", ["push", "schedule"])
+def test_second_retry_on_main(run, responses, event):
+    run.update(event=event, head_branch="main", run_attempt=2)
     responses["actions/runs/42"] = dict(run)
     responses["actions/runs/42/attempts/2/jobs"] = responses.pop(
         "actions/runs/42/attempts/1/jobs"
@@ -78,6 +79,7 @@ def test_second_retry_on_main(run, responses):
         {"path": ".github/workflows/other.yml"},
         {"event": "workflow_dispatch"},
         {"event": "push", "head_branch": "other"},
+        {"event": "schedule", "head_branch": "other"},
         {"head_repository": None},
     ],
 )

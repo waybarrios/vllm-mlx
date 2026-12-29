@@ -8,22 +8,31 @@ runs:
   using: composite
   steps:
     - name: Set up Python ${{ inputs.python-version }}
+      id: python
       uses: actions/setup-python@v5
       with:
         python-version: ${{ inputs.python-version }}
 
     - name: Install project and dependencies
       shell: bash
+      env:
+        INTERPRETER: ${{ steps.python.outputs.python-path }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
       run: |
-        python -m pip install --upgrade pip
-        python -m pip install -e ".[dev,vision,harmony]"
+        venv="$RUNNER_TEMP/mlx-$PYTHON_VERSION"
+        uv venv --python "$INTERPRETER" "$venv"
+        uv pip install --python "$venv/bin/python" -e ".[dev,vision,harmony]"
+        echo "$venv/bin" >> "$GITHUB_PATH"
 
     - name: Verify Apple Silicon
       shell: bash
+      env:
+        PYTHON_VERSION: ${{ inputs.python-version }}
       run: |
+        python -c 'import sys; assert "%d.%d" % sys.version_info[:2] == sys.argv[1]' "$PYTHON_VERSION"
         python -c "import platform; assert platform.machine() == 'arm64', 'Not ARM64'"
         python -c "import mlx.core as mx; print(f'MLX OK: {mx.default_device()}')"
-        python -m pip show mlx mlx-lm
+        uv pip show --python "$(command -v python)" mlx mlx-lm
 
     - name: Run strict JSON schema admission regressions
       shell: bash

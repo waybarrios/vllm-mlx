@@ -15,9 +15,9 @@ def retry_job_id(run, get):
         run["path"] != ".github/workflows/ci.yml"
         or run["conclusion"] != "failure"
         or attempt >= 3
-        or run["event"] not in ("push", "pull_request")
+        or run["event"] not in ("push", "schedule", "pull_request")
         or not run["head_repository"]
-        or (run["event"] == "push" and run["head_branch"] != "main")
+        or (run["event"] != "pull_request" and run["head_branch"] != "main")
     ):
         return None
 
@@ -49,7 +49,7 @@ def retry_job_id(run, get):
     ):
         return None
 
-    if run["event"] == "push":
+    if run["event"] != "pull_request":
         if get("branches/main")["commit"]["sha"] != run["head_sha"]:
             return None
     else:
