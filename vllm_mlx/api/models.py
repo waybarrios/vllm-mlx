@@ -476,7 +476,7 @@ class EmbeddingRequest(BaseModel):
 
     input: str | list[str]
     model: str
-    encoding_format: str | None = "float"  # "float" or "base64"
+    encoding_format: Literal["float", "base64"] | None = "float"
 
 
 class EmbeddingData(BaseModel):
@@ -484,7 +484,7 @@ class EmbeddingData(BaseModel):
 
     object: str = "embedding"
     index: int
-    embedding: list[float]
+    embedding: list[float] | str
 
 
 class EmbeddingUsage(BaseModel):

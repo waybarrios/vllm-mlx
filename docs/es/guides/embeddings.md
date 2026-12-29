@@ -101,6 +101,7 @@ Crea embeddings para los textos de entrada proporcionados.
 |-------|------|----------|-------------|
 | `model` | string | Yes | Supported embedding model ID, or the startup-pinned model when `--embedding-model` is used |
 | `input` | string or list[string] | Yes | Text(s) to embed |
+| `encoding_format` | string | No | `float` (por defecto) devuelve una lista de números. `base64` devuelve cada vector como una cadena Base64 de valores float32 en orden little-endian. |
 
 **Respuesta:**
 

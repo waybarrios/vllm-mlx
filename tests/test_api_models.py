@@ -619,6 +619,10 @@ class TestEmbeddingModels:
         assert isinstance(req.input, list)
         assert len(req.input) == 2
 
+    def test_embedding_request_rejects_unknown_format(self):
+        with pytest.raises(ValidationError, match="encoding_format"):
+            EmbeddingRequest(input="Hello", model="bert-base", encoding_format="hex")
+
     def test_embedding_data(self):
         data = EmbeddingData(index=0, embedding=[0.1, 0.2, 0.3])
         assert data.object == "embedding"

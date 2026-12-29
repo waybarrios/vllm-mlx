@@ -139,6 +139,7 @@ Create embeddings for the given input text(s).
 |-------|------|----------|-------------|
 | `model` | string | Yes | Supported embedding model ID, or the startup-pinned model when `--embedding-model` is used |
 | `input` | string or list[string] | Yes | Text(s) to embed |
+| `encoding_format` | string | No | `float` (default) returns an array of numbers. `base64` returns each vector as a Base64 string of little-endian float32 values. |
 
 **Response:**
 
