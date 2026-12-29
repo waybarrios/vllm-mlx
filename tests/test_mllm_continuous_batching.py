@@ -2131,6 +2131,54 @@ class TestMLLMBatchGeneratorMTPGuards:
         assert generator.get_mtp_stats()["attempted"] == 1
         assert generator.get_mtp_stats()["accepted"] == 1
 
+    @pytest.mark.parametrize("prefill", [5, 7, 8])
+    def test_mtp_rejection_rewinds_sliding_window(self, prefill):
+        from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache
+
+        from vllm_mlx.mllm_batch_generator import install_mtp_mllm
+
+        def write(cache, tokens):
+            kv = tokens[:, None, :, None].astype(mx.float32)
+            for layer in cache:
+                layer.update_and_fetch(kv, kv + 10)
+
+        class Target:
+            def __call__(self, tokens, cache, return_hidden):
+                write(cache, tokens)
+                logits = mx.broadcast_to(mx.array([0.0, 1.0]), (*tokens.shape, 2))
+                return logits, mx.zeros((*tokens.shape, 1))
+
+            def mtp_forward(self, hidden, primary, mtp_cache):
+                # The target always emits 1, so the draft token 0 is rejected.
+                return mx.array([[[1.0, 0.0]]])
+
+        generator = SimpleNamespace(
+            active_batch=SimpleNamespace(
+                uids=[0], requests=[SimpleNamespace(temperature=0.0)]
+            ),
+            _step=MagicMock(),
+            _next=MagicMock(),
+            sampler=lambda scores: mx.argmax(scores, axis=-1),
+        )
+        install_mtp_mllm(generator, Target())
+        actual = [BatchRotatingKVCache(8, [0]), BatchKVCache([0])]
+        expected = [BatchRotatingKVCache(8, [0]), BatchKVCache([0])]
+        for cache in (actual, expected):
+            write(cache, mx.arange(prefill)[None, :])
+
+        # Verification crosses the window limit, fills it, or wraps a ring.
+        token = mx.array([[2]])
+        write(expected, token)
+        for _ in range(4):
+            primary, _ = generator._step(token, actual)
+            token = primary[:, None]
+            write(expected, token)
+            for layer, ref in zip(actual, expected):
+                assert layer.meta_state == ref.meta_state
+                for value, expected_value in zip(layer.state, ref.state):
+                    assert mx.array_equal(value, expected_value).item()
+        assert generator.get_mtp_stats()["rejected"] == 4
+
     def test_native_mtp_forwards_mrope_through_verify_and_hybrid_replay(self):
         from vllm_mlx.mllm_batch_generator import (
             MLLMBatchRequest,

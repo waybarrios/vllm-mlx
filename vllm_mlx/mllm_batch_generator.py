@@ -3125,10 +3125,15 @@ def install_mtp_mllm(
     2. MTP head drafts one token
     3. Verify [primary, draft] in one model call (always advances cache)
     4. Accept: skip_state from pos 1, defer draft for next step emission
-       Reject: trim KV by 2 + restore RNN state + re-advance with primary
+       Reject: rewind KV, restore recurrent or rotating state, replay as needed
     5. Draft is emitted in the NEXT generation step after primary
     """
+    from mlx_lm.models import cache as lm_cache
+    from mlx_vlm.models import cache as vlm_cache
+
     from .scheduler import make_sampler
+
+    rotating_types = (lm_cache.BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache)
 
     _orig_step = batch_gen._step
     _draft_sampler = make_sampler(temp=0.0)
@@ -3414,10 +3419,25 @@ def install_mtp_mllm(
                 # as a count so future multi-token drafters can report >1.
                 _attempted_drafts_by_uid[uid] = 1
 
-            # Snapshot RNN state for hybrid models
+            # Verification can fill a currently trimmable window. The two-token
+            # update replaces K/V by concatenation but updates offsets in place.
+            _window_snapshots = {}
             _rnn_snapshots = {}
             for _ci, _c in enumerate(cache):
-                if not (hasattr(_c, "is_trimmable") and _c.is_trimmable()):
+                if isinstance(_c, rotating_types) and _c._offset + 2 >= _c.max_size:
+                    window_state = (
+                        _c.keys,
+                        _c.values,
+                        mx.array(_c.offset),
+                        mx.array(_c.left_padding),
+                    )
+                    _window_snapshots[_ci] = (
+                        window_state,
+                        _c._offset,
+                        _c._idx,
+                        _c.rotated,
+                    )
+                elif not (hasattr(_c, "is_trimmable") and _c.is_trimmable()):
                     if hasattr(_c, "state"):
                         _rnn_snapshots[_ci] = [
                             mx.array(s) if s is not None else None for s in _c.state
@@ -3540,11 +3560,13 @@ def install_mtp_mllm(
                         axis=1,
                     )
 
-                if _rnn_snapshots:
-                    # Hybrid model: undo verify then replay the actual emitted
+                if _rnn_snapshots or _window_snapshots:
+                    # Undo verification then replay the actual emitted
                     # suffix (primary only, or primary + sampled residual).
-                    for c in cache:
-                        if (
+                    for i, c in enumerate(cache):
+                        if i in _window_snapshots:
+                            c.state, c._offset, c._idx, c.rotated = _window_snapshots[i]
+                        elif (
                             hasattr(c, "is_trimmable")
                             and c.is_trimmable()
                             and hasattr(c, "trim")
