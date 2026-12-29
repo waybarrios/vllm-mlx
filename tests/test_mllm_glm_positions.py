@@ -24,6 +24,8 @@ from vllm_mlx.mllm_batch_generator import (  # noqa: E402
     install_chunked_prefill_mllm,
 )
 
+pytestmark = pytest.mark.usefixtures("mlx_full_precision")
+
 IMAGE, VIDEO, VISION_START, VISION_END = 60, 61, 62, 63
 MROPE_SECTION = {"glm4v_moe": [1, 1, 2], "glm4v": [2, 1, 1], "glm_ocr": [4, 2, 2]}
 TOKENS = 6

@@ -99,6 +99,7 @@ def _sparse_prefill_and_decode(model, tokens, kept):
     return prefill, decode
 
 
+@pytest.mark.usefixtures("mlx_full_precision")
 def test_sparse_prefill_keeping_all_tokens_matches_dense_prefill():
     model, ropes = _tiny_llama()
     tokens = [(i * 7) % 100 for i in range(60)]
@@ -112,6 +113,7 @@ def test_sparse_prefill_keeping_all_tokens_matches_dense_prefill():
         assert layer.self_attn.rope is rope
 
 
+@pytest.mark.usefixtures("mlx_full_precision")
 def test_sparse_prefill_keeps_original_positions_across_a_gap():
     model, ropes = _tiny_llama()
     tokens = [(i * 7) % 100 for i in range(60)]

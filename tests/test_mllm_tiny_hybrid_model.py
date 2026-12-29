@@ -139,6 +139,7 @@ def _generate(generator, prompts, max_tokens=6):
 
 
 @pytest.mark.parametrize("helper", ["installed", *PADDING_HELPERS, "missing"])
+@pytest.mark.usefixtures("mlx_full_precision")
 def test_shorter_prompt_in_a_batch_ignores_its_padding(
     qwen_language, make_generator, monkeypatch, helper
 ):
@@ -191,6 +192,7 @@ def test_short_prompt_miss_is_counted_once(make_generator, budget):
     assert _lookup_counts(generator, _prompt(5, BUDGET // 2)) == (0, 1, 0)
 
 
+@pytest.mark.usefixtures("mlx_full_precision")
 def test_chunked_prefill_hit_matches_output_without_cache(make_generator):
     stored = _prompt(1, 300)
     follow_up = stored + _prompt(3, 9)
@@ -220,6 +222,7 @@ def _insert(generator, request_id, prompt, max_tokens):
 
 
 @pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.usefixtures("mlx_full_precision")
 def test_short_request_during_a_long_prefill_runs_once(
     make_generator, monkeypatch, warm
 ):
