@@ -11,6 +11,7 @@ run anywhere. Fakes follow the convention in ``test_gemma4_mllm_patch.py``.
 """
 
 import asyncio
+import hashlib
 import sys
 import threading
 import time
@@ -759,3 +760,79 @@ def test_closing_incomplete_cached_stream_does_not_insert(cache_chat_engine):
     assert worker_finished.is_set()
     assert trie.entries == []
     assert engine.get_stats()["prefix_trie_cache"]["inserts"] == 0
+
+
+@pytest.mark.parametrize(
+    "system,snapshot,trie_length,expected",
+    [
+        pytest.param(False, False, 5, 5, id="trie-only"),
+        pytest.param(True, False, 12, 12, id="trie-without-snapshot"),
+        pytest.param(True, True, 12, 12, id="longer-trie-beats-snapshot"),
+        pytest.param(True, True, None, 8, id="snapshot-only"),
+        pytest.param(False, False, None, 0, id="miss"),
+    ],
+)
+def test_cached_stream_reports_the_prefix_the_worker_selected(
+    cache_chat_engine,
+    engine_module,
+    monkeypatch,
+    system,
+    snapshot,
+    trie_length,
+    expected,
+):
+    """cached_tokens follows the cache the worker decoded from, not the gate."""
+    engine, lm, trie = cache_chat_engine
+    system_prefix = "<system>"  # eight tokens with the one-per-char tokenizer
+    prompt = system_prefix + "hello world"
+    monkeypatch.setattr(
+        engine,
+        "_render_chat_prompt",
+        lambda *args, **kwargs: (prompt, {}, []),
+    )
+    monkeypatch.setattr(
+        engine_module,
+        "build_system_prompt_cache_prefix",
+        lambda *args, **kwargs: system_prefix if system else None,
+    )
+    engine._model.tokenizer.apply_chat_template = lambda *args, **kwargs: prompt
+    if snapshot:
+        digest = hashlib.sha256(system_prefix.encode()).hexdigest()[:16]
+        engine._system_kv_cache[digest] = ([], len(system_prefix))
+        monkeypatch.setattr(engine, "_restore_prompt_cache", lambda *args: None)
+    if trie_length is not None:
+        trie.entries.append(("seed", [], []))
+        trie.fetch_nearest_cache = lambda model, tokens: (
+            [object()],
+            tokens[trie_length:],
+        )
+        trie._trie = types.SimpleNamespace(
+            search=lambda model, tokens: types.SimpleNamespace(
+                exact=None,
+                shorter=tokens[:trie_length],
+                longer=None,
+                common_prefix=0,
+            )
+        )
+    decoded_prompts = []
+
+    def generate(*args, **kwargs):
+        decoded_prompts.append(kwargs["prompt"])
+        yield types.SimpleNamespace(text="X", token=ord("X"), finish_reason=None)
+        yield types.SimpleNamespace(text="Y", token=ord("Y"), finish_reason="stop")
+
+    lm.stream_generate = generate
+
+    async def scenario():
+        return [
+            chunk
+            async for chunk in engine.stream_chat(
+                [{"role": "user", "content": "hello world"}], max_tokens=4
+            )
+        ]
+
+    chunks = asyncio.run(scenario())
+
+    assert len(decoded_prompts) == 1, "the cache branch must serve the request"
+    assert [chunk.prompt_tokens for chunk in chunks] == [len(prompt)] * 2
+    assert [chunk.cached_tokens for chunk in chunks] == [expected] * 2

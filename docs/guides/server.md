@@ -88,6 +88,14 @@ vllm-mlx serve mlx-community/Qwen3-8B-4bit \
 | `--tool-call-parser` | Tool call parser (see [Tool Calling](tool-calling.md)) | None |
 | `--models-config` | YAML registry file for multi-model serving | None |
 
+### Cache usage privacy
+
+By default, usage reports include full token totals and omit exact cache reads.
+Set `VLLM_MLX_ISOLATED_CACHE=1` only if every client sharing a cache belongs
+to the same trust boundary. This setting enables reporting across all endpoints.
+It does not isolate caches. On a shared server, exact counts can reveal whether
+another client used a particular prompt prefix.
+
 ## API Endpoints
 
 ### Chat Completions

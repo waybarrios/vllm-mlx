@@ -162,6 +162,7 @@ class RequestOutputCollector:
             completion_tokens=new.completion_tokens,
             mtp_drafts=new.mtp_drafts,
             mtp_accepted=new.mtp_accepted,
+            cached_tokens=new.cached_tokens,
         )
 
     def clear(self) -> None:
