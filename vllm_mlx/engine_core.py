@@ -802,10 +802,14 @@ class EngineCore:
         """Clear runtime caches on the generation worker, waiting for writes."""
         return self._run_cache_clear(self.scheduler.clear_runtime_caches)
 
-    def clear_prefix_cache(self) -> None:
-        """Clear the prefix cache on the generation worker, waiting for writes."""
-        if hasattr(self.scheduler, "clear_prefix_cache"):
-            self._run_cache_clear(self.scheduler.clear_prefix_cache)
+    def clear_prefix_cache(self) -> bool:
+        """Clear the prefix cache on the generation worker, waiting for writes.
+
+        Returns whether the scheduler reported a prefix cache cleared.
+        """
+        if not hasattr(self.scheduler, "clear_prefix_cache"):
+            return False
+        return self._run_cache_clear(self.scheduler.clear_prefix_cache) is True
 
     def _run_cache_clear(self, clear: Callable[[], Any]) -> Any:
         """Run a clear on the active generation worker, or here without one."""
@@ -978,6 +982,9 @@ class AsyncEngineCore:
         """Clear scheduler-managed runtime caches."""
         return self.engine.clear_runtime_caches()
 
-    def clear_prefix_cache(self) -> None:
-        """Clear the in-memory prefix cache on the engine's generation worker."""
-        self.engine.clear_prefix_cache()
+    def clear_prefix_cache(self) -> bool:
+        """Clear the in-memory prefix cache on the engine's generation worker.
+
+        Returns whether a prefix cache was cleared.
+        """
+        return self.engine.clear_prefix_cache() is True

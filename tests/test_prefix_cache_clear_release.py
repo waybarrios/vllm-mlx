@@ -60,12 +60,12 @@ def test_async_engine_core_clear_prefix_cache_delegates_to_engine_core():
     class FakeEngineCore:
         def clear_prefix_cache(self):
             calls.append("clear_prefix_cache")
+            return True
 
     core = object.__new__(AsyncEngineCore)
     core.engine = FakeEngineCore()
 
-    core.clear_prefix_cache()
-
+    assert core.clear_prefix_cache() is True
     assert calls == ["clear_prefix_cache"]
 
 
@@ -81,9 +81,35 @@ def _bare_scheduler(memory_aware=None, prefix=None, block_aware=None):
 def test_clear_prefix_cache_releases_buffers_after_dropping_entries(events, which):
     sched = _bare_scheduler(**{which: _RecordingCache(events, which)})
 
-    sched.clear_prefix_cache()
+    assert sched.clear_prefix_cache() is True
 
     assert events == [f"{which}.clear", "mx.clear_cache"]
+
+
+def test_clear_prefix_cache_without_a_cache_reports_nothing_cleared(events):
+    assert _bare_scheduler().clear_prefix_cache() is False
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "expected"),
+    [
+        (lambda events: _bare_scheduler(prefix=_RecordingCache(events, "p")), True),
+        (lambda events: _bare_scheduler(), False),
+        (lambda events: object(), False),
+    ],
+    ids=["cleared", "no-prefix-cache", "scheduler-without-clear"],
+)
+def test_core_clear_prefix_cache_returns_the_scheduler_outcome(
+    events, scheduler, expected
+):
+    engine = object.__new__(EngineCore)
+    engine.scheduler = scheduler(events)
+    core = object.__new__(AsyncEngineCore)
+    core.engine = engine
+
+    assert engine.clear_prefix_cache() is expected
+    assert core.clear_prefix_cache() is expected
 
 
 def test_clear_runtime_caches_releases_buffers_once_after_all_clears(events):
@@ -453,3 +479,19 @@ async def test_owner_thread_clear_does_not_resubmit_while_the_loop_ends(
         worker.shutdown(wait=True)
 
     assert events == ["prefix.clear", "mx.clear_cache"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("has_cache", [True, False])
+async def test_mllm_clear_prefix_cache_on_owner_returns_the_outcome(has_cache):
+    recorded = []
+    scheduler = object.__new__(MLLMScheduler)
+    scheduler.batch_generator = SimpleNamespace(
+        prefix_cache=_RecordingCache(recorded, "prefix") if has_cache else None
+    )
+    engine = object.__new__(BatchedEngine)
+    engine._mllm_scheduler = scheduler
+    engine._engine = None
+
+    assert await engine._clear_prefix_cache_on_owner() is has_cache
+    assert recorded == (["prefix.clear"] if has_cache else [])

@@ -82,6 +82,7 @@ runs:
           tests/test_text_model_quantization_mode_numerical.py \
           tests/test_cli.py \
           tests/test_model_registry.py \
+          tests/test_server_cache_controls.py \
           tests/test_chat_template_kwargs.py \
           tests/test_collect_eos_token_ids.py \
           tests/test_batching.py \

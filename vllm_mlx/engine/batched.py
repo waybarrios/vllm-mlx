@@ -1496,9 +1496,12 @@ class BatchedEngine(BaseEngine):
             )
         return 0
 
-    def clear_prefix_cache(self) -> None:
+    def clear_prefix_cache(self) -> bool:
         """Clear the in-memory prefix cache. Used by bench-serve for clean
-        cold-start measurements between configurations."""
+        cold-start measurements between configurations.
+
+        Returns whether a prefix cache was cleared, so the server never
+        reports success for an engine that had nothing it could clear."""
         if self._mllm_scheduler and self._mllm_scheduler.batch_generator:
             pc = self._mllm_scheduler.batch_generator.prefix_cache
             if pc is not None and hasattr(pc, "clear"):
@@ -1506,14 +1509,24 @@ class BatchedEngine(BaseEngine):
                 # Return the freed buffers to the OS (issue #793).
                 gc.collect()
                 mx.clear_cache()
-                return
+                return True
         if self._engine and hasattr(self._engine, "clear_prefix_cache"):
-            self._run_on_generation_worker_sync(self._engine.clear_prefix_cache)
+            cleared = self._run_on_generation_worker_sync(
+                self._engine.clear_prefix_cache
+            )
+            return cleared is True
+        return False
 
-    async def _clear_prefix_cache_on_owner(self) -> None:
-        """Clear the prefix cache on the thread that owns its MLX arrays."""
+    async def _clear_prefix_cache_on_owner(self) -> bool:
+        """Clear the prefix cache on the thread that owns its MLX arrays.
+
+        Returns whether a prefix cache was cleared.
+        """
         if self._mllm_scheduler is not None:
-            self.clear_prefix_cache()
-            return
+            return self.clear_prefix_cache()
         if self._engine is not None and hasattr(self._engine, "clear_prefix_cache"):
-            await self._run_on_generation_worker(self._engine.clear_prefix_cache)
+            cleared = await self._run_on_generation_worker(
+                self._engine.clear_prefix_cache
+            )
+            return cleared is True
+        return False
