@@ -6195,7 +6195,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                     _ensure_sse_terminal(
                         stream_completion(
                             engine,
-                            prompts[0],
+                            prompts,
                             request,
                             effective_max_tokens,
                             repetition_penalty=comp_rep_penalty,
@@ -7504,18 +7504,20 @@ async def _stream_anthropic_messages(
 
 async def stream_completion(
     engine: BaseEngine,
-    prompt: str,
+    prompt: str | list[str],
     request: CompletionRequest,
     max_tokens: int,
     repetition_penalty: float | None = None,
     metrics_tracker=None,
 ) -> AsyncIterator[str]:
-    """Stream completion response."""
+    """Stream one choice per prompt, in the same order as non-streaming completions."""
+    prompts = [prompt] if isinstance(prompt, str) else prompt
+    completion_id = f"cmpl-{uuid.uuid4().hex[:8]}"
+    created = int(time.time())
     result = "success"
     prompt_tokens = 0
     completion_tokens = 0
-    generate_kwargs: CompletionGenerationKwargs = {
-        "prompt": prompt,
+    generate_kwargs: ChatGenerationKwargs = {
         "max_tokens": max_tokens,
         "temperature": _resolve_temperature(request.temperature),
         "top_p": _resolve_top_p(request.top_p),
@@ -7539,38 +7541,42 @@ async def stream_completion(
         generate_kwargs["mllm_draft"] = mllm_draft
 
     try:
-        async for output in engine.stream_generate(**generate_kwargs):
-            _raise_if_generation_error(output)
-            if metrics_tracker is not None:
-                metrics_tracker.observe_ttft()
-            prompt_tokens = (
-                output.prompt_tokens
-                if hasattr(output, "prompt_tokens")
-                else prompt_tokens
-            )
-            completion_tokens = (
-                output.completion_tokens
-                if hasattr(output, "completion_tokens")
-                else completion_tokens
-            )
-            data = {
-                "id": f"cmpl-{uuid.uuid4().hex[:8]}",
-                "object": "text_completion",
-                "created": int(time.time()),
-                "model": _response_model_name(request.model),
-                "choices": [
-                    {
-                        "index": 0,
-                        "text": output.new_text,
-                        "finish_reason": (
-                            output.finish_reason if output.finished else None
-                        ),
-                    }
-                ],
-            }
-            if output.finished:
-                data["usage"] = get_usage(output).model_dump()
-            yield f"data: {json.dumps(data)}\n\n"
+        for index, text in enumerate(prompts):
+            # Engine counts are cumulative within one prompt, not across the request.
+            previous_prompt_tokens = prompt_tokens
+            previous_completion_tokens = completion_tokens
+            async for output in engine.stream_generate(prompt=text, **generate_kwargs):
+                _raise_if_generation_error(output)
+                if metrics_tracker is not None:
+                    metrics_tracker.observe_ttft()
+                if hasattr(output, "prompt_tokens"):
+                    prompt_tokens = previous_prompt_tokens + output.prompt_tokens
+                if hasattr(output, "completion_tokens"):
+                    completion_tokens = (
+                        previous_completion_tokens + output.completion_tokens
+                    )
+                data = {
+                    "id": completion_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": _response_model_name(request.model),
+                    "choices": [
+                        {
+                            "index": index,
+                            "text": output.new_text,
+                            "finish_reason": (
+                                output.finish_reason if output.finished else None
+                            ),
+                        }
+                    ],
+                }
+                if output.finished and index == len(prompts) - 1:
+                    data["usage"] = Usage(
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=prompt_tokens + completion_tokens,
+                    ).model_dump()
+                yield f"data: {json.dumps(data)}\n\n"
         # Only on success: on failure _ensure_sse_terminal emits the error
         # event first and then [DONE] (clients stop reading at [DONE]).
         yield "data: [DONE]\n\n"
