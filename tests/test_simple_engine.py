@@ -3459,7 +3459,7 @@ class TestSimpleEngineConcurrency:
                 ):
                     outputs.append(chunk.new_text)
 
-        assert "".join(outputs) == "A"
+        assert outputs == ["A"]
         assert callable(captured["score"])
         assert captured["score"] is captured["prefill"]
         assert captured["select_chunks_kwargs"]["backbone_pct"] == 0.25
@@ -3722,6 +3722,28 @@ class TestSpecPrefillStreaming:
             await asyncio.wait_for(closing, 10)
 
         assert len(produced) <= 2
+
+    @pytest.mark.anyio
+    async def test_cancel_while_queued_does_not_wait_for_the_running_request(
+        self, monkeypatch
+    ):
+        """A request still waiting for the generation lock ends at once."""
+        monkeypatch.setenv("VLLM_MLX_SIMPLE_ENGINE_LOCK_ADMISSION", "wait")
+
+        with self._engine(lambda **_kwargs: iter(())) as engine:
+            async with engine._generation_lock:
+                stream = self._stream(engine)
+                queued = asyncio.create_task(anext(stream))
+                await asyncio.sleep(0.05)
+                assert not queued.done()
+                queued.cancel()
+                done, _ = await asyncio.wait({queued}, timeout=2)
+                ended_while_locked = bool(done)
+            await asyncio.wait({queued}, timeout=5)
+
+            assert ended_while_locked
+            assert queued.cancelled()
+            engine._model.stream_generate.assert_not_called()
 
 
 class TestSimpleEngineNaturalStop:

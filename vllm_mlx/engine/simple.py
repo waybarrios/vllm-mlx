@@ -2642,7 +2642,10 @@ class SimpleEngine(BaseEngine):
         finally:
             if not producer_task.done():
                 _request_cancel()
-            await producer_task
+                # The event only reaches a running worker. A request that still
+                # waits for the generation lock has to be cancelled there.
+                producer_task.cancel()
+            await asyncio.wait({producer_task})
 
         if not finished:
             yield GenerationOutput(
