@@ -33,6 +33,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import argparse
 import base64
+import copy
 import io
 import json
 import tempfile
@@ -326,6 +327,34 @@ def calculate_percentile(data: list[float], percentile: float) -> float:
     return sorted_data[index]
 
 
+def _benchmark_tokenizer(tokenizer):
+    """Reuse a streaming detokenizer only within one serial LLM benchmark."""
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+
+    if not isinstance(tokenizer, TokenizerWrapper) or not hasattr(
+        tokenizer, "_detokenizer_class"
+    ):
+        return tokenizer
+
+    # MLX-LM requests a detokenizer for each prompt. Build its vocabulary map
+    # on first use so --warmup 0 still measures setup on the first prompt.
+    detokenizer = None
+
+    def get_detokenizer(_):
+        nonlocal detokenizer
+        if callable(getattr(detokenizer, "reset", None)):
+            detokenizer.reset()
+        else:
+            detokenizer = tokenizer.detokenizer
+        return detokenizer
+
+    # Rewrapping can overwrite chat template flags on the underlying tokenizer.
+    # Only replace the factory on a local copy of the MLX-LM wrapper.
+    wrapped = copy.copy(tokenizer)
+    wrapped._detokenizer_class = get_detokenizer
+    return wrapped
+
+
 def benchmark_single_prompt(
     model,
     tokenizer,
@@ -494,6 +523,7 @@ def run_benchmark(
     print(f"Loading model: {model_name}...")
     load_start = time.perf_counter()
     model, tokenizer = load_model_with_fallback(model_name)
+    tokenizer = _benchmark_tokenizer(tokenizer)
     load_time = time.perf_counter() - load_start
     print(f"Model loaded in {load_time:.2f}s\n")
 
@@ -517,7 +547,11 @@ def run_benchmark(
         print(f"Running {warmup_runs} warmup run(s)...")
         for i in range(warmup_runs):
             benchmark_single_prompt(
-                model, tokenizer, "Hello, how are you?", max_tokens=20
+                model,
+                tokenizer,
+                "Hello, how are you?",
+                max_tokens=20,
+                temperature=temperature,
             )
 
         # Show model memory after warmup (MLX uses lazy evaluation)
