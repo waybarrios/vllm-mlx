@@ -4920,20 +4920,20 @@ async def _clear_engine_runtime_caches(
 ) -> tuple[bool, dict[str, Any] | None]:
     """Clear one engine's runtime caches; failures are reported, not raised.
 
-    Returns ``(ran, result)``: ``ran`` is False when the engine has no runtime
-    clear or it raised; ``result`` is what the engine returned, or
-    ``{"error": ...}`` on failure.
+    Return whether the engine cleared any cache and its detailed result.
+    Schedulers report a boolean per cache, SimpleEngine reports drop counts.
     """
     if not hasattr(engine, "clear_runtime_caches"):
         return False, None
     try:
         owned_clear = getattr(engine, "_clear_runtime_caches_on_owner", None)
         if owned_clear is not None:
-            return True, await owned_clear()
-        cleared = engine.clear_runtime_caches()
-        if inspect.isawaitable(cleared):
-            cleared = await cleared
-        return True, cleared
+            cleared = await owned_clear()
+        else:
+            cleared = engine.clear_runtime_caches()
+            if inspect.isawaitable(cleared):
+                cleared = await cleared
+        return bool(cleared and any(cleared.values())), cleared
     except Exception as exc:
         logger.warning("Failed to clear engine caches: %s", exc, exc_info=True)
         return False, {"error": str(exc)}
@@ -5010,7 +5010,7 @@ async def clear_cache(model: str | None = None):
             _model_manager, _clear_engine_runtime_caches, model
         )
         response: dict[str, Any] = {
-            "status": _registry_clear_status([ran for ran, _ in outcomes.values()]),
+            "status": _registry_clear_status([ok for ok, _ in outcomes.values()]),
             "engine_caches": {name: result for name, (_, result) in outcomes.items()},
         }
         if model is not None:

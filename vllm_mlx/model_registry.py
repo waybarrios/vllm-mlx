@@ -853,8 +853,8 @@ class ModelManager:
         caches. Each target is pinned via ``active_requests`` under the manager
         lock so eviction, preemption and idle unload cannot stop it mid-clear.
         Pinning does not touch ``last_used_at``, so a clear neither resets idle
-        timers nor reorders MRU. Models that are loading, unloading or being
-        preempted are skipped.
+        timers nor reorders MRU. Skip unhealthy engines so a concurrent
+        acquire can reap and replace them even while another clear is busy.
 
         Returns ``{model_name: clear_result}`` sorted by name; empty if no
         target engine is loaded.
@@ -863,7 +863,9 @@ class ModelManager:
             targets = [
                 (name, loaded)
                 for name, loaded in sorted(self._loaded.items())
-                if not loaded.preempting and model_name in (None, name)
+                if model_name in (None, name)
+                and not loaded.preempting
+                and loaded.engine.is_healthy()
             ]
             for _, loaded in targets:
                 loaded.active_requests += 1

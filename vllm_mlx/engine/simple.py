@@ -722,6 +722,19 @@ class SimpleEngine(BaseEngine):
             self._prefix_trie_cache_stats["skips"] += 1
             logger.debug("Prefix trie cache insert skipped (%s)", e)
 
+    def _reset_prefix_trie_cache(self) -> int:
+        """Drop the trie and reset its counters. The next lookup rebuilds it."""
+        with self._prefix_trie_cache_lock:
+            dropped = (
+                len(self._prefix_trie_cache)
+                if self._prefix_trie_cache is not None
+                else 0
+            )
+            self._prefix_trie_cache = None
+            for key in self._prefix_trie_cache_stats:
+                self._prefix_trie_cache_stats[key] = 0
+            return dropped
+
     def _prefix_trie_cache_snapshot(self) -> tuple[int, int]:
         """Return current prompt-trie entry and byte counts."""
         with self._prefix_trie_cache_lock:
@@ -995,10 +1008,7 @@ class SimpleEngine(BaseEngine):
         for k in self._system_kv_cache_stats:
             self._system_kv_cache_stats[k] = 0
         self._supports_system_kv_cache = False
-        with self._prefix_trie_cache_lock:
-            self._prefix_trie_cache = None
-        for k in self._prefix_trie_cache_stats:
-            self._prefix_trie_cache_stats[k] = 0
+        self._reset_prefix_trie_cache()
 
         if executor is not None:
             # Streams and any cache built on that thread die with it.
@@ -3557,6 +3567,16 @@ class SimpleEngine(BaseEngine):
             result["mllm_cache"] = getattr(self._model, "get_cache_stats")()
         return result or None
 
+    async def _clear_runtime_caches_on_owner(self) -> dict[str, Any] | None:
+        """Queue trie resets behind any in-flight insertion on the MLX worker."""
+        worker = self._generation_executor
+        if not self._prefix_trie_cache_enabled or self._is_mllm or worker is None:
+            return self.clear_runtime_caches()
+        async with self._generation_worker_in_use():
+            return await run_blocking_startup_work(
+                self.clear_runtime_caches, executor=worker
+            )
+
     def clear_runtime_caches(self) -> dict[str, Any] | None:
         """Clear engine-managed runtime caches.
 
@@ -3577,13 +3597,20 @@ class SimpleEngine(BaseEngine):
             self._system_kv_cache.clear()
             for k in self._system_kv_cache_stats:
                 self._system_kv_cache_stats[k] = 0
+            result["system_kv_cache"] = {"dropped_entries": dropped}
+
+        if self._prefix_trie_cache_enabled and not self._is_mllm:
+            result["prefix_trie_cache"] = {
+                "dropped_entries": self._reset_prefix_trie_cache()
+            }
+
+        if result:
             try:
                 import mlx.core as mx
 
                 mx.clear_cache()
             except Exception:
                 pass
-            result["system_kv_cache"] = {"dropped_entries": dropped}
 
         if self._is_mllm and self._model is not None:
             getattr(self._model, "clear_cache")()

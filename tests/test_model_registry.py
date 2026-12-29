@@ -572,6 +572,45 @@ def test_clear_caches_pins_engine_against_idle_unload(tmp_path):
     asyncio.run(_run())
 
 
+def test_clear_all_does_not_pin_an_unhealthy_engine(tmp_path):
+    async def _run():
+        manager = ModelManager(
+            _manager_config(budget_gb=10),
+            _registry(tmp_path, {"alpha": 4, "beta": 4}),
+            _defaults(),
+            engine_factory=FakeEngine,
+        )
+        for name in ("alpha", "beta"):
+            lease = await manager.acquire(name)
+            await lease.release()
+        dead = manager._loaded["beta"].engine
+        dead.healthy = False
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def clear(engine):
+            entered.set()
+            await finish.wait()
+            return True
+
+        task = asyncio.create_task(manager.clear_caches(clear))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            lease = await manager.acquire("beta")
+            try:
+                assert lease.engine is not dead
+                assert lease.engine.is_healthy()
+                assert dead.stopped == 1
+            finally:
+                await lease.release()
+        finally:
+            finish.set()
+            results = await task
+        assert results == {"alpha": True}
+
+    asyncio.run(_run())
+
+
 def test_non_local_registry_entry_requires_explicit_memory_estimate():
     async def _run():
         registry = {

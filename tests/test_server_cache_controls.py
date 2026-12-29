@@ -128,6 +128,10 @@ def _text_engine(source, *, scheduler=None, core="real"):
     from vllm_mlx.engine_core import AsyncEngineCore, EngineCore
 
     class _ResidentBatchedEngine(BatchedEngine):
+        def is_healthy(self):
+            # These fixtures omit the background loop that health checks inspect.
+            return True
+
         async def start(self):
             self._loaded = True
 
@@ -326,6 +330,28 @@ def test_clear_cache_registry_mode_targets_one_engine(tmp_path, registry_client)
     # Process-wide mlx-vlm caches are shared by every model; a targeted
     # clear must not wipe them.
     assert global_calls == {"multimodal": 0, "pixel": 0}
+
+
+@pytest.mark.parametrize("core", ["real", "missing"])
+def test_runtime_clear_reports_engines_without_caches(tmp_path, registry_client, core):
+    use, global_calls = registry_client
+    client = use(
+        _registry_manager(
+            tmp_path,
+            {
+                "alpha": lambda source: _text_engine(
+                    source, scheduler=_scheduler(_prefix_cache())
+                ),
+                "beta": lambda source: _text_engine(source, core=core),
+            },
+        )
+    )
+
+    targeted = client.delete("/v1/cache", params={"model": "beta"})
+    assert targeted.status_code == 200
+    assert targeted.json()["status"] == "not_supported"
+    assert global_calls == {"multimodal": 0, "pixel": 0}
+    assert client.delete("/v1/cache").json()["status"] == "partial"
 
 
 def test_clear_cache_registry_mode_reports_a_failed_engine_clear(
