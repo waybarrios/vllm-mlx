@@ -116,12 +116,12 @@ class TestQwen3Parser:
         assert reasoning is None
         assert content == output
 
-    def test_only_start_tag_no_reasoning(self, parser):
-        """Qwen3 requires both tags - missing end tag means no reasoning."""
+    def test_only_start_tag_is_unfinished_reasoning(self, parser):
+        """Output cut by the token limit inside the block is all reasoning."""
         output = "<think>Started thinking but never finished"
         reasoning, content = parser.extract_reasoning(output)
-        assert reasoning is None
-        assert content == output
+        assert reasoning == "Started thinking but never finished"
+        assert content is None
 
     def test_only_end_tag_implicit_mode(self, parser):
         """Qwen3 supports implicit mode - when <think> is in prompt, only </think> in output."""
@@ -666,13 +666,11 @@ class TestQwen3SpecificCases:
         assert reasoning == "some text"
         assert content == "more text"
 
-        # Only start tag - no </think> means model is still generating
-        # Qwen3 requires </think> to extract reasoning (treats as pure content until then)
+        # Only start tag - the output was cut before </think>, so it has no answer
         output2 = "<think>incomplete reasoning"
         reasoning, content = parser.extract_reasoning(output2)
-        # No </think> = no reasoning extraction, entire output is content
-        assert reasoning is None
-        assert content == output2
+        assert reasoning == "incomplete reasoning"
+        assert content is None
 
     def test_qwen3_empty_think_tags(self, parser):
         """Test empty think tags."""
@@ -1238,6 +1236,29 @@ class TestGemma4Parser:
         full_reasoning = "".join(reasoning_parts)
         assert "very long reasoning process" in full_reasoning
         assert len(content_parts) == 0
+
+
+@pytest.mark.parametrize(
+    "name, tag",
+    [("qwen3", "<think>"), ("poolside_v1", "<think>"), ("mistral", "[THINK]")],
+)
+class TestUnclosedReasoningBlock:
+    """Complete output that opens a reasoning block and never closes it."""
+
+    def test_block_cut_by_the_token_limit_is_reasoning(self, name, tag):
+        parser = get_parser(name)()
+        assert parser.extract_reasoning(f"\n{tag}Private thought") == (
+            "Private thought",
+            None,
+        )
+
+    @pytest.mark.parametrize(
+        "answer", ["The answer is 4.", "Use the {tag} tag to open a block."]
+    )
+    def test_answer_outside_a_block_stays_content(self, name, tag, answer):
+        parser = get_parser(name)()
+        answer = answer.format(tag=tag)
+        assert parser.extract_reasoning(answer) == (None, answer)
 
 
 class TestGlm4Parser:
