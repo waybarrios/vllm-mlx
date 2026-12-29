@@ -93,6 +93,11 @@ def checkpoint(tmp_path_factory):
     (path / "preprocessor_config.json").write_text(
         json.dumps({"patch_size": 14, "merge_size": 2, **pixels})
     )
+    # Qwen2-VL can budget pixels per frame or per clip. Keep each frame at
+    # one merged 2x2 patch so two frames produce exactly one video token.
+    (path / "video_preprocessor_config.json").write_text(
+        json.dumps({"min_pixels": 28 * 28, "max_pixels": 28 * 28})
+    )
 
     mx.random.seed(0)
     model_config = qwen2_vl.ModelConfig.from_dict(dict(config))
