@@ -39,6 +39,7 @@ The server provides:
 
 import argparse
 import asyncio
+import base64
 import copy
 import hashlib
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ import os
 import re
 import secrets
 import socket as _socket
+import struct
 import threading
 import time
 import uuid
@@ -5173,6 +5175,16 @@ async def list_models() -> ModelsResponse:
 # =============================================================================
 
 
+def _format_embedding(
+    vector: list[float], encoding_format: str | None
+) -> list[float] | str:
+    if encoding_format != "base64":
+        return vector
+    # OpenAI clients decode each string as an array of little-endian float32s.
+    raw = struct.pack(f"<{len(vector)}f", *vector)
+    return base64.b64encode(raw).decode("ascii")
+
+
 @app.post(
     "/v1/embeddings",
     dependencies=[Depends(verify_api_key), Depends(check_rate_limit)],
@@ -5266,7 +5278,10 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
 
         # Build OpenAI-compatible response with ordered indices
         data = [
-            EmbeddingData(index=i, embedding=vec) for i, vec in enumerate(embeddings)
+            EmbeddingData(
+                index=i, embedding=_format_embedding(vec, request.encoding_format)
+            )
+            for i, vec in enumerate(embeddings)
         ]
 
         response = EmbeddingResponse(

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the OpenAI-compatible Embeddings API."""
 
+import base64
 import platform
+import struct
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -759,6 +761,40 @@ class TestEmbeddingsEndpoint:
         # Verify order matches
         assert body["data"][0]["embedding"] == [1.0, 0.0]
         assert body["data"][2]["embedding"] == [0.5, 0.5]
+
+    @pytest.mark.parametrize("encoding_format", ["base64", "float", None])
+    def test_embedding_encoding_format(self, client, monkeypatch, encoding_format):
+        import vllm_mlx.server as srv
+
+        model = "mlx-community/all-MiniLM-L6-v2-4bit"
+        vectors = [[1.0, -0.5], [0.25, 0.0]]
+        engine = MagicMock(model_name=model)
+        engine.embed.return_value = vectors
+        engine.count_tokens.return_value = 7
+        monkeypatch.setattr(srv, "_embedding_engine", engine)
+
+        response = client.post(
+            "/v1/embeddings",
+            json={
+                "model": model,
+                "input": ["first", "second"],
+                "encoding_format": encoding_format,
+            },
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["model"] == model
+        assert body["usage"] == {"prompt_tokens": 7, "total_tokens": 7}
+        assert [item["index"] for item in body["data"]] == [0, 1]
+        for item, expected in zip(body["data"], vectors):
+            value = item["embedding"]
+            if encoding_format == "base64":
+                assert isinstance(value, str)
+                raw = base64.b64decode(value, validate=True)
+                assert struct.unpack("<2f", raw) == tuple(expected)
+            else:
+                assert value == expected
 
     def test_empty_input_returns_400(self, client):
         """Test that empty input list returns 400 error."""

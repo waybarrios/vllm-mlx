@@ -101,6 +101,7 @@ Génère des embeddings pour le ou les textes fournis.
 |-------|------|--------|-------------|
 | `model` | string | Oui | Identifiant d'un modèle d'embeddings pris en charge, ou le modèle fixé au démarrage si `--embedding-model` est utilisé |
 | `input` | string ou list[string] | Oui | Texte(s) à encoder |
+| `encoding_format` | string | Non | `float` (par défaut) renvoie un tableau de nombres. `base64` renvoie chaque vecteur sous forme de chaîne Base64 de valeurs float32 en ordre petit-boutiste. |
 
 **Réponse :**
 

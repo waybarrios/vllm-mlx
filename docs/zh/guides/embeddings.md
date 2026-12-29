@@ -101,6 +101,7 @@ vllm-mlx serve my-llm-model --embedding-model mlx-community/all-MiniLM-L6-v2-4bi
 |-------|------|----------|-------------|
 | `model` | string | 是 | 支持的 embedding 模型 ID，或使用 `--embedding-model` 时启动时固定的模型 |
 | `input` | string 或 list[string] | 是 | 待嵌入的文本 |
+| `encoding_format` | string | 否 | 默认的 `float` 返回数字数组。`base64` 将每个向量按小端字节序写成 float32，再编码为 Base64 字符串。 |
 
 **响应：**
 
