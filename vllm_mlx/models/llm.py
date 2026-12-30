@@ -7,14 +7,29 @@ integrating with vLLM's model execution system.
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 if TYPE_CHECKING:
     import mlx.core as mx
 
 logger = logging.getLogger(__name__)
+
+
+def make_bounded_prompt_cache(model: Any, max_kv_size: int) -> list[Any]:
+    """Build a prompt cache that keeps at most ``max_kv_size`` tokens per layer.
+
+    mlx-lm ignores ``max_kv_size`` for models with their own ``make_cache``
+    (Llama, Gemma and others), so bound those layers as the scheduler does.
+    """
+    from mlx_lm.models.cache import make_prompt_cache
+
+    from ..scheduler import Scheduler
+
+    cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+    bounded: list[Any] = Scheduler._bound_cache_layers(cache, max_kv_size)
+    return bounded
 
 
 @dataclass
@@ -57,6 +72,8 @@ class MLXLanguageModel:
         trust_remote_code: bool = False,
         mtp: bool = False,
         mtp_num_draft_tokens: int = 1,
+        model_id: str | None = None,
+        max_kv_size: int = 0,
     ):
         """
         Initialize the MLX language model.
@@ -67,15 +84,21 @@ class MLXLanguageModel:
             trust_remote_code: Whether to trust remote code
             mtp: Enable native MTP speculative decoding (model must have MTP head)
             mtp_num_draft_tokens: Draft tokens per speculative MTP step
+            model_id: The model's identity when ``model_name`` is a resolved
+                local snapshot; name-based fixes key on it. Defaults to
+                ``model_name``.
+            max_kv_size: Maximum KV cache size per sequence (0 = unbounded)
         """
         self.model_name = model_name
+        self.model_id = model_id or model_name
         self.tokenizer_name = tokenizer_name or model_name
         self.trust_remote_code = trust_remote_code
         self._mtp = mtp
         self._mtp_num_draft_tokens = mtp_num_draft_tokens
+        self.max_kv_size = max_kv_size
 
-        self.model = None
-        self.tokenizer = None
+        self.model: Any | None = None
+        self.tokenizer: Any | None = None
         self._loaded = False
 
     def load(self) -> None:
@@ -89,17 +112,20 @@ class MLXLanguageModel:
             logger.info(f"Loading model: {self.model_name}")
 
             # Build tokenizer config
-            tokenizer_config = {"trust_remote_code": self.trust_remote_code}
+            tokenizer_config: dict[str, Any] = {
+                "trust_remote_code": self.trust_remote_code
+            }
 
             # Qwen3 fix: eos_token changed from <|im_end|> to <|endoftext|>
             # but chat template still uses <|im_end|>, so we need to set it explicitly
-            if "qwen3" in self.model_name.lower() or "Qwen3" in self.model_name:
+            if "qwen3" in self.model_id.lower():
                 tokenizer_config["eos_token"] = "<|im_end|>"
                 logger.info("Qwen3 detected: setting eos_token to <|im_end|>")
 
             self.model, self.tokenizer = load_model_with_fallback(
                 self.model_name,
                 tokenizer_config=tokenizer_config,
+                model_id=self.model_id,
             )
 
             self._loaded = True
@@ -196,6 +222,13 @@ class MLXLanguageModel:
             all_processors = list(logits_processors) + all_processors
 
         # Generate text
+        assert self.model is not None
+        assert self.tokenizer is not None
+        cache_kwargs: dict[str, Any] = {}
+        if self.max_kv_size > 0:
+            cache_kwargs["prompt_cache"] = make_bounded_prompt_cache(
+                self.model, self.max_kv_size
+            )
         output_text = generate(
             self.model,
             self.tokenizer,
@@ -204,9 +237,11 @@ class MLXLanguageModel:
             sampler=sampler,
             logits_processors=all_processors if all_processors else None,
             verbose=False,
+            **cache_kwargs,
         )
 
         # Tokenize output to get token IDs
+        assert self.tokenizer is not None
         tokens = self.tokenizer.encode(output_text)
 
         # Determine finish reason
@@ -232,7 +267,7 @@ class MLXLanguageModel:
         logits_processors: list | None = None,
         prompt_cache=None,
         **kwargs,
-    ) -> Iterator[StreamingOutput]:
+    ) -> Generator[StreamingOutput, None, None]:
         """
         Stream text generation token by token.
 
@@ -267,6 +302,7 @@ class MLXLanguageModel:
             all_processors = (logits_processors or []) + (penalty_processors or [])
 
         # Count prompt tokens once upfront
+        assert self.tokenizer is not None
         if isinstance(prompt, str):
             num_prompt_tokens = len(self.tokenizer.encode(prompt))
         else:
@@ -276,12 +312,15 @@ class MLXLanguageModel:
         max_stop_len = max((len(s) for s in stop_list), default=0)
         accumulated_tail = ""
 
-        mtp_kwargs = {}
+        mtp_kwargs: dict[str, Any] = {}
         if self._mtp:
             mtp_kwargs["num_draft_tokens"] = self._mtp_num_draft_tokens
+        if prompt_cache is None and self.max_kv_size > 0:
+            prompt_cache = make_bounded_prompt_cache(self.model, self.max_kv_size)
         if prompt_cache is not None:
             mtp_kwargs["prompt_cache"] = prompt_cache
 
+        assert self.model is not None
         for token_count, response in enumerate(
             stream_generate(
                 self.model,
@@ -308,10 +347,13 @@ class MLXLanguageModel:
                         break
                 accumulated_tail = combined[-max_stop_len:]
 
-            finished = should_stop or token_count >= max_tokens
-            finish_reason = None
-            if finished:
-                finish_reason = "stop" if should_stop else "length"
+            # The backend can report EOS on the last allowed token.
+            finish_reason = (
+                "stop" if should_stop else getattr(response, "finish_reason", None)
+            )
+            if finish_reason is None and token_count >= max_tokens:
+                finish_reason = "length"
+            finished = finish_reason is not None
 
             yield StreamingOutput(
                 text=new_text,
@@ -351,10 +393,12 @@ class MLXLanguageModel:
         if not self._loaded:
             self.load()
 
+        assert self.tokenizer is not None
+
         # Apply chat template
         if hasattr(self.tokenizer, "apply_chat_template"):
             # Build kwargs for apply_chat_template
-            template_kwargs = {
+            template_kwargs: dict[str, Any] = {
                 "tokenize": False,
                 "add_generation_prompt": True,
             }
@@ -404,7 +448,7 @@ class MLXLanguageModel:
         }
 
         # Try to get model config
-        if hasattr(self.model, "config"):
+        if self.model is not None and hasattr(self.model, "config"):
             config = self.model.config
             info.update(
                 {

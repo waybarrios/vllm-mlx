@@ -171,7 +171,7 @@ class TestVideoUrlParsing:
 
 
 class TestTranslateMessages:
-    """Verify OpenAI format to process_vision_info format translation."""
+    """Verify OpenAI format to native video format translation."""
 
     def _make_model(self):
         """Create an unloaded model instance for testing translation."""
@@ -330,13 +330,6 @@ class TestToolForwarding:
         sig = inspect.signature(MLXMultimodalLM._prepare_native_video_inputs)
         params = list(sig.parameters.keys())
         assert "tools" in params
-
-    def test_generate_imports_from_video_generate(self):
-        """Verify _generate_native_video uses mlx_vlm.video_generate.generate."""
-        import inspect
-
-        source = inspect.getsource(MLXMultimodalLM._generate_native_video)
-        assert "from mlx_vlm.video_generate import generate" in source
 
 
 class TestIsBase64Video:

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from vllm_mlx.models.mllm import _build_mllm_chat_messages
 
 
@@ -257,3 +259,32 @@ def test_mllm_chat_messages_still_drop_empty_messages_without_tool_calls():
     assert [msg["role"] for msg in chat_messages] == ["user"]
     # Kept messages carry only the rebuilt role/content keys.
     assert set(chat_messages[0]) == {"role", "content"}
+
+
+@pytest.mark.parametrize("model_type", ["mistral", "llama", "qwen3"])
+def test_text_templates_receive_strings_for_text_and_keep_media_parts(model_type):
+    images = []
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello "},
+                {"type": "input_text", "text": "world"},
+            ],
+        },
+        {"role": "assistant", "content": "Hi."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "image.png"}},
+                {"type": "text", "text": "Explain."},
+            ],
+        },
+    ]
+    rendered = _build_mllm_chat_messages(
+        messages, all_image_urls=images, video_frame_counts={}, model_type=model_type
+    )
+    assert [m["content"] for m in rendered[:3]] == ["Be brief.", "Hello world", "Hi."]
+    assert [p["type"] for p in rendered[3]["content"]] == ["image", "text"]
+    assert images == ["image.png"]

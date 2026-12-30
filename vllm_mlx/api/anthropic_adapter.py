@@ -233,6 +233,8 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
     text_parts = []
     tool_calls_for_assistant = []
     tool_results = []
+    # Replayed thinking becomes reasoning_content so the chat template can render it.
+    thinking_parts = []
     # Ordered multimodal parts, built in parallel with text_parts. Only used when
     # the message actually carries media, so the text-only path is byte-identical
     # to before -- important because that path is the hot one.
@@ -243,6 +245,9 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
         if block.type == "text" and block.text:
             text_parts.append(block.text)
             content_parts.append({"type": "text", "text": block.text})
+
+        elif block.type == "thinking" and block.thinking:
+            thinking_parts.append(block.thinking)
 
         elif block.type == "image":
             # Anthropic image block -> OpenAI image_url part.
@@ -320,6 +325,7 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
     # Build the messages
     if msg.role == "assistant":
         combined_text = "\n".join(text_parts) if text_parts else None
+        reasoning = "\n".join(thinking_parts) or None
         if tool_calls_for_assistant:
             # An assistant turn can carry an image alongside a tool call; the
             # media extraction downstream is role-agnostic, so preserve the
@@ -329,14 +335,25 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
                     role="assistant",
                     content=content_parts if has_media else (combined_text or ""),
                     tool_calls=tool_calls_for_assistant,
+                    reasoning_content=reasoning,
                 )
             )
         elif has_media:
-            messages.append(Message(role="assistant", content=content_parts))
+            messages.append(
+                Message(
+                    role="assistant", content=content_parts, reasoning_content=reasoning
+                )
+            )
         elif combined_text is not None:
-            messages.append(Message(role="assistant", content=combined_text))
+            messages.append(
+                Message(
+                    role="assistant", content=combined_text, reasoning_content=reasoning
+                )
+            )
         else:
-            messages.append(Message(role="assistant", content=""))
+            messages.append(
+                Message(role="assistant", content="", reasoning_content=reasoning)
+            )
     elif msg.role == "user":
         # User messages: collect text parts, then add tool results separately
         if has_media:

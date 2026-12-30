@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import importlib
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import mlx.core as mx
 
@@ -38,7 +38,7 @@ def _cache_offset_to_int(cache) -> int:
     if isinstance(off, int):
         return off
     if isinstance(off, mx.array):
-        return int(off.max().item()) if off.ndim > 0 else int(off.item())
+        return int(cast(int, off.max().item() if off.ndim > 0 else off.item()))
     return int(off)
 
 
@@ -46,8 +46,28 @@ def _default_target_verify_linears(linears, x, target_verify: bool):
     return tuple(linear(x) for linear in linears)
 
 
-def _default_target_verify_left_padded_attention(*args, **kwargs):
+def _default_left_padded_attention(*args, **kwargs):
     return None
+
+
+def _find_left_padded_attention(qwen35_language):
+    """Return mlx-vlm's attention helper for left-padded decode batches.
+
+    mlx-vlm 0.6.16 renamed it. Without either name, attention uses the mask that
+    the cache builds, so padding stays hidden.
+    """
+    for name in (
+        "_qwen3_5_left_padded_attention",  # 0.6.16 and later
+        "_target_verify_left_padded_attention",  # up to 0.6.15
+    ):
+        helper = getattr(qwen35_language, name, None)
+        if helper is not None:
+            return helper
+    logger.warning(
+        "[Qwen3.5 patch] This mlx-vlm has no known left-padded attention helper. "
+        "Batches of different prompt lengths will use the cache's own mask."
+    )
+    return _default_left_padded_attention
 
 
 def _normalize_position_inputs(
@@ -72,7 +92,7 @@ def _position_ids_for_offset(offset: int, length: int) -> mx.array:
 
 
 def _kv_seq_len(keys: mx.array, cache: Optional[Any], offset: int) -> int:
-    length = keys.shape[-2]
+    length: int = keys.shape[-2]
     return length + offset + 1 if cache is not None else length
 
 
@@ -87,18 +107,23 @@ def _apply_rotary(
 ) -> tuple[mx.array, mx.array]:
     if position_embeddings is not None:
         cos, sin = position_embeddings
-        return apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
+        result: tuple[mx.array, mx.array] = apply_multimodal_rotary_pos_emb(
+            queries, keys, cos, sin
+        )
+        return result
 
     if hasattr(attention.rotary_emb, "apply_rotary"):
-        return attention.rotary_emb.apply_rotary(
+        result = attention.rotary_emb.apply_rotary(
             queries,
             keys,
             position_ids,
             unsqueeze_dim=1,
         )
+        return result
 
     cos, sin = attention.rotary_emb(values, position_ids)
-    return apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
+    result = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
+    return result
 
 
 def _slice_attention_mask(
@@ -131,7 +156,7 @@ def _maybe_target_verify_attention(
 ) -> Optional[mx.array]:
     if not ((target_verify and length > 1) or left_padded_decode):
         return None
-    return target_verify_left_padded_attention(
+    output: Optional[mx.array] = target_verify_left_padded_attention(
         queries,
         keys,
         values,
@@ -139,6 +164,7 @@ def _maybe_target_verify_attention(
         scale=scale,
         mask=mask,
     )
+    return output
 
 
 def patch_qwen35_attention_for_batching() -> bool:
@@ -161,15 +187,12 @@ def patch_qwen35_attention_for_batching() -> bool:
         "_target_verify_linears",
         _default_target_verify_linears,
     )
-    target_verify_left_padded_attention = getattr(
-        qwen35_language,
-        "_target_verify_left_padded_attention",
-        _default_target_verify_left_padded_attention,
-    )
 
     if getattr(Qwen3_5Attention, "_batch_patched", False):
         logger.debug("[Qwen3.5 patch] Already patched")
         return True
+
+    left_padded_attention = _find_left_padded_attention(qwen35_language)
 
     def _patched_call(
         self,
@@ -225,14 +248,19 @@ def patch_qwen35_attention_for_batching() -> bool:
 
         mask = _slice_attention_mask(mask, cache, kv_seq_len, L)
 
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
-
         left_padded_decode = (
             mask == "left_padded_decode" if isinstance(mask, str) else False
         )
+        padding_mask = None
         if left_padded_decode:
             mask = None
+            assert cache is not None
+            # Built before the update, which moves the offset it depends on. Used
+            # only if the helper returns None, and never evaluated otherwise.
+            padding_mask = cache.make_mask(L)
+
+        if cache is not None:
+            keys, values = cache.update_and_fetch(keys, values)
 
         output = _maybe_target_verify_attention(
             queries,
@@ -244,7 +272,7 @@ def patch_qwen35_attention_for_batching() -> bool:
             target_verify=target_verify,
             length=L,
             left_padded_decode=left_padded_decode,
-            target_verify_left_padded_attention=target_verify_left_padded_attention,
+            target_verify_left_padded_attention=left_padded_attention,
         )
 
         if output is None:
@@ -254,11 +282,12 @@ def patch_qwen35_attention_for_batching() -> bool:
                 values,
                 cache=cache,
                 scale=self.scale,
-                mask=mask,
+                mask=padding_mask if left_padded_decode else mask,
             )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
-        return self.o_proj(output * mx.sigmoid(gate))
+        projected: mx.array = self.o_proj(output * mx.sigmoid(gate))
+        return projected
 
     Qwen3_5Attention.__call__ = _patched_call
     setattr(Qwen3_5Attention, "_batch_patched", True)

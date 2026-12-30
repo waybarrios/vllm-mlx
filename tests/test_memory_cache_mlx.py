@@ -208,9 +208,14 @@ class TestTrimCacheOffset:
             assert tc.keys.dtype == dtype, f"dtype={dtype}"
 
     def test_plain_kv_cache_rotating_layers_unchanged_behavior(self):
-        """RotatingKVCache was already trimming correctly before this fix.
-        The plain-KVCache branch is the only one that changed; the rotating
-        branch is exercised here to catch regressions.
+        """Saturated RotatingKVCache layers are fail-closed, not trimmed (#678).
+
+        A rotated layer (``offset >= max_size``) is not trimmable
+        (``is_trimmable()`` is ``offset < max_size``), so the whole-stack
+        fail-closed veto returns the stack unchanged. Rewinding the offset
+        or slicing the ring buffer would break ``size()`` / ``_temporal_order``
+        invariants. The previous expectation that trim reduces the offset
+        encoded the bug, not behavior to preserve.
         """
         import mlx.core as mx
         from mlx_lm.models.cache import RotatingKVCache
@@ -226,16 +231,37 @@ class TestTrimCacheOffset:
 
         tc = _trim_cache_offset([layer], 100)[0]
 
-        # Offset dropped by trim_by, clamped at >= 0.
-        assert tc.offset == 100
-        # Rotating path materialises a buffer whose shape matches new_offset
-        # (padding with zeros if needed).  It must not come back as None.
-        assert tc.keys is not None
-        assert tc.values is not None
-        # Dtype preserved through trim.
+        # Saturated layer vetoes the trim: whole stack returned unchanged.
+        assert tc is layer
+        assert tc.offset == 200
+        assert tc.keys.shape[-2] == 128
+        assert tc._idx == 128
+        assert tc.max_size == 128
+
+    def test_rotating_kv_cache_unrotated_still_trims(self):
+        """Non-saturated RotatingKVCache layers remain trimmable.
+
+        Sibling of the saturated case above: with ``offset < max_size``
+        the layer is trimmable, so trim reduces the offset and slices
+        the buffer down to the new offset.
+        """
+        import mlx.core as mx
+        from mlx_lm.models.cache import RotatingKVCache
+
+        from vllm_mlx.memory_cache import _trim_cache_offset
+
+        layer = RotatingKVCache(max_size=128, keep=0)
+        layer.keys = mx.ones((1, 4, 100, 8), dtype=mx.float32)
+        layer.values = mx.ones((1, 4, 100, 8), dtype=mx.float32)
+        layer.offset = 100
+        layer._idx = 100
+
+        tc = _trim_cache_offset([layer], 40)[0]
+
+        assert tc.offset == 60
+        assert tc.keys.shape[-2] == 60
+        assert tc.values.shape[-2] == 60
         assert tc.keys.dtype == mx.float32
-        # Type-specific attrs preserved.
-        assert hasattr(tc, "max_size")
         assert tc.max_size == 128
 
     def test_fetch_returns_sliced_cache_on_lcp_match(self):
@@ -1275,3 +1301,41 @@ class TestFailClosedPostcondition:
                 resident += extra.nbytes
 
         assert estimate_kv_cache_memory([ac]) == resident
+
+    def test_prompt_logits_are_added_to_an_entry_restored_without_them(self, tmp_path):
+        """Disk entries carry no logits, so the next cold prefill must add them."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache
+
+        tokens = [1, 2, 3]
+
+        def prompt_state():
+            layer = ArraysCache(1)
+            layer[0] = mx.ones((1, 4))
+            return [layer]
+
+        logits = {"last_logits": mx.ones((1, 8))}
+        saved = self._make_cache()
+        assert saved.commit_prepared(
+            saved.prepare_store(tokens, prompt_state(), logits)
+        )
+        logits_bytes = saved._current_memory
+        assert saved.save_to_disk(str(tmp_path))
+
+        restored = self._make_cache()
+        assert restored.load_from_disk(str(tmp_path)) == 1
+        assert restored.fetch_exact_auxiliary(tokens) is None
+
+        entry = restored.prepare_store(tokens, prompt_state(), logits)
+        assert restored.commit_prepared(entry)
+
+        auxiliary = restored.fetch_exact_auxiliary(tokens)
+        assert auxiliary is not None
+        assert auxiliary["last_logits"].tolist() == logits["last_logits"].tolist()
+        assert len(restored) == 1
+        assert restored._sorted_keys == [tuple(tokens)]
+        assert restored._current_memory == logits_bytes
+
+        # A later store without logits keeps the ones already there.
+        assert restored.store(tokens, prompt_state())
+        assert restored.fetch_exact_auxiliary(tokens) is not None

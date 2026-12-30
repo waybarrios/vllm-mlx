@@ -118,12 +118,12 @@ class TestQwen3Parser:
         assert reasoning is None
         assert content == output
 
-    def test_only_start_tag_no_reasoning(self, parser):
-        """Qwen3 requires both tags - missing end tag means no reasoning."""
+    def test_only_start_tag_is_unfinished_reasoning(self, parser):
+        """Output cut by the token limit inside the block is all reasoning."""
         output = "<think>Started thinking but never finished"
         reasoning, content = parser.extract_reasoning(output)
-        assert reasoning is None
-        assert content == output
+        assert reasoning == "Started thinking but never finished"
+        assert content is None
 
     def test_only_end_tag_implicit_mode(self, parser):
         """Qwen3 supports implicit mode - when <think> is in prompt, only </think> in output."""
@@ -668,13 +668,11 @@ class TestQwen3SpecificCases:
         assert reasoning == "some text"
         assert content == "more text"
 
-        # Only start tag - no </think> means model is still generating
-        # Qwen3 requires </think> to extract reasoning (treats as pure content until then)
+        # Only start tag - the output was cut before </think>, so it has no answer
         output2 = "<think>incomplete reasoning"
         reasoning, content = parser.extract_reasoning(output2)
-        # No </think> = no reasoning extraction, entire output is content
-        assert reasoning is None
-        assert content == output2
+        assert reasoning == "incomplete reasoning"
+        assert content is None
 
     def test_qwen3_empty_think_tags(self, parser):
         """Test empty think tags."""
@@ -1242,6 +1240,29 @@ class TestGemma4Parser:
         assert len(content_parts) == 0
 
 
+@pytest.mark.parametrize(
+    "name, tag",
+    [("qwen3", "<think>"), ("poolside_v1", "<think>"), ("mistral", "[THINK]")],
+)
+class TestUnclosedReasoningBlock:
+    """Complete output that opens a reasoning block and never closes it."""
+
+    def test_block_cut_by_the_token_limit_is_reasoning(self, name, tag):
+        parser = get_parser(name)()
+        assert parser.extract_reasoning(f"\n{tag}Private thought") == (
+            "Private thought",
+            None,
+        )
+
+    @pytest.mark.parametrize(
+        "answer", ["The answer is 4.", "Use the {tag} tag to open a block."]
+    )
+    def test_answer_outside_a_block_stays_content(self, name, tag, answer):
+        parser = get_parser(name)()
+        answer = answer.format(tag=tag)
+        assert parser.extract_reasoning(answer) == (None, answer)
+
+
 class TestGlm4Parser:
     """Tests for the GLM-4 reasoning parser."""
 
@@ -1409,13 +1430,12 @@ class TestGlm4Parser:
     def _chunk(output, size):
         """Split output into deltas of `size` chars.
 
-        <think> and the box tags are single special tokens in the GLM-4
-        tokenizers, so they stay whole; </think> is split like plain text.
+        Keep box tags whole and split both thinking tags like plain text.
         """
         deltas = []
-        pattern = r"(<think>|<\|begin_of_box\|>|<\|end_of_box\|>)"
+        pattern = r"(<\|begin_of_box\|>|<\|end_of_box\|>)"
         for segment in re.split(pattern, output):
-            if segment in ("<think>", "<|begin_of_box|>", "<|end_of_box|>"):
+            if segment in ("<|begin_of_box|>", "<|end_of_box|>"):
                 deltas.append(segment)
             else:
                 deltas.extend(
@@ -1487,16 +1507,11 @@ class TestGlm4Parser:
             parser.reset_state()
             assert self._stream(parser, deltas) == ("abc", "xyz"), deltas
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="GLM-4 pre_think fast path emits a partial <think> as content",
-    )
     def test_streaming_both_markers_split_with_trailing_text(self, parser):
         """Every split of <think> and </think> across deltas keeps all text bytes.
 
         The second delta completes <think>, carries reasoning and ends inside
-        </think>; the third completes </think> and carries content. qwen3 and
-        deepseek_r1 pass this; glm4 leaks the <think> prefix into content.
+        </think>; the third completes </think> and carries content.
         """
         output = "<think>abc</think>xyz"
         close_at = output.index("</think>")
@@ -1510,6 +1525,36 @@ class TestGlm4Parser:
                 parser.reset_state()
                 streamed = self._stream(parser, deltas)
                 assert streamed == ("abc", "xyz"), deltas
+
+    def test_streaming_partial_tag_is_literal_when_it_diverges(self, parser):
+        assert self._stream(parser, ["Use <thi", "s> or </th", "at>"]) == (
+            None,
+            "Use <this> or </that>",
+        )
+
+    @pytest.mark.parametrize("suffix", ["<", "<thi", "</thin"])
+    def test_streaming_partial_tag_at_end_stays_content(self, parser, suffix):
+        assert self._stream(parser, ["Literal " + suffix]) == (None, "Literal ")
+        final = parser.finalize_stream()
+        assert final is not None
+        assert final.content == suffix
+        assert final.reasoning is None
+        assert parser.finalize_stream() is None
+
+    @pytest.mark.parametrize("implicit_mode", [False, True])
+    def test_streaming_partial_close_stays_in_reasoning(self, parser, implicit_mode):
+        parser.reset_state(implicit_mode=implicit_mode)
+        opening = "" if implicit_mode else "<think>"
+        assert self._stream(parser, [opening + "plan</thi"]) == ("plan", None)
+        final = parser.finalize_stream()
+        assert final is not None
+        assert final.reasoning == "</thi"
+        assert final.content is None
+
+    def test_streaming_reset_discards_partial_tag(self, parser):
+        assert self._stream(parser, ["<thi"]) == (None, None)
+        parser.reset_state()
+        assert self._stream(parser, ["nk>answer"]) == (None, "nk>answer")
 
 
 class TestDuplicateThinkEndTag:

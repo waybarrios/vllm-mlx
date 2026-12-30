@@ -3,6 +3,8 @@
 
 import json
 
+import pytest
+
 from vllm_mlx.tool_parsers.gemma4_tool_parser import Gemma4ToolParser
 
 
@@ -492,3 +494,33 @@ class TestGemma4Registration:
         assert get_parser_stop_tokens(None, ["A"]) == ["A"]
         assert get_parser_stop_tokens(None, None) == []
         assert Gemma4ToolParser.supports_native_format() is False
+
+
+def _stream_tool_text(pieces):
+    parser = Gemma4ToolParser()
+    text, names, previous = "", [], ""
+    for piece in pieces:
+        current = previous + piece
+        result = parser.extract_tool_calls_streaming(previous, current, piece) or {}
+        text += result.get("content", "")
+        names += [call["function"]["name"] for call in result.get("tool_calls", [])]
+        previous = current
+    text += (parser.finalize_streaming(previous) or {}).get("content", "")
+    return text, names
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ("Hi <|tool_call>call:f{a:1}<tool_call|>", ("Hi ", ["f"])),
+        ("Use ```tool_code\nf(a=1)\n```", ("Use ", ["f"])),
+        ("tool_code = f(a=1)\nprint(tool_code)", ("", ["f"])),
+        ("<|tool_call>call:f(a=1)<tool_call|>", ("", ["f"])),
+        ("A ```tool_code block. Done", ("A ```tool_code block. Done", [])),
+        ("```py\nprint(1)\n``` call: me", ("```py\nprint(1)\n``` call: me", [])),
+    ],
+)
+def test_streaming_result_does_not_depend_on_the_chunks(output, expected):
+    for size in range(1, len(output) + 1):
+        pieces = [output[i : i + size] for i in range(0, len(output), size)]
+        assert _stream_tool_text(pieces) == expected

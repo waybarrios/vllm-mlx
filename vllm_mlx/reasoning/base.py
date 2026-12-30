@@ -46,6 +46,10 @@ class ReasoningParser(ABC):
         Output: reasoning="Let me solve this step by step...", content="The answer is 42."
     """
 
+    # Set by the server when the request can call tools, so that a parser can
+    # hand over calls the model wrote inside a thought.
+    recover_tool_calls: bool = False
+
     def __init__(self, tokenizer: Any | None = None):
         """
         Initialize parser with optional tokenizer.

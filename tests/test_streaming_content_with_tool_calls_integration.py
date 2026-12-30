@@ -381,6 +381,101 @@ class TestResponsesStream:
         assert "response.completed" in "".join(chunks)
 
 
+class TestAutoXmlParameters:
+    PREFIX = (
+        "<tool_call><function=search>"
+        "<parameter=zip>10001</parameter>"
+        "<parameter=exponent>1e5</parameter>"
+        '<parameter=options>{"limit": Infinity}</parameter>'
+    )
+    END_TAGS = "</function></tool_call>"
+    EXPECTED = {"zip": "10001", "exponent": "1e5", "options": '{"limit": Infinity}'}
+
+    @pytest.fixture
+    def request_with_tools(self):
+        from vllm_mlx.api.models import ChatCompletionRequest
+
+        return ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "search"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "zip": {"type": "string"},
+                                "exponent": {"type": "string"},
+                                "options": {"type": "object"},
+                            },
+                        },
+                    },
+                }
+            ],
+        )
+
+    @pytest.mark.parametrize("parser_name", [None, "auto", "mistral"])
+    def test_non_streaming_request_schema(
+        self, monkeypatch, request_with_tools, parser_name
+    ):
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", parser_name is not None)
+        monkeypatch.setattr(srv, "_tool_call_parser", parser_name)
+        monkeypatch.setattr(srv, "_tool_parser_instance", None)
+
+        _, calls = srv._parse_tool_calls_with_parser(
+            self.PREFIX + self.END_TAGS, request_with_tools, _engine()
+        )
+
+        assert len(calls) == 1
+        assert calls[0].function.name == "search"
+        assert json.loads(calls[0].function.arguments) == self.EXPECTED
+
+    @pytest.mark.parametrize("parser_name", [None, "auto"])
+    @pytest.mark.parametrize(
+        "closing_chunks",
+        [
+            pytest.param([END_TAGS], id="complete"),
+            pytest.param(
+                ["</fun", "ction></tool_", "call>"], id="end-of-stream-fallback"
+            ),
+        ],
+    )
+    @pytest.mark.anyio
+    async def test_streaming_request_schema(
+        self, monkeypatch, request_with_tools, parser_name, closing_chunks
+    ):
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", parser_name is not None)
+        monkeypatch.setattr(srv, "_tool_call_parser", parser_name)
+        monkeypatch.setattr(srv, "_reasoning_parser", None)
+        monkeypatch.setattr(srv, "_reasoning_parser_name", None)
+        request_with_tools.stream = True
+        engine = _engine(
+            *[_stream_output(chunk) for chunk in [self.PREFIX, *closing_chunks]],
+            _stream_output("", "stop"),
+        )
+
+        payloads = _data_payloads(
+            await _collect(
+                srv.stream_chat_completion(
+                    engine, request_with_tools.messages, request_with_tools
+                )
+            )
+        )
+        calls = [
+            call["function"]
+            for payload in payloads
+            for choice in payload.get("choices", [])
+            for call in choice["delta"].get("tool_calls") or []
+        ]
+        assert [call["name"] for call in calls if call.get("name")] == ["search"]
+        assert (
+            json.loads("".join(call.get("arguments") or "" for call in calls))
+            == self.EXPECTED
+        )
+
+
 class TestRealPoolsideParserParity:
     """Streaming must answer the same assistant text as non-streaming.
 

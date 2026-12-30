@@ -20,6 +20,7 @@ def restore_server_globals():
         "_engine",
         "_model_name",
         "_model_path",
+        "_model_is_mllm",
         "_default_model_key",
         "_default_max_tokens",
         "_default_timeout",

@@ -11,6 +11,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
+from typing import Any, cast
 
 import asyncio
 
@@ -49,7 +50,8 @@ class RerankAdapter(ABC):
             max_length: Truncation length (from the model's context window).
 
         Returns:
-            Dict with 'input_ids' and 'attention_mask' as numpy arrays.
+            Dict with 'input_ids', 'attention_mask', and, for BERT-family
+            tokenizers, 'token_type_ids' as numpy arrays.
         """
         ...
 
@@ -93,7 +95,7 @@ class SigmoidAdapter(RerankAdapter):
         self, tokenizer, query: str, document: str, max_length: int
     ) -> dict:
         """Tokenize as a sentence pair (query, document)."""
-        return tokenizer(
+        encoded: dict = tokenizer(
             query,
             document,
             padding=True,
@@ -101,6 +103,7 @@ class SigmoidAdapter(RerankAdapter):
             max_length=max_length,
             return_tensors="np",
         )
+        return encoded
 
     def extract_score(self, logits) -> float:
         """Extract the first logit as the relevance score."""
@@ -133,6 +136,17 @@ def get_adapter(model_name: str) -> RerankAdapter:
     return _ADAPTER_REGISTRY["default"]()
 
 
+def _pair_token_type_row(enc: dict[str, Any]) -> list[int] | None:
+    """One pair's token_type_ids as a list, or None when the tokenizer
+    omits them (RoBERTa/XLM-R families do)."""
+    raw = enc.get("token_type_ids")
+    if raw is None:
+        return None
+    row = raw[0]
+    row = row.tolist() if hasattr(row, "tolist") else list(row)
+    return row or None
+
+
 class RerankEngine:
     """
     Reranker engine for cross-encoder sequence classification models.
@@ -154,8 +168,8 @@ class RerankEngine:
         self.token_budget = token_budget
         self.max_concurrency = max_concurrency
         self._semaphore = asyncio.Semaphore(max_concurrency)
-        self._model = None
-        self._tokenizer = None
+        self._model: _MLXClassifierWrapper | None = None
+        self._tokenizer: Any | None = None
         self._adapter: RerankAdapter | None = None
 
     @property
@@ -191,7 +205,6 @@ class RerankEngine:
         """
         try:
             from huggingface_hub import snapshot_download
-            from safetensors import safe_open
 
             model_path = snapshot_download(model_name)
 
@@ -209,11 +222,11 @@ class RerankEngine:
             if not weight_files:
                 raise FileNotFoundError(f"No safetensors files found in {model_path}")
 
-            weights = {}
+            # mx.load preserves bfloat16 tensors, which numpy cannot
+            # represent (#880).
+            weights: dict[str, mx.array] = {}
             for wf in weight_files:
-                with safe_open(wf, framework="numpy") as f:
-                    for key in f.keys():
-                        weights[key] = mx.array(f.get_tensor(key))
+                weights.update(cast("dict[str, mx.array]", mx.load(wf)))
 
             # Build model based on architecture
             model_type = config.get("model_type", "")
@@ -249,6 +262,8 @@ class RerankEngine:
             in the same order as the input documents.
         """
         self._ensure_loaded()
+        assert self._model is not None
+        assert self._adapter is not None
 
         max_length = resolve_max_length(
             getattr(self._model, "config", None),
@@ -268,17 +283,19 @@ class RerankEngine:
             )
             pair_token_counts.append(seq_len)
 
-        # Build batches by token budget
+        # Build batches by token budget. Every pair in a batch is padded to the
+        # longest one, so a batch costs rows * longest, not the sum of lengths.
         batches = []
-        current_batch = []
-        current_tokens = 0
+        current_batch: list[tuple[int, dict[str, Any]]] = []
+        longest = 0
         for i, (enc, tok_count) in enumerate(zip(pair_encodings, pair_token_counts)):
-            if current_batch and current_tokens + tok_count > self.token_budget:
+            padded_tokens = (len(current_batch) + 1) * max(longest, tok_count)
+            if current_batch and padded_tokens > self.token_budget:
                 batches.append(current_batch)
                 current_batch = []
-                current_tokens = 0
+                longest = 0
             current_batch.append((i, enc))
-            current_tokens += tok_count
+            longest = max(longest, tok_count)
         if current_batch:
             batches.append(current_batch)
 
@@ -290,6 +307,8 @@ class RerankEngine:
                 idx, enc = batch[0]
                 input_ids = mx.array(enc["input_ids"])
                 attention_mask = mx.array(enc["attention_mask"])
+                type_row = _pair_token_type_row(enc)
+                token_type_ids = mx.array([type_row]) if type_row is not None else None
             else:
                 # Pad and stack multiple pairs
                 max_len = max(
@@ -320,8 +339,21 @@ class RerankEngine:
                     padded_mask.append(mask + [0] * pad_len)
                 input_ids = mx.array(padded_ids)
                 attention_mask = mx.array(padded_mask)
+                # Pad segment IDs alongside ids and mask. Encodings that omit
+                # them get zeros; if all do, pass None.
+                type_rows = [_pair_token_type_row(enc) for _, enc in batch]
+                token_type_ids = None
+                if any(row is not None for row in type_rows):
+                    filled_rows = [row or [] for row in type_rows]
+                    token_type_ids = mx.array(
+                        [row + [0] * (max_len - len(row)) for row in filled_rows]
+                    )
 
-            output = self._model(input_ids, attention_mask=attention_mask)
+            output = self._model(
+                input_ids,
+                attention_mask=attention_mask,
+                token_type_ids=token_type_ids,
+            )
             logits_list = output.logits.tolist()
 
             for j, (idx, _enc) in enumerate(batch):
@@ -366,7 +398,12 @@ class _MLXClassifierWrapper:
         """Return model parameters for mx.eval."""
         return self._params
 
-    def __call__(self, input_ids: mx.array, attention_mask: mx.array = None):
+    def __call__(
+        self,
+        input_ids: mx.array,
+        attention_mask: mx.array | None = None,
+        token_type_ids: mx.array | None = None,
+    ):
         """
         Forward pass through the classifier.
 
@@ -384,7 +421,11 @@ class _MLXClassifierWrapper:
         from vllm_mlx.rerank_forward import classifier_forward
 
         logits = classifier_forward(
-            input_ids, attention_mask, self.weights, self.config
+            input_ids,
+            attention_mask,
+            self.weights,
+            self.config,
+            token_type_ids=token_type_ids,
         )
         return _ClassifierOutput(logits=logits)
 

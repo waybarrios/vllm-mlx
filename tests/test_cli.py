@@ -1,3 +1,4 @@
+import json
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -109,6 +110,12 @@ def test_continuous_batching_forwards_prefill_step_size_to_scheduler_config(
     api = ModuleType("vllm_mlx.api")
     api_utils = ModuleType("vllm_mlx.api.utils")
     api_utils.is_mllm_model = lambda model: False
+    api_utils.MllmRouteUndetermined = RuntimeError
+    api_utils.resolve_mllm_route = (
+        lambda model_name, resolved_path=None, force_mllm=False: SimpleNamespace(
+            is_mllm=force_mllm, source="explicit" if force_mllm else "pattern"
+        )
+    )
 
     utils = ModuleType("vllm_mlx.utils")
     download = ModuleType("vllm_mlx.utils.download")
@@ -148,6 +155,7 @@ def test_serve_command_propagates_all_sampling_defaults(monkeypatch):
     from vllm_mlx import cli, server
     from vllm_mlx.utils import download
 
+    monkeypatch.setattr(server, "_max_request_tokens", server._max_request_tokens)
     loaded = {}
 
     monkeypatch.setattr(
@@ -240,6 +248,114 @@ def test_serve_parser_accepts_registered_step3p5_tool_parser():
     assert args.tool_call_parser == "step3p5"
 
 
+def test_serve_parser_accepts_eagle3_mllm_draft_kind():
+    """Eagle3 must be selectable as a distinct mlx-vlm draft algorithm."""
+    from vllm_mlx import cli
+
+    args = cli.create_parser().parse_args(
+        [
+            "serve",
+            "--model",
+            "local-test-model",
+            "--mllm-draft-kind",
+            "eagle3",
+            "--eagle3-draft-bits",
+            "4",
+        ]
+    )
+
+    assert args.mllm_draft_kind == "eagle3"
+    assert args.eagle3_draft_bits == 4
+
+
+def test_serve_command_rejects_eagle3_batching_before_download(monkeypatch, capsys):
+    """Eagle3 cannot reach model download when continuous batching is requested."""
+    import vllm_mlx
+    from vllm_mlx import cli
+    from vllm_mlx.utils import download
+
+    fake_server = ModuleType("vllm_mlx.server")
+    fake_server.RateLimiter = object
+    fake_server.app = object()
+    fake_server._metrics = SimpleNamespace(configure=lambda **kwargs: None)
+    fake_server.load_model = lambda *args, **kwargs: None
+    fake_server.load_model_registry = lambda *args, **kwargs: None
+    fake_registry = ModuleType("vllm_mlx.model_registry")
+    fake_registry.RegistryServeDefaults = object
+    monkeypatch.setitem(sys.modules, "vllm_mlx.server", fake_server)
+    monkeypatch.setitem(sys.modules, "vllm_mlx.model_registry", fake_registry)
+    monkeypatch.setattr(vllm_mlx, "server", fake_server, raising=False)
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+
+    monkeypatch.setattr(
+        download,
+        "ensure_model_downloaded",
+        lambda *args, **kwargs: pytest.fail("model download must not start"),
+    )
+
+    with pytest.raises(SystemExit):
+        cli.serve_command(
+            _serve_args(
+                mllm=True,
+                mllm_draft_model="eagle3-drafter",
+                mllm_draft_kind="eagle3",
+                continuous_batching=True,
+            )
+        )
+
+    assert (
+        "Eagle3 uses SimpleEngine and cannot use continuous batching"
+        in capsys.readouterr().out
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"mllm_draft_block_size": 1}, "Eagle3 draft block size must be at least 2"),
+        ({"max_kv_size": 256}, "Eagle3 cannot enforce --max-kv-size"),
+        (
+            {"eagle3_draft_bits": 4, "mllm_draft_model": None},
+            "--eagle3-draft-bits requires --mllm-draft-model",
+        ),
+    ],
+)
+def test_serve_command_rejects_eagle3_block_size_below_two_before_download(
+    monkeypatch, capsys, overrides, message
+):
+    """Invalid Eagle3 settings must fail before a model download begins."""
+    import vllm_mlx
+    from vllm_mlx import cli
+    from vllm_mlx.utils import download
+
+    fake_server = ModuleType("vllm_mlx.server")
+    fake_server.RateLimiter = object
+    fake_server.app = object()
+    fake_server._metrics = SimpleNamespace(configure=lambda **kwargs: None)
+    fake_server.load_model = lambda *args, **kwargs: None
+    fake_server.load_model_registry = lambda *args, **kwargs: None
+    fake_registry = ModuleType("vllm_mlx.model_registry")
+    fake_registry.RegistryServeDefaults = object
+    monkeypatch.setitem(sys.modules, "vllm_mlx.server", fake_server)
+    monkeypatch.setitem(sys.modules, "vllm_mlx.model_registry", fake_registry)
+    monkeypatch.setattr(vllm_mlx, "server", fake_server, raising=False)
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        download,
+        "ensure_model_downloaded",
+        lambda *args, **kwargs: pytest.fail("model download must not start"),
+    )
+
+    args = _serve_args(
+        mllm=True, mllm_draft_model="eagle3-drafter", mllm_draft_kind="eagle3"
+    )
+    vars(args).update(overrides)
+    with pytest.raises(SystemExit):
+        cli.serve_command(args)
+
+    assert message in capsys.readouterr().out
+
+
 def test_memory_budget_help_describes_scope_and_limitations(capsys):
     from vllm_mlx.cli import create_parser
 
@@ -264,6 +380,7 @@ def test_serve_command_rejects_memory_budget_outside_registry_mode(capsys):
 def test_serve_command_applies_memory_budget_override_end_to_end(tmp_path, monkeypatch):
     from vllm_mlx import cli, server
 
+    monkeypatch.setattr(server, "_max_request_tokens", server._max_request_tokens)
     config_path = tmp_path / "models.yaml"
     config_path.write_text("""
 manager:
@@ -289,3 +406,232 @@ models:
 
     assert server._model_manager is not None
     assert server._model_manager.memory_budget_bytes == int(6.5 * (1024**3))
+
+
+class TestServeCommandMllmRouting:
+    """Regression coverage for issue #748, bound at the real single-model
+    CLI call site (cli.serve_command), not just the lower-level detection
+    helper.
+
+    Before the fix, is_mllm_model() only inspected config.json for inputs
+    that were already local directories, so a bare HF repo id like
+    "mlx-community/Qwen3.8-27B-8bit" always fell through to
+    MLLM_PATTERNS substring matching (which has no "Qwen3.8" entry) and
+    silently loaded the text-only engine. serve_command now resolves the
+    model first (reusing ensure_model_downloaded's own result) and
+    decides routing from that resolved snapshot's config.json before
+    calling load_model().
+    """
+
+    @staticmethod
+    def _write_config(tmp_path, name, payload):
+        model_dir = tmp_path / name
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps(payload))
+        return model_dir
+
+    def test_cached_bare_repo_id_routes_via_config_not_pattern(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """(a) A cached bare repo ID whose name matches no MLLM_PATTERNS
+        entry, but whose resolved config.json declares vision_config,
+        must route to the MLLM engine — with the decision attributed to
+        config, not pattern matching."""
+        from vllm_mlx import cli, server
+        from vllm_mlx.utils import download
+
+        monkeypatch.setattr(server, "_max_request_tokens", server._max_request_tokens)
+        model_dir = self._write_config(
+            tmp_path,
+            "Qwen3.8-27B-8bit",
+            {"model_type": "qwen3_8", "vision_config": {"hidden_size": 1024}},
+        )
+        loaded = {}
+        monkeypatch.setattr(
+            download, "ensure_model_downloaded", lambda *a, **k: model_dir
+        )
+        monkeypatch.setattr(
+            server,
+            "load_model",
+            lambda *a, **k: loaded.update({"args": a, "kwargs": k}),
+        )
+        monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+
+        with caplog.at_level("INFO"):
+            cli.serve_command(_serve_args(model="mlx-community/Qwen3.8-27B-8bit"))
+
+        # Identity stays the repo id; the snapshot travels separately as the
+        # load path so name-keyed defaults never see the cache directory.
+        assert loaded["args"][0] == "mlx-community/Qwen3.8-27B-8bit"
+        assert loaded["kwargs"]["model_path"] == str(model_dir)
+        assert loaded["kwargs"]["force_mllm"] is True
+        assert "MLLM" in caplog.text
+        assert "source=config" in caplog.text
+
+    def test_uncached_metadata_failure_fails_closed(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """(b) Resolution succeeds (a snapshot directory exists) but its
+        config.json is unreadable/missing, and the repo id matches no
+        legacy pattern either. Must refuse to silently default to the
+        text-only engine — load_model must never be called."""
+        from vllm_mlx import cli, server
+        from vllm_mlx.utils import download
+
+        monkeypatch.setattr(server, "_max_request_tokens", server._max_request_tokens)
+        model_dir = tmp_path / "mystery-repo"
+        model_dir.mkdir()  # resolved, but no config.json inside
+        called = {}
+        monkeypatch.setattr(
+            download, "ensure_model_downloaded", lambda *a, **k: model_dir
+        )
+        monkeypatch.setattr(
+            server, "load_model", lambda *a, **k: called.setdefault("load_model", True)
+        )
+        monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+
+        with pytest.raises(SystemExit) as exc:
+            cli.serve_command(_serve_args(model="someorg/mystery-repo"))
+
+        assert exc.value.code == 1
+        assert "someorg/mystery-repo" in capsys.readouterr().out
+        assert "load_model" not in called
+
+    def test_ordinary_text_only_repo_routes_llm(self, tmp_path, monkeypatch, caplog):
+        """(c) An ordinary text-only repo, resolved config.json has no
+        VLM markers and the name matches no legacy pattern: routes to the
+        LLM engine, decision attributed to config."""
+        from vllm_mlx import cli, server
+        from vllm_mlx.utils import download
+
+        monkeypatch.setattr(server, "_max_request_tokens", server._max_request_tokens)
+        model_dir = self._write_config(
+            tmp_path,
+            "Qwen3.8-27B-8bit",
+            {"model_type": "qwen3_8", "architectures": ["Qwen3ForCausalLM"]},
+        )
+        loaded = {}
+        monkeypatch.setattr(
+            download, "ensure_model_downloaded", lambda *a, **k: model_dir
+        )
+        monkeypatch.setattr(
+            server,
+            "load_model",
+            lambda *a, **k: loaded.update({"args": a, "kwargs": k}),
+        )
+        monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+
+        with caplog.at_level("INFO"):
+            cli.serve_command(_serve_args(model="mlx-community/Qwen3.8-27B-8bit"))
+
+        assert loaded["kwargs"]["force_mllm"] is False
+        assert "LLM" in caplog.text
+        assert "source=config" in caplog.text
+
+    def test_explicit_mllm_flag_short_circuits_config(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """--mllm still forces the MLLM route, and is reported as
+        "explicit" rather than "config", even when a resolved config.json
+        disagrees."""
+        from vllm_mlx import cli, server
+        from vllm_mlx.utils import download
+
+        monkeypatch.setattr(server, "_max_request_tokens", server._max_request_tokens)
+        model_dir = self._write_config(
+            tmp_path,
+            "text-model",
+            {"architectures": ["Qwen3ForCausalLM"]},
+        )
+        loaded = {}
+        monkeypatch.setattr(
+            download, "ensure_model_downloaded", lambda *a, **k: model_dir
+        )
+        monkeypatch.setattr(
+            server,
+            "load_model",
+            lambda *a, **k: loaded.update({"args": a, "kwargs": k}),
+        )
+        monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+
+        with caplog.at_level("INFO"):
+            cli.serve_command(_serve_args(model="mlx-community/text-model", mllm=True))
+
+        assert loaded["kwargs"]["force_mllm"] is True
+        assert "source=explicit" in caplog.text
+
+    def test_snapshot_under_coder_path_keeps_thinking_default(
+        self, tmp_path, monkeypatch
+    ):
+        """#780 review: with continuous batching, a non-Coder Qwen3 repo whose
+        snapshot happens to live under a path containing "coder" must keep the
+        enable_thinking=True default it had before resolve-before-route.
+
+        Runs the real serve_command -> server.load_model -> BatchedEngine
+        chain; only the download and the tokenizer are stubbed.
+        """
+        from vllm_mlx import cli, server
+        from vllm_mlx.utils import download
+
+        snapshot = (
+            tmp_path
+            / "Users"
+            / "coder"
+            / ".cache"
+            / "huggingface"
+            / "hub"
+            / "models--mlx-community--Qwen3-8B-4bit"
+            / "snapshots"
+            / "abc123"
+        )
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text(
+            json.dumps({"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]})
+        )
+        monkeypatch.setattr(
+            download, "ensure_model_downloaded", lambda *a, **k: snapshot
+        )
+        monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+        # load_model mutates module globals; restore them after the test.
+        for name in (
+            "_engine",
+            "_model_manager",
+            "_model_name",
+            "_model_path",
+            "_model_is_mllm",
+            "_default_model_key",
+            "_default_max_tokens",
+            "_max_request_tokens",
+            "_force_mllm_model",
+            "_auto_unload_idle_seconds",
+            "_lazy_load_model",
+            "_residency_manager",
+            "_warm_prompts_path",
+            "_tool_parser_instance",
+        ):
+            monkeypatch.setattr(server, name, getattr(server, name))
+        monkeypatch.setattr(server, "_engine", None)
+        monkeypatch.setattr(server, "_residency_manager", None)
+
+        cli.serve_command(
+            _serve_args(
+                model="mlx-community/Qwen3-8B-4bit",
+                continuous_batching=True,
+                mllm_prefill_step_size=0,
+            )
+        )
+
+        engine = server._engine
+        seen = {}
+
+        class _Tokenizer:
+            def apply_chat_template(self, messages, **kwargs):
+                seen.update(kwargs)
+                return "prompt"
+
+        engine._tokenizer = _Tokenizer()
+        engine._apply_chat_template([{"role": "user", "content": "hi"}])
+
+        assert seen["enable_thinking"] is True
+        assert engine.model_name == "mlx-community/Qwen3-8B-4bit"
+        assert server._model_name == "mlx-community/Qwen3-8B-4bit"

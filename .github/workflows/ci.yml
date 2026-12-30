@@ -1,16 +1,40 @@
 name: CI
 
 on:
+  # Recheck dependency updates even if the last merge reused a PR result.
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
+# Supersede older runs only for the same PR. Keep main pushes independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      apple: ${{ steps.apple.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Decide whether Apple Silicon tests are needed
+        id: apple
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 -I scripts/ci_apple_silicon.py
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -23,10 +47,10 @@ jobs:
           pip install ruff black
 
       - name: Run ruff
-        run: ruff check vllm_mlx/ tests/ scripts/client_acceptance/ --select E,F,W --ignore E402,E501,E731,F811,F841
+        run: ruff check vllm_mlx/ tests/ scripts/client_acceptance/ scripts/retry_apple_silicon.py scripts/ci_apple_silicon.py --select E,F,W --ignore E402,E501,E731,F811,F841
 
       - name: Run black
-        run: black --check vllm_mlx/ tests/ scripts/client_acceptance/
+        run: black --check vllm_mlx/ tests/ scripts/client_acceptance/ scripts/retry_apple_silicon.py scripts/ci_apple_silicon.py
 
   type-check:
     runs-on: ubuntu-latest
@@ -68,6 +92,8 @@ jobs:
       - name: Run unit tests (no MLX required)
         run: |
           pytest \
+            tests/test_ci_apple_silicon.py \
+            tests/test_ci_retry.py \
             tests/test_client_acceptance_runner.py \
             tests/test_client_acceptance_clients.py \
             tests/test_client_acceptance_observe.py \
@@ -78,21 +104,29 @@ jobs:
             tests/test_streaming_json_encoder.py \
             tests/test_native_tool_format.py \
             tests/test_memory_cache.py \
+            tests/test_memory_cache_trim_failclosed.py \
             tests/test_prefix_cache.py \
+            tests/test_prefix_cache_trim_failclosed.py \
+            tests/test_scheduler_prompt_save_failclosed.py \
             tests/test_mllm_cache.py \
             tests/test_mllm_media_specprefill.py \
             tests/test_batched_engine_mllm_config.py \
             tests/test_audio.py \
             tests/test_api_models.py \
             tests/test_api_utils.py \
+            tests/test_video_audio_extraction.py \
             tests/test_request.py \
+            tests/test_batch_compat.py \
             tests/test_anthropic_models.py \
             tests/test_anthropic_adapter.py \
             tests/test_anthropic_adapter_images.py \
             tests/test_mllm_assistant_images.py \
             tests/test_mllm_message_ordering.py \
             tests/test_anthropic_adapter_canonicalization.py \
+            tests/test_mllm_stream_usage.py \
+            tests/test_constrained_cache.py \
             tests/test_dependency_floors.py \
+            tests/test_manual_script_imports.py \
             tests/test_ssd_cache_shutdown.py \
             tests/test_chat_template_safety.py \
             tests/test_simple_engine_thread_pinning.py \
@@ -102,6 +136,7 @@ jobs:
             tests/test_endpoint_model_policies.py \
             tests/test_truncation.py \
             tests/test_cli_arg_types.py \
+            tests/test_download.py \
             tests/test_gemma4_openai_format.py \
             tests/test_gemma4_streaming_edge.py \
             tests/test_gemma4_tool_parser.py \
@@ -118,6 +153,7 @@ jobs:
             tests/test_streaming_think_router.py \
             tests/test_streaming_tool_filter.py \
             tests/test_tool_call_promotion.py \
+            tests/test_text_model_quantization_mode.py \
             -v --tb=short \
             -k "not Integration and not InjectJson and not TestMLXMultimodalLMCache" \
             --cov=vllm_mlx \
@@ -156,7 +192,13 @@ jobs:
         run: |
           pytest \
             tests/test_mllm_steps_executed_stat.py \
+            tests/test_mllm_scheduler_stop_release.py \
             -v --tb=short
+
+      - name: Run hybrid boundary checkpoint regressions
+        # Keep MLX stubs isolated from the portable cache tests.
+        run: |
+          pytest tests/test_mllm_boundary_checkpoint.py -v --tb=short
 
   test-python-3-14:
     # Focused job for the CPython 3.14+ asyncio.shield() behavior change
@@ -181,122 +223,76 @@ jobs:
           pytest tests/test_engine_base.py -v --tb=short
 
   test-apple-silicon:
-    runs-on: macos-14
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.13"]
+    needs: [lint, test-matrix, test-python-3-14]
+    if: needs.lint.outputs.apple != 'docs' && needs.lint.outputs.apple != 'reused'
+    env:
+      PYTEST_ADDOPTS: --durations=10 --durations-min=1
+    # Keep all waiting PRs. Main and the alternate image have separate queues
+    # so a backlog on the first image cannot delay the fallback.
+    concurrency:
+      group: ci-apple-silicon-${{ github.event_name }}-${{ github.run_attempt == '2' && 'fallback' || 'primary' }}
+      queue: max
+    # On the second attempt try another standard ARM64 image. Run both
+    # Python versions on the same Mac so only one allocation is needed.
+    runs-on: ${{ github.run_attempt == '2' && 'macos-26' || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          persist-credentials: false
 
-      - name: Install project and dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,vision,harmony]"
+      # Record the temporary merge SHA in GitHub's job metadata. The workflow
+      # run's head_sha alone identifies only the PR branch.
+      - name: Verify PR ${{ github.event.number }} checkout ${{ github.sha }}
+        if: github.event_name == 'pull_request'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Verify Apple Silicon
-        run: |
-          python -c "import platform; assert platform.machine() == 'arm64', 'Not ARM64'"
-          python -c "import mlx.core as mx; print(f'MLX OK: {mx.default_device()}')"
-          python -m pip show mlx mlx-lm
+      - name: Set up uv for both Python versions
+        id: uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+          cache-suffix: mlx-py311-py313
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run MLX-dependent tests
-        run: |
-          pytest \
-            tests/test_platform.py \
-            tests/test_audio.py \
-            tests/test_llm.py \
-            tests/test_mllm.py \
-            tests/test_mllm_assistant_drafter.py \
-            tests/test_server.py \
-            tests/test_metrics.py \
-            tests/test_paged_cache.py \
-            tests/test_prefix_cache_untrimmable.py \
-            tests/test_scheduler_max_kv_size.py \
-            tests/test_qwen35_mtp_patch.py \
-            tests/test_batched_engine_mllm_config.py \
-            tests/test_mllm_continuous_batching.py \
-            tests/test_mllm_cache.py \
-            tests/test_mllm_sampling.py \
-            tests/test_mllm_assistant_images.py \
-            tests/test_mllm_steps_executed_stat.py \
-            tests/test_metrics.py \
-            tests/test_optimizations.py \
-            tests/test_batched_engine.py \
-            tests/test_simple_engine.py \
-            tests/test_simple_engine_prefix_trie_cache.py \
-            tests/test_text_model_dispatch.py \
-            tests/test_cli.py \
-            tests/test_model_registry.py \
-            tests/test_chat_template_kwargs.py \
-            tests/test_collect_eos_token_ids.py \
-            tests/test_batching.py \
-            tests/test_continuous_batching.py \
-            tests/test_memory_cache_mlx.py \
-            tests/test_mllm_ssd_spill.py \
-            tests/test_ssd_cache.py \
-            tests/test_ssd_shutdown_wiring.py \
-            tests/test_batch_reshuffle_metadata.py \
-            tests/test_lifecycle_cli.py \
-            tests/test_lifecycle_server.py \
-            tests/test_outlines_backend_admission.py \
-            tests/test_normalize_messages.py \
-            tests/test_responses_api.py \
-            tests/test_thinking_aware_processor.py \
-            tests/test_tool_choice_forced.py \
-            tests/test_tool_choice_none.py \
-            tests/test_harmony_render.py \
-            tests/test_embeddings.py \
-            tests/test_rerank.py \
-            -v --tb=short \
-            -m "not slow" \
-            -k "not Integration"
+      - name: Test Apple Silicon on Python 3.11
+        uses: ./.github/actions/test-apple-silicon
+        with:
+          python-version: "3.11"
 
-      - name: Run streaming text-with-tool-calls regression tests
-        run: |
-          # Kept out of the list above because that invocation filters with
-          # -k "not Integration", which would deselect the endpoint file by
-          # name and silently skip every regression in it.
-          pytest \
-            tests/test_streaming_content_with_tool_calls.py \
-            tests/test_streaming_content_with_tool_calls_integration.py \
-            -v --tb=short \
-            -m "not slow"
-
-      - name: Run EngineCore stream-affinity regression tests
-        run: |
-          # Fresh process so globals like mlx_lm.generate.generation_stream
-          # are not rebound by earlier tests (see issue #407).
-          pytest \
-            tests/test_batching_deterministic.py \
-            tests/test_batched_engine_owner_thread.py \
-            tests/test_engine_core_idle_polling.py \
-            tests/test_engine_core_stream_safety.py \
-            tests/test_engine_core_thread_streams.py \
-            -v --tb=short \
-            -m "not slow" \
-            -k "not Integration"
+      - name: Test Apple Silicon on Python 3.13
+        if: ${{ !cancelled() && steps.uv.outcome == 'success' }}
+        uses: ./.github/actions/test-apple-silicon
+        with:
+          python-version: "3.13"
 
   tests:
-    needs: [test-matrix, test-python-3-14, test-apple-silicon]
+    needs: [lint, test-matrix, test-python-3-14, test-apple-silicon]
     runs-on: ubuntu-latest
     if: always()
     steps:
       - name: Check test results
+        env:
+          LINT: ${{ needs.lint.result }}
+          UNIT: ${{ needs.test-matrix.result }}
+          PY314: ${{ needs.test-python-3-14.result }}
+          MAC: ${{ needs.test-apple-silicon.result }}
+          MODE: ${{ needs.lint.outputs.apple }}
         run: |
-          if [ "${{ needs.test-matrix.result }}" != "success" ]; then
-            echo "Unit tests failed"
+          echo "Lint $LINT, Linux $UNIT, Python 3.14 $PY314, Apple Silicon $MAC" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$LINT" != success || "$UNIT" != success || "$PY314" != success ]]; then
+            echo "::error::Linux prerequisites did not pass. Check lint and the Python test jobs."
             exit 1
           fi
-          if [ "${{ needs.test-python-3-14.result }}" != "success" ]; then
-            echo "Python 3.14 tests failed"
-            exit 1
+          if [[ "$MAC" == skipped && ( "$MODE" == docs || "$MODE" == reused ) ]]; then
+            echo "Apple Silicon decision: $MODE. See the lint summary." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          if [ "${{ needs.test-apple-silicon.result }}" != "success" ]; then
-            echo "Apple Silicon tests failed"
-            exit 1
-          fi
+          case "$MAC" in
+            success) exit 0 ;;
+            abandoned) echo "::error::GitHub did not assign a hosted Mac. Apple Silicon tests did not run." ;;
+            cancelled|skipped) echo "::error::Apple Silicon validation was $MAC. No passing result is available." ;;
+            *) echo "::error::Apple Silicon job returned ${MAC:-unknown}. Check its setup and test logs." ;;
+          esac
+          exit 1

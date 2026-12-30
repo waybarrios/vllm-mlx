@@ -244,6 +244,37 @@ async def test_prefix_trie_cache_reuses_prefix_without_system_message():
     )
 
 
+async def test_runtime_clear_prevents_reusing_a_cached_conversation():
+    from vllm_mlx.server import _clear_engine_runtime_caches
+
+    engine = _engine(prefix_trie_cache=True)
+    first = [{"role": "user", "content": "first"}]
+    follow_up = first + [
+        {"role": "assistant", "content": "X"},
+        {"role": "user", "content": "second"},
+    ]
+    try:
+        with (
+            patch("mlx_lm.models.cache.make_prompt_cache", return_value=[FakeCache()]),
+            patch("mlx_lm.stream_generate", side_effect=_responses([ord("X")])),
+        ):
+            await _collect(engine, first)
+            assert engine.get_stats()["prefix_trie_cache"]["entries"] == 1
+            cleared, result = await _clear_engine_runtime_caches(engine)
+            assert cleared
+            assert result == {"prefix_trie_cache": {"dropped_entries": 1}}
+            stats = engine.get_stats()["prefix_trie_cache"]
+            assert stats["entries"] == stats["lookups"] == 0
+
+            await _collect(engine, follow_up)
+            stats = engine.get_stats()["prefix_trie_cache"]
+            assert stats["misses"] == 1
+            assert stats["hits"] == 0
+            assert stats["entries"] == 1
+    finally:
+        await engine.stop()
+
+
 async def test_existing_exact_snapshot_hit_wins_before_prefix_trie_lookup():
     tokenizer = FakeTokenizer()
     engine = _engine(prefix_trie_cache=True)

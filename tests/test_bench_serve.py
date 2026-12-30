@@ -8,6 +8,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+import httpx
 import pytest
 
 from vllm_mlx.bench_serve import (
@@ -38,6 +39,7 @@ from vllm_mlx.bench_serve import (
     parse_metrics_text,
     parse_sse_line,
     parse_status_response,
+    run_bench_serve,
     run_bench_serve_workload,
     run_workload_case,
     stream_chat_completion,
@@ -596,6 +598,29 @@ class TestAutoDetectionParsing:
         assert result["cache_misses"] == 8
         assert result["tokens_saved"] == 1024
 
+    def test_parse_metrics_text_with_mlx_cache_gauges(self):
+        text = (
+            "vllm_mlx_cache_hits 42.0\n"
+            "vllm_mlx_cache_misses 8.0\n"
+            "vllm_mlx_cache_tokens_saved 1.234567e+06\n"
+        )
+        result = parse_metrics_text(text)
+        assert result["cache_hits"] == 42
+        assert result["cache_misses"] == 8
+        assert result["tokens_saved"] == 1234567
+
+    def test_parse_metrics_text_falls_back_per_counter(self):
+        text = (
+            "vllm_prefix_cache_hits_total 0\n"
+            "vllm_mlx_cache_hits 42.0\n"
+            "vllm_mlx_cache_misses 8.0\n"
+            'vllm_mlx_cache_tokens_saved{model="other"} 1024.0\n'
+        )
+        result = parse_metrics_text(text)
+        assert result["cache_hits"] == 0
+        assert result["cache_misses"] == 8
+        assert result["tokens_saved"] == 0
+
     def test_parse_metrics_empty(self):
         result = parse_metrics_text("")
         assert result["cache_hits"] == 0
@@ -806,7 +831,26 @@ class TestRequestMetrics:
         # Single token → no inter-token interval → TPOT = 0.0
         assert metrics["tpot_ms"] == pytest.approx(0.0)
 
-    def test_stream_chat_completion_timeout_cancels_request(self):
+    @pytest.mark.parametrize("legacy_timeout", [False, True])
+    def test_stream_chat_completion_timeout_cancels_request(
+        self, monkeypatch, legacy_timeout
+    ):
+        if legacy_timeout:
+            from types import SimpleNamespace
+
+            from vllm_mlx import bench_serve
+
+            monkeypatch.setattr(
+                bench_serve, "sys", SimpleNamespace(version_info=(3, 10))
+            )
+            monkeypatch.setattr(
+                bench_serve,
+                "asyncio",
+                SimpleNamespace(
+                    wait_for=asyncio.wait_for, TimeoutError=asyncio.TimeoutError
+                ),
+            )
+
         class SlowResponse:
             async def __aenter__(self):
                 return self
@@ -852,6 +896,75 @@ class TestRequestMetrics:
         assert client.cancel_urls == [
             "http://server/v1/requests/chatcmpl-timeout/cancel"
         ]
+
+    @pytest.mark.parametrize("legacy_timeout", [False, True])
+    def test_stream_chat_completion_parent_cancellation_closes_stream(
+        self, monkeypatch, legacy_timeout
+    ):
+        from types import SimpleNamespace
+
+        from vllm_mlx import bench_serve
+
+        if legacy_timeout:
+            monkeypatch.setattr(
+                bench_serve, "sys", SimpleNamespace(version_info=(3, 10))
+            )
+            monkeypatch.setattr(
+                bench_serve,
+                "asyncio",
+                SimpleNamespace(
+                    wait_for=asyncio.wait_for, TimeoutError=asyncio.TimeoutError
+                ),
+            )
+
+        async def run():
+            started = asyncio.Event()
+            closed = asyncio.Event()
+
+            class Response:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    closed.set()
+
+                def raise_for_status(self):
+                    pass
+
+                async def aiter_lines(self):
+                    yield 'data: {"id":"chatcmpl-cancel","choices":[{"delta":{"content":"A"},"finish_reason":null}]}'
+                    started.set()
+                    await asyncio.Event().wait()
+
+            class Client:
+                def stream(self, *args, **kwargs):
+                    return Response()
+
+                async def post(self, *args, **kwargs):
+                    pytest.fail("parent cancellation must not become a timeout")
+
+            task = asyncio.create_task(
+                stream_chat_completion(
+                    client=Client(),
+                    base_url="http://server",
+                    messages=[{"role": "user", "content": "slow"}],
+                    model="test-model",
+                    timeout_s=0.01,
+                )
+            )
+            started_waiter = asyncio.create_task(started.wait())
+            done, _ = await asyncio.wait(
+                {task, started_waiter}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done:
+                started_waiter.cancel()
+                await task
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert closed.is_set()
+
+        asyncio.run(run())
 
 
 # ---------------------------------------------------------------------------
@@ -1291,6 +1404,110 @@ class TestWorkloadRunner:
         assert record["metrics"]["tokens_saved"] == 40
         assert record["metrics"]["metal"]["metal_active_gb"] == pytest.approx(42.0)
         assert record["metrics"]["metal"]["cache_type"] == "paged"
+
+    @pytest.mark.parametrize("runner", ["workload", "sweep"])
+    @pytest.mark.parametrize(
+        "before, after, expected",
+        [
+            ((42, 8, 1024), (45, 9, 1100), (3, 1, 76)),
+            # A failed scrape has no counters to compare with.
+            ((42, 8, 1024), None, (0, 0, 0)),
+            (None, (42, 8, 1024), (0, 0, 0)),
+            # Hits or misses alone would report a 0% or 100% hit rate.
+            ((None, 8, 1024), (42, 9, 1100), (0, 0, 76)),
+            ((42, 8, 1024), (45, None, 1100), (0, 0, 76)),
+            ((42, 8, 1024), (45, 9, None), (3, 1, 0)),
+            # A counter that goes backwards means another engine or a reset.
+            ((42, 8, 1024), (2, 9, 1100), (0, 0, 0)),
+        ],
+    )
+    def test_cache_deltas_need_comparable_scrapes(
+        self, monkeypatch, runner, before, after, expected
+    ):
+        scrapes = iter([before, after])
+        names = ("hits", "misses", "tokens_saved")
+
+        def handle(request):
+            if request.url.path != "/metrics":
+                return httpx.Response(200, json={})
+            counts = next(scrapes)
+            if counts is None:
+                return httpx.Response(503)
+            lines = [
+                f"vllm_mlx_cache_{name} {float(count)}\n"
+                for name, count in zip(names, counts)
+                if count is not None
+            ]
+            return httpx.Response(200, text="".join(lines))
+
+        completion = {
+            "ttft_ms": 1.0,
+            "tpot_ms": 1.0,
+            "e2e_latency_ms": 1.0,
+            "gen_tps": 1.0,
+            "prompt_tps": 1.0,
+            "prompt_tokens": 1,
+            "completion_tokens": 1,
+            "finish_reason": "stop",
+            "content": "ok",
+        }
+
+        async def fake_stream_chat_completion(**kwargs):
+            return completion
+
+        async def fake_run_concurrent_requests(**kwargs):
+            return [completion]
+
+        monkeypatch.setattr(
+            "vllm_mlx.bench_serve.stream_chat_completion", fake_stream_chat_completion
+        )
+        monkeypatch.setattr(
+            "vllm_mlx.bench_serve.run_concurrent_requests",
+            fake_run_concurrent_requests,
+        )
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+        if runner == "workload":
+            record = asyncio.run(
+                run_workload_case(
+                    client,
+                    "http://server",
+                    workload=Workload(name="w", description="", defaults={}, cases=[]),
+                    case=WorkloadCase(
+                        case_id="c", messages=[{"role": "user", "content": "A"}]
+                    ),
+                    model="test-model",
+                    runtime={},
+                    hardware={},
+                    run_id="run",
+                    timestamp="2026-04-23T00:00:00+00:00",
+                )
+            )
+            metrics = record["metrics"]
+        else:
+            monkeypatch.setattr(
+                "vllm_mlx.bench_serve.httpx.AsyncClient", lambda **kwargs: client
+            )
+            (result,) = asyncio.run(
+                run_bench_serve(
+                    url="http://server",
+                    model="test-model",
+                    prompt_sets=["short"],
+                    concurrencies=[1],
+                    repetitions=1,
+                    warmup=0,
+                    skip_preflight_token_count=True,
+                )
+            )
+            metrics = vars(result)
+            events = expected[0] + expected[1]
+            assert result.cache_hit_rate == (expected[0] / events if events else 0.0)
+
+        assert (
+            metrics["cache_hits"],
+            metrics["cache_misses"],
+            metrics["tokens_saved"],
+        ) == expected
 
     def test_run_bench_serve_workload_repeats_each_case(self, tmp_path, monkeypatch):
         workload_file = tmp_path / "workload.json"

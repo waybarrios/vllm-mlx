@@ -57,6 +57,20 @@ assistant drafters currently require `--mllm-draft-kind mtp`. `/v1/status`
 shows the configured model and default after startup. In continuous-batching
 mode, it also adds runtime acceptance counters as requests run.
 
+Eagle3 is a SimpleEngine-only draft implementation. It cannot be combined
+with `--continuous-batching` or its paged batching caches. It is also not
+supported in model registry mode or with lifecycle residency. If these options
+are combined, startup fails with:
+
+```
+Error: Eagle3 uses SimpleEngine and cannot use continuous batching
+```
+
+Use the SimpleEngine command in the multimodal guide instead. Do not infer
+runtime support from successful model construction alone. Startup checks the
+Eagle3 checkpoint identity and target capabilities, including the rollback
+API, capture layers, layer bounds, and compatible hidden and vocabulary sizes.
+
 Injected Qwen3.5 and Qwen3.6 MTP checkpoints use the established post-norm
 backbone state by default. A checkpoint qualified for pre-norm input can opt in
 by setting `mtp_hidden_state_mode` to `pre_norm` in its `text_config`. Leave the
@@ -148,6 +162,16 @@ vllm-mlx serve model --continuous-batching --cache-memory-percent 0.10
 | `--cache-memory-mb` | Set explicit limit in MB |
 | `--cache-memory-percent` | Fraction of available RAM (default: 0.20) |
 | `--no-memory-aware-cache` | Use legacy entry-count based cache |
+
+Each memory-aware prefix cache sets its own limit once, when the engine
+initializes. By default it uses 20% of available RAM, with a minimum of
+100 MiB. Set `--cache-memory-percent` to change the fraction. If the engine
+cannot read available RAM, it applies the fraction to 8 GiB instead.
+An explicit `--cache-memory-mb` overrides the percentage.
+
+The limit stays fixed as available RAM changes. Each resident engine has a
+separate budget, so the registry startup report shows the percentage policy
+before the engines compute their individual limits.
 
 ## Prefix Cache
 
