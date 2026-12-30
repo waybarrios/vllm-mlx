@@ -12,6 +12,7 @@ when a whole tool-call block arrives at once.
 """
 
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -105,6 +106,33 @@ def both_in_one_delta(monkeypatch):
         raising=False,
     )
     return parser
+
+
+def _engine_for_deltas(deltas):
+    """Engine whose stream_chat yields real GenerationOutputs for ``deltas``."""
+    from vllm_mlx.engine.base import GenerationOutput
+
+    async def stream_chat(**kwargs):
+        text = ""
+        for delta in deltas:
+            text += delta
+            yield GenerationOutput(
+                text=text,
+                new_text=delta,
+                finished=False,
+                finish_reason=None,
+                prompt_tokens=7,
+                completion_tokens=1,
+            )
+        yield GenerationOutput(
+            text=text, prompt_tokens=7, completion_tokens=len(deltas)
+        )
+
+    return SimpleNamespace(
+        model_name="test-model",
+        preserve_native_tool_format=False,
+        stream_chat=stream_chat,
+    )
 
 
 async def _collect(generator):
@@ -597,31 +625,6 @@ class TestRealPoolsideParserParity:
             srv, "_reasoning_parser_name", "poolside_v1" if reasoning else None
         )
 
-    def _engine_for_deltas(self, deltas):
-        from vllm_mlx.engine.base import GenerationOutput
-
-        async def stream_chat(**kwargs):
-            text = ""
-            for delta in deltas:
-                text += delta
-                yield GenerationOutput(
-                    text=text,
-                    new_text=delta,
-                    finished=False,
-                    finish_reason=None,
-                    prompt_tokens=7,
-                    completion_tokens=1,
-                )
-            yield GenerationOutput(
-                text=text, prompt_tokens=7, completion_tokens=len(deltas)
-            )
-
-        return SimpleNamespace(
-            model_name="test-model",
-            preserve_native_tool_format=False,
-            stream_chat=stream_chat,
-        )
-
     @pytest.mark.parametrize("reasoning", [False, True])
     @pytest.mark.parametrize("separator", [" ", "\n\n", "\n    "])
     @pytest.mark.anyio
@@ -633,7 +636,7 @@ class TestRealPoolsideParserParity:
         self._configure_parsers(monkeypatch, reasoning)
         call = self.OUTPUT.removeprefix("Before").removesuffix("After")
         prefix = "<think>Plan</think>" if reasoning else ""
-        engine = self._engine_for_deltas([prefix + "Hello", separator + "world" + call])
+        engine = _engine_for_deltas([prefix + "Hello", separator + "world" + call])
         request = ChatCompletionRequest(
             model="test-model",
             messages=[{"role": "user", "content": "write it"}],
@@ -681,7 +684,7 @@ class TestRealPoolsideParserParity:
         }[chunking]
         if reasoning:
             chunks_in[0] = "<think>Plan</think>" + chunks_in[0]
-        engine = self._engine_for_deltas(chunks_in)
+        engine = _engine_for_deltas(chunks_in)
         request = ChatCompletionRequest(
             model="test-model",
             messages=[{"role": "user", "content": "write it"}],
@@ -736,3 +739,415 @@ class TestRealPoolsideParserParity:
                 )
                 == "Plan"
             )
+
+
+class TestRealMuseGlimmerParsers:
+    """Muse Glimmer's ATEM framing must never reach streamed content.
+
+    The tool-call marker is plain text spread over several tokens, so it arrives
+    split; the channel header ahead of it is split too.
+    """
+
+    ANSWER = [
+        " to=self",
+        "<|message|>",
+        "Greet",
+        ".",
+        "<|eom|>",
+        "<|start|>",
+        "assistant",
+        " to",
+        "=user",
+        "<|message|>",
+        "Hel",
+        "lo",
+    ]
+    CALL = [
+        " to=self",
+        "<|message|>",
+        "Look it up.",
+        "<|eom|>",
+        "<|start|>",
+        "assistant",
+        " to=get",
+        "_weather",
+        "<|message|>",
+        "<atem:",
+        "function",
+        '_calls>\n<atem:invoke name="get_weather">\n<atem:parameter name="city">',
+        "Paris</atem:parameter>\n</atem:invoke>\n</atem:",
+        "function_calls>",
+    ]
+    REQUEST_TOOLS = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+
+    def _configure_muse_glimmer(self, monkeypatch):
+        from vllm_mlx.reasoning import get_parser
+        from vllm_mlx.tool_parsers import ToolParserManager
+
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(srv, "_tool_call_parser", "muse_glimmer")
+        monkeypatch.setattr(
+            srv,
+            "_tool_parser_instance",
+            ToolParserManager.get_tool_parser("muse_glimmer")(),
+        )
+        monkeypatch.setattr(srv, "_reasoning_parser", get_parser("muse_glimmer")())
+        monkeypatch.setattr(srv, "_reasoning_parser_name", "muse_glimmer")
+
+    def _request(self):
+        from vllm_mlx.api.models import ChatCompletionRequest
+
+        return ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "weather?"}],
+            stream=True,
+            tools=self.REQUEST_TOOLS,
+        )
+
+    async def _stream(self, monkeypatch, deltas):
+        self._configure_muse_glimmer(monkeypatch)
+        engine = _engine_for_deltas(deltas)
+        request = self._request()
+        payloads = _data_payloads(
+            await _collect(
+                srv.stream_chat_completion(engine, request.messages, request)
+            )
+        )
+        return [p["choices"][0]["delta"] for p in payloads if p.get("choices")]
+
+    async def _stream_channels(self, monkeypatch, endpoint, deltas):
+        if endpoint == "chat":
+            payloads = await self._stream(monkeypatch, deltas)
+            return (
+                "".join(p.get("reasoning_content") or "" for p in payloads),
+                "".join(p.get("content") or "" for p in payloads),
+                [call for p in payloads for call in p.get("tool_calls") or []],
+            )
+
+        self._configure_muse_glimmer(monkeypatch)
+        engine = _engine_for_deltas(deltas)
+        request = self._request()
+        if endpoint == "anthropic":
+            prepared = SimpleNamespace(
+                messages=request.messages, tools=None, chat_kwargs={}
+            )
+            anthropic = SimpleNamespace(model="test-model", max_tokens=64, stream=True)
+            payloads = _data_payloads(
+                await _collect(
+                    srv._stream_anthropic_messages(engine, request, anthropic, prepared)
+                )
+            )
+            return (
+                "".join(
+                    p["delta"]["thinking"]
+                    for p in payloads
+                    if p.get("delta", {}).get("type") == "thinking_delta"
+                ),
+                "".join(
+                    p["delta"]["text"]
+                    for p in payloads
+                    if p.get("delta", {}).get("type") == "text_delta"
+                ),
+                [
+                    p
+                    for p in payloads
+                    if p.get("content_block", {}).get("type") == "tool_use"
+                ],
+            )
+
+        from vllm_mlx.api.responses_models import ResponsesRequest
+
+        monkeypatch.setattr(
+            srv,
+            "_prepare_streaming_responses_request",
+            lambda req: (engine, request, request.messages, {}),
+        )
+        payloads = _data_payloads(
+            await _collect(
+                srv._stream_responses_request(
+                    ResponsesRequest(
+                        model="test-model", input="weather?", stream=True, store=False
+                    )
+                )
+            )
+        )
+        return (
+            "".join(
+                p["delta"]
+                for p in payloads
+                if p["type"] == "response.reasoning_text.delta"
+            ),
+            "".join(
+                p["delta"]
+                for p in payloads
+                if p["type"] == "response.output_text.delta"
+            ),
+            [p for p in payloads if p.get("item", {}).get("type") == "function_call"],
+        )
+
+    @pytest.mark.parametrize("endpoint", ["chat", "responses", "anthropic"])
+    @pytest.mark.anyio
+    async def test_reasoning_channel_with_leading_space(self, monkeypatch, endpoint):
+        reasoning, content, calls = await self._stream_channels(
+            monkeypatch,
+            endpoint,
+            [
+                "to=self<|message|>",
+                " Check the weather.",
+                "<|eom|>",
+                "assistant to=user<|message|>Hello",
+            ],
+        )
+        assert reasoning.strip() == "Check the weather."
+        assert content == "Hello"
+        assert calls == []
+
+    @pytest.mark.parametrize("endpoint", ["chat", "responses", "anthropic"])
+    @pytest.mark.parametrize("example", ["Example: ", "Example "])
+    @pytest.mark.anyio
+    async def test_user_channel_call_example_is_text(
+        self, monkeypatch, endpoint, example
+    ):
+        block = '<atem:function_calls><atem:invoke name="get_weather"></atem:invoke></atem:function_calls>'
+        reasoning, content, calls = await self._stream_channels(
+            monkeypatch,
+            endpoint,
+            [
+                "to=self<|message|>Plan.<|eom|>",
+                "assistant to=user<|message|>",
+                example + block,
+            ],
+        )
+        assert calls == []
+        assert reasoning == "Plan."
+        assert content == example + block
+
+    @pytest.mark.parametrize("size", [1, 3, 100])
+    @pytest.mark.parametrize("endpoint", ["chat", "responses", "anthropic"])
+    @pytest.mark.parametrize(
+        "output, expected",
+        [
+            (
+                " to=self<|message|>Example\nCALL<|eom|><|start|>assistant"
+                " to=user<|message|>No call needed.",
+                "No call needed.",
+            ),
+            (
+                " to=self<|message|>Look it up.<|eom|><|start|>assistant"
+                " to=get_weather<|message|>",
+                "",
+            ),
+            (
+                " to=self<|message|>Look it up.<|eom|><|start|>assistant"
+                " to=user_lookup<|message|>",
+                "",
+            ),
+            (
+                " to=self<|message|>Look it up.<|eom|><|start|>assistant"
+                " to=userLookup<|message|>",
+                "",
+            ),
+        ],
+        ids=[
+            "example-in-a-thought",
+            "cut-after-the-tool-header",
+            "cut-after-a-user-tool",
+            "cut-after-a-camel-case-tool",
+        ],
+    )
+    @pytest.mark.anyio
+    async def test_only_the_reply_is_visible(
+        self, monkeypatch, endpoint, size, output, expected
+    ):
+        call = (
+            '<atem:function_calls><atem:invoke name="get_weather">'
+            '<atem:parameter name="city">Paris</atem:parameter>'
+            "</atem:invoke></atem:function_calls>"
+        )
+        tokens = re.findall(
+            r"<\|\w+\|>|\s*\w+|\s*[^\w\s]", output.replace("CALL", call)
+        )
+        chunks = ["".join(tokens[i : i + size]) for i in range(0, len(tokens), size)]
+        _, content, calls = await self._stream_channels(monkeypatch, endpoint, chunks)
+
+        assert (content, calls) == (expected, [])
+
+    @pytest.mark.parametrize("cleaned", [False, True])
+    @pytest.mark.parametrize("before", ["Example: ", "Example ", "Example", "- "])
+    def test_complete_user_channel_call_example_is_text(
+        self, monkeypatch, before, cleaned
+    ):
+        from vllm_mlx.api.utils import clean_output_text
+
+        self._configure_muse_glimmer(monkeypatch)
+        reply = (
+            before
+            + '<atem:function_calls><atem:invoke name="get_weather"></atem:invoke></atem:function_calls>'
+        )
+        output = "to=user<|message|>" + reply
+        if cleaned:
+            # Engines return a complete output without its special tokens.
+            output = clean_output_text(output)
+        reasoning, content, calls = srv._extract_reasoning_and_tool_calls(
+            output, self._request()
+        )
+        assert reasoning is None
+        assert not calls
+        assert content == reply
+
+    @pytest.mark.parametrize("cleaned", [False, True])
+    @pytest.mark.parametrize("space", ["", "\n"])
+    @pytest.mark.parametrize("separator", [" ", "\n "])
+    @pytest.mark.parametrize("name", ["userLookup", "user_lookup", "selfCheck"])
+    def test_complete_call_to_a_tool_named_like_a_channel(
+        self, monkeypatch, name, separator, space, cleaned
+    ):
+        from vllm_mlx.api.models import ChatCompletionRequest
+        from vllm_mlx.api.utils import clean_output_text
+
+        self._configure_muse_glimmer(monkeypatch)
+        output = (
+            f"to={name}<|message|>{space}<atem:function_calls>"
+            f'<atem:invoke{separator}name="{name}"></atem:invoke>'
+            "</atem:function_calls>"
+        )
+        if cleaned:
+            output = clean_output_text(output)
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "look"}],
+            tools=[{"type": "function", "function": {"name": name}}],
+        )
+
+        reasoning, content, calls = srv._extract_reasoning_and_tool_calls(
+            output, request
+        )
+
+        assert not reasoning
+        assert not content
+        assert [call.function.name for call in calls] == [name]
+
+    @pytest.mark.parametrize("reply", [".gitignore", "-1", "main.c", "Lookup"])
+    def test_complete_one_word_reply_is_kept(self, monkeypatch, reply):
+        from vllm_mlx.api.utils import clean_output_text
+
+        self._configure_muse_glimmer(monkeypatch)
+        output = clean_output_text(
+            "to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>"
+            + reply
+        )
+
+        _, content, calls = srv._extract_reasoning_and_tool_calls(
+            output, self._request()
+        )
+
+        assert (content, calls) == (reply, None)
+
+    @pytest.mark.anyio
+    async def test_responses_stream_rejects_reserved_tool_before_sse(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from vllm_mlx.api.responses_models import ResponsesRequest
+
+        self._configure_muse_glimmer(monkeypatch)
+        request = ResponsesRequest(
+            model="test-model",
+            input="weather?",
+            stream=True,
+            tools=[{"type": "function", "name": "self"}],
+        )
+        with pytest.raises(HTTPException, match="reserved") as exc:
+            await srv.create_response(request, None)
+        assert exc.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            {"type": "web_search", "name": "self"},
+            {"type": "function", "name": ["self"]},
+        ],
+    )
+    def test_reserved_tool_validation_skips_other_names(self, monkeypatch, tool):
+        self._configure_muse_glimmer(monkeypatch)
+        srv._validate_muse_glimmer_tool_names([tool])
+
+    @pytest.mark.anyio
+    async def test_answer_channel(self, monkeypatch):
+        deltas = await self._stream(monkeypatch, self.ANSWER)
+        assert "".join(d.get("content") or "" for d in deltas) == "Hello"
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == "Greet."
+
+    @pytest.mark.anyio
+    async def test_tool_channel(self, monkeypatch):
+        deltas = await self._stream(monkeypatch, self.CALL)
+        assert "".join(d.get("content") or "" for d in deltas) == ""
+        assert (
+            "".join(d.get("reasoning_content") or "" for d in deltas) == "Look it up."
+        )
+        calls = [call for d in deltas for call in (d.get("tool_calls") or [])]
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
+
+    # A self-prefixed tool recipient split across deltas: the ``to=self``
+    # prefix must stay ambiguous until ``_check`` rules out reasoning.
+    SELF_CHECK_CALL = [
+        " to=self",
+        "<|message|>",
+        "Check",
+        ".",
+        "<|eom|>",
+        "<|start|>",
+        "assistant",
+        " to=self_",
+        "check",
+        "<|message|>",
+        "<atem:",
+        "function_calls>",
+        '<atem:invoke name="self_check">',
+        '<atem:parameter name="x">1</atem:parameter>',
+        "</atem:invoke>",
+        "</atem:function_calls>",
+    ]
+
+    @pytest.mark.anyio
+    async def test_self_prefixed_tool_recipient_split_deltas(self, monkeypatch):
+        deltas = await self._stream(monkeypatch, self.SELF_CHECK_CALL)
+        assert "".join(d.get("content") or "" for d in deltas) == ""
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == "Check."
+        calls = [call for d in deltas for call in (d.get("tool_calls") or [])]
+        assert [(c["function"]["name"], c["function"]["arguments"]) for c in calls] == [
+            ("self_check", '{"x": 1}')
+        ]
+
+    # Call markup quoted in reasoning prose must not become a call: with
+    # TOOL_MARKUP_IN_REASONING=False the server never redirects reasoning
+    # into the tool stream, so the example stays reasoning.
+    CALL_EXAMPLE_IN_REASONING = [
+        "to=selfI could call <atem:function_calls>",
+        '<atem:invoke name="get_weather">',
+        '<atem:parameter name="city">Paris</atem:parameter>',
+        "</atem:invoke></atem:function_calls>, but no call is needed.<|eom|>",
+        "assistant to=userNo action needed.",
+    ]
+
+    @pytest.mark.anyio
+    async def test_tool_example_in_reasoning_never_becomes_a_call(self, monkeypatch):
+        deltas = await self._stream(monkeypatch, self.CALL_EXAMPLE_IN_REASONING)
+        reasoning = "".join(d.get("reasoning_content") or "" for d in deltas)
+        assert "I could call" in reasoning
+        assert '<atem:invoke name="get_weather">' in reasoning
+        calls = [call for d in deltas for call in (d.get("tool_calls") or [])]
+        assert calls == []
+        assert "".join(d.get("content") or "" for d in deltas) == "No action needed."
