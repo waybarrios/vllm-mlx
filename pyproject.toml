@@ -66,7 +66,7 @@ dependencies = [
     # MCP (Model Context Protocol) support
     "mcp>=1.0.0",
     # JSON Schema validation for structured output
-    "jsonschema>=4.0.0",
+    "jsonschema>=4.18.0",
     # Constrained decoding (grammar-guided generation for response_format)
     "lm-format-enforcer>=0.10.9",
     "llguidance>=1.7.6",

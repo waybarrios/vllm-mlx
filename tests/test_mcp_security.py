@@ -21,9 +21,43 @@ from vllm_mlx.mcp.security import (
     ToolSandbox,
     ToolExecutionAudit,
 )
-from vllm_mlx.mcp.types import MCPConfig, MCPServerConfig, MCPTransport
-from vllm_mlx.mcp.executor import ToolExecutor
+from vllm_mlx.mcp.types import MCPConfig, MCPServerConfig, MCPTool, MCPTransport
+from vllm_mlx.mcp.executor import (
+    ToolArgumentValidationError,
+    ToolExecutor,
+    validate_tool_arguments,
+)
 from vllm_mlx.mcp.manager import MCPClientManager
+
+
+def test_tool_argument_validation_accepts_in_document_references():
+    tool = MCPTool(
+        server_name="test",
+        name="example",
+        description="",
+        input_schema={
+            "$defs": {"payload": {"type": "object", "required": ["name"]}},
+            "$ref": "#/$defs/payload",
+        },
+    )
+    validate_tool_arguments(tool, {"name": "value"})
+    with pytest.raises(ToolArgumentValidationError, match="name"):
+        validate_tool_arguments(tool, {})
+
+
+def test_tool_argument_validation_reports_unresolvable_references(monkeypatch):
+    def unexpected_retrieval(*args, **kwargs):
+        pytest.fail("Tool validation attempted external schema retrieval")
+
+    monkeypatch.setattr("urllib.request.urlopen", unexpected_retrieval)
+    tool = MCPTool(
+        server_name="test",
+        name="example",
+        description="",
+        input_schema={"$ref": "https://example.invalid/schema"},
+    )
+    with pytest.raises(ToolArgumentValidationError, match="local schema"):
+        validate_tool_arguments(tool, {})
 
 
 @pytest.mark.anyio

@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import jsonschema
 from jsonschema import ValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from .manager import MCPClientManager
 from .security import get_sandbox, MCPSecurityError, ToolSandbox
@@ -49,8 +51,13 @@ def validate_tool_arguments(
         return
 
     try:
-        jsonschema.validate(instance=arguments, schema=schema)
+        jsonschema.validate(instance=arguments, schema=schema, registry=Registry())
         logger.debug(f"Tool '{tool.full_name}' arguments validated successfully")
+    except Unresolvable as e:
+        error_msg = f"Tool '{tool.full_name}' has an unresolved local schema reference"
+        logger.warning(error_msg, exc_info=True)
+        if strict:
+            raise ToolArgumentValidationError(error_msg) from e
     except ValidationError as e:
         error_msg = (
             f"Tool '{tool.full_name}' argument validation failed: {e.message}. "
