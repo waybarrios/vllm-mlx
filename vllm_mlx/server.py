@@ -4152,6 +4152,48 @@ def _get_streaming_tool_parser(
         return None
 
 
+# Openers that start a tool block in a streamed delta. Closers and inner
+# markers (<|call|>, <invoke, DSML) are left out: cutting a delta there would
+# split a marker or separate a block from its own opener.
+_STREAMING_TOOL_OPENERS = (
+    "<tool_call>",
+    "<|tool_call>",
+    "<function=",
+    "[Calling tool:",
+    "[TOOL_CALLS]",
+    "<minimax:tool_call>",
+)
+
+
+def _tool_block_open_offset(parser, previous_text: str, delta_text: str) -> int:
+    """Offset in the delta where a tool block opens after plain prose, else 0."""
+    openers = (
+        *_STREAMING_TOOL_OPENERS,
+        *getattr(parser, "STREAMING_MARKERS", ()),
+    )
+    offsets = [delta_text.find(marker) for marker in openers]
+    offsets = [offset for offset in offsets if offset > 0]
+    if not offsets:
+        return 0
+    # A block that is already open (or was) owns the whole delta.
+    if any(marker in previous_text for marker in openers):
+        return 0
+    return min(offsets)
+
+
+def _merge_streaming_tool_results(head: dict | None, tail: dict | None) -> dict | None:
+    """Combine the results for the text before and after a block opener."""
+    if head is None or tail is None:
+        return head if tail is None else tail
+    merged = dict(tail)
+    content = (head.get("content") or "") + (tail.get("content") or "")
+    if content:
+        merged["content"] = content
+    if head.get("tool_calls"):
+        merged["tool_calls"] = [*head["tool_calls"], *(tail.get("tool_calls") or [])]
+    return merged
+
+
 def _extract_streaming_tool_delta(
     parser,
     previous_text: str,
@@ -4160,6 +4202,27 @@ def _extract_streaming_tool_delta(
 ) -> tuple[str, dict | None]:
     """Parse one request-local streaming delta and return new accumulated text."""
     current_text = previous_text + delta_text
+    split = _tool_block_open_offset(parser, previous_text, delta_text)
+    if split > 0:
+        # Several tokens can reach the parser in one delta (a stream interval
+        # above 1, or a consumer that fell behind the engine). Parsers decide
+        # per delta, and most return nothing while a block is open, so the
+        # prose in front of the opener would vanish. Feed the two sides
+        # separately, exactly as a one-token-per-delta stream would.
+        head = delta_text[:split]
+        head_result = parser.extract_tool_calls_streaming(
+            previous_text,
+            previous_text + head,
+            head,
+            request=request_context,
+        )
+        tail_result = parser.extract_tool_calls_streaming(
+            previous_text + head,
+            current_text,
+            delta_text[split:],
+            request=request_context,
+        )
+        return current_text, _merge_streaming_tool_results(head_result, tail_result)
     result = parser.extract_tool_calls_streaming(
         previous_text,
         current_text,
