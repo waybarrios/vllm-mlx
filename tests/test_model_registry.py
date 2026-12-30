@@ -490,6 +490,127 @@ def test_get_metrics_engine_returns_most_recently_used_when_multiple_loaded(tmp_
     asyncio.run(_run())
 
 
+def test_clear_caches_runs_on_every_loaded_engine_without_touching_mru(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4, "beta": 4, "gamma": 4})
+        manager = ModelManager(
+            _manager_config(budget_gb=13),
+            registry,
+            _defaults(),
+            engine_factory=lambda config: FakeEngine(config),
+        )
+        for name in ("alpha", "beta"):
+            lease = await manager.acquire(name)
+            await lease.release()
+        last_used = {
+            name: loaded.last_used_at for name, loaded in manager._loaded.items()
+        }
+        seen = []
+
+        async def _clear(engine):
+            seen.append(engine)
+            return engine.model_name
+
+        results = await manager.clear_caches(_clear)
+
+        assert seen == [manager._loaded["alpha"].engine, manager._loaded["beta"].engine]
+        assert results == {
+            "alpha": str(tmp_path / "alpha"),
+            "beta": str(tmp_path / "beta"),
+        }
+        assert {
+            name: loaded.last_used_at for name, loaded in manager._loaded.items()
+        } == last_used
+        assert all(loaded.active_requests == 0 for loaded in manager._loaded.values())
+
+        seen.clear()
+        assert await manager.clear_caches(_clear, model_name="beta") == {
+            "beta": str(tmp_path / "beta")
+        }
+        assert seen == [manager._loaded["beta"].engine]
+        # Registered but not loaded: nothing to clear, nothing loaded.
+        assert await manager.clear_caches(_clear, model_name="gamma") == {}
+        assert "gamma" not in manager._loaded
+
+    asyncio.run(_run())
+
+
+def test_clear_caches_pins_engine_against_idle_unload(tmp_path):
+    async def _run():
+        registry = _registry(tmp_path, {"alpha": 4})
+        manager = ModelManager(
+            _manager_config(budget_gb=8, idle_unload_seconds=0.001),
+            registry,
+            _defaults(),
+            engine_factory=lambda config: FakeEngine(config),
+        )
+        lease = await manager.acquire("alpha")
+        await lease.release()
+        engine = manager._loaded["alpha"].engine
+        await asyncio.sleep(0.01)
+
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def _clear(_engine):
+            entered.set()
+            await finish.wait()
+            return True
+
+        clear_task = asyncio.create_task(manager.clear_caches(_clear))
+        await entered.wait()
+
+        # Idle past the timeout, but pinned by the in-flight clear.
+        assert await manager.unload_idle() == []
+        assert engine.stopped == 0
+
+        finish.set()
+        assert await clear_task == {"alpha": True}
+        assert await manager.unload_idle() == ["alpha"]
+        assert engine.stopped == 1
+
+    asyncio.run(_run())
+
+
+def test_clear_all_does_not_pin_an_unhealthy_engine(tmp_path):
+    async def _run():
+        manager = ModelManager(
+            _manager_config(budget_gb=10),
+            _registry(tmp_path, {"alpha": 4, "beta": 4}),
+            _defaults(),
+            engine_factory=FakeEngine,
+        )
+        for name in ("alpha", "beta"):
+            lease = await manager.acquire(name)
+            await lease.release()
+        dead = manager._loaded["beta"].engine
+        dead.healthy = False
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def clear(engine):
+            entered.set()
+            await finish.wait()
+            return True
+
+        task = asyncio.create_task(manager.clear_caches(clear))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            lease = await manager.acquire("beta")
+            try:
+                assert lease.engine is not dead
+                assert lease.engine.is_healthy()
+                assert dead.stopped == 1
+            finally:
+                await lease.release()
+        finally:
+            finish.set()
+            results = await task
+        assert results == {"alpha": True}
+
+    asyncio.run(_run())
+
+
 def test_non_local_registry_entry_requires_explicit_memory_estimate():
     async def _run():
         registry = {
@@ -1163,7 +1284,9 @@ def test_log_memory_budget_report_reports_ceiling_and_cache(tmp_path, caplog):
         _defaults_with(
             gpu_memory_utilization=0.5,
             continuous_batching=True,
-            scheduler_config=SchedulerConfig(cache_memory_mb=20480),
+            scheduler_config=SchedulerConfig(
+                cache_memory_mb=20480, cache_memory_percent=0.35
+            ),
         ),
         device_working_set_bytes=128 * GB,
     )
@@ -1174,6 +1297,44 @@ def test_log_memory_budget_report_reports_ceiling_and_cache(tmp_path, caplog):
     assert "Metal allocation ceiling 64.0 GB" in caplog.text
     assert "20.0 GB per memory-aware prefix-cache engine" in caplog.text
     assert "2 of 2 entries" in caplog.text
+    assert report.per_engine_cache_percent is None
+    assert "% of available RAM" not in caplog.text
+
+
+@pytest.mark.parametrize("percent", [None, 0.35])
+def test_log_memory_budget_report_describes_effective_cache_percent(
+    tmp_path, caplog, percent
+):
+    from vllm_mlx.scheduler import SchedulerConfig
+
+    config = SchedulerConfig()
+    if percent is not None:
+        config.cache_memory_percent = percent
+    report = build_memory_budget_report(
+        _manager_config(budget_gb=40),
+        _registry(tmp_path, {"alpha": 32, "beta": 4}),
+        _defaults_with(
+            gpu_memory_utilization=0.5,
+            continuous_batching=True,
+            scheduler_config=config,
+        ),
+        device_working_set_bytes=128 * GB,
+    )
+    with caplog.at_level(logging.INFO, logger="vllm_mlx.model_registry"):
+        log_memory_budget_report(report)
+
+    expected = 0.20 if percent is None else percent
+    assert report.per_engine_cache_percent == pytest.approx(expected)
+    # A startup report describes the policy, not a second RAM snapshot that
+    # could disagree with the limit computed later by each cache.
+    assert report.per_engine_cache_limit_bytes is None
+    assert f"~{expected * 100:.0f}% of available RAM per" in caplog.text
+    assert "2 of 2 entries" in caplog.text
+    assert "computed once at each cache's initialization" in caplog.text
+    assert "not dynamically resized" in caplog.text
+    assert "limits apply independently per engine" in caplog.text
+    assert "none configured" not in caplog.text
+    assert "scales at runtime" not in caplog.text
 
 
 def test_log_memory_budget_report_says_so_when_ceiling_unknown(
@@ -1858,8 +2019,9 @@ class TestMemoryBudgetUtilizationContract:
         elif percent is not None:
             cache_description = (
                 f"~{percent * 100:.0f}% of available RAM per memory-aware "
-                "prefix-cache engine (--cache-memory-percent, 1 of 3 entries); "
-                "scales at runtime"
+                "prefix-cache engine (effective --cache-memory-percent, 1 of 3 entries); "
+                "computed once at each cache's initialization, "
+                "not dynamically resized; limits apply independently per engine"
             )
         else:
             cache_description = "none configured"

@@ -1,0 +1,164 @@
+name: Test Apple Silicon
+description: Run the MLX test suite for one Python version on Apple Silicon
+inputs:
+  python-version:
+    description: Python version to install and test
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      id: python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install project and dependencies
+      shell: bash
+      env:
+        INTERPRETER: ${{ steps.python.outputs.python-path }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
+      run: |
+        venv="$RUNNER_TEMP/mlx-$PYTHON_VERSION"
+        uv venv --python "$INTERPRETER" "$venv"
+        uv pip install --python "$venv/bin/python" -e ".[dev,vision,harmony]"
+        echo "$venv/bin" >> "$GITHUB_PATH"
+
+    - name: Verify Apple Silicon
+      shell: bash
+      env:
+        PYTHON_VERSION: ${{ inputs.python-version }}
+      run: |
+        python -c 'import sys; assert "%d.%d" % sys.version_info[:2] == sys.argv[1]' "$PYTHON_VERSION"
+        python -c "import platform; assert platform.machine() == 'arm64', 'Not ARM64'"
+        python -c "import mlx.core as mx; print(f'MLX OK: {mx.default_device()}')"
+        uv pip show --python "$(command -v python)" mlx mlx-lm
+
+    - name: Run strict JSON schema admission regressions
+      shell: bash
+      run: |
+        python -m pytest tests/test_invalid_json_schema_admission.py -v --tb=short
+
+    - name: Run MLX-dependent tests
+      shell: bash
+      run: |
+        python -m pytest \
+          tests/test_platform.py \
+          tests/test_audio.py \
+          tests/test_llm.py \
+          tests/test_mllm.py \
+          tests/test_eagle3_server_validation.py \
+          tests/test_mllm_assistant_drafter.py \
+          tests/test_server.py \
+          tests/test_metrics.py \
+          tests/test_paged_cache.py \
+          tests/test_prefix_cache.py \
+          tests/test_prefix_cache_untrimmable.py \
+          tests/test_scheduler_exact_cache_replay.py \
+          tests/test_scheduler_max_kv_size.py \
+          tests/test_scheduler_sampling_controls.py \
+          tests/test_qwen35_mtp_patch.py \
+          tests/test_llm_mtp_per_request_counters.py \
+          tests/test_batched_engine_mllm_config.py \
+          tests/test_mllm_continuous_batching.py \
+          tests/test_mllm_cache.py \
+          tests/test_mllm_sampling.py \
+          tests/test_native_video.py \
+          tests/test_gradio_app.py \
+          tests/test_mllm_assistant_images.py \
+          tests/test_mllm_steps_executed_stat.py \
+          tests/test_mllm_scheduler_stop_release.py \
+          tests/test_gemma4_mllm_patch.py \
+          tests/test_mllm_glm_positions.py \
+          tests/test_mllm_tiny_hybrid_model.py \
+          tests/test_qwen35_mllm_patch.py \
+          tests/test_metrics.py \
+          tests/test_optimizations.py \
+          tests/test_batched_engine.py \
+          tests/test_simple_engine.py \
+          tests/test_simple_engine_stop_release.py \
+          tests/test_simple_engine_prefix_trie_cache.py \
+          tests/test_specprefill_query_dispatch.py \
+          tests/test_text_model_dispatch.py \
+          tests/test_text_model_quantization_mode_numerical.py \
+          tests/test_cli.py \
+          tests/test_model_registry.py \
+          tests/test_server_cache_controls.py \
+          tests/test_chat_template_kwargs.py \
+          tests/test_collect_eos_token_ids.py \
+          tests/test_batching.py \
+          tests/test_continuous_batching.py \
+          tests/test_memory_cache_mlx.py \
+          tests/test_max_kv_size.py \
+          tests/test_mllm_ssd_spill.py \
+          tests/test_ssd_cache.py \
+          tests/test_ssd_shutdown_wiring.py \
+          tests/test_batch_reshuffle_metadata.py \
+          tests/test_lifecycle_cli.py \
+          tests/test_api_utils.py \
+          tests/test_lifecycle_server.py \
+          tests/test_outlines_backend_admission.py \
+          tests/test_generation_error_response.py \
+          tests/test_logit_bias.py \
+          tests/test_normalize_messages.py \
+          tests/test_responses_api.py \
+          tests/test_thinking_aware_processor.py \
+          tests/test_gemma4_orphan_thought.py \
+          tests/test_tool_argument_coercion.py \
+          tests/test_tool_choice_forced.py \
+          tests/test_tool_choice_none.py \
+          tests/test_harmony_render.py \
+          tests/test_embeddings.py \
+          tests/test_rerank.py \
+          tests/test_bench_serve.py \
+          -v --tb=short \
+          -m "not slow" \
+          -k "not Integration"
+
+    - name: Run ordered CLI and cache replay regressions
+      shell: bash
+      run: |
+        # Exercise CLI teardown before API requests in the same process.
+        python -m pytest tests/test_cli.py tests/test_gpt_oss_tool_parsing.py tests/test_prefix_cache_scheduler_parity.py -v --tb=short
+
+    - name: Run detached snapshot release regression
+      shell: bash
+      run: |
+        python -m pytest tests/test_memory_cache.py::test_detached_snapshot_is_freed_without_a_gc_pass -v --tb=short
+
+    - name: Run prefix cache clear release regressions
+      shell: bash
+      run: |
+        python -m pytest tests/test_prefix_cache_clear_release.py -v --tb=short
+
+    - name: Run hybrid boundary checkpoint regressions
+      shell: bash
+      run: |
+        python -m pytest tests/test_mllm_boundary_checkpoint.py -v --tb=short
+
+    - name: Run streaming text-with-tool-calls regression tests
+      shell: bash
+      run: |
+        # Kept out of the list above because that invocation filters with
+        # -k "not Integration", which would deselect the endpoint file by
+        # name and silently skip every regression in it.
+        python -m pytest \
+          tests/test_streaming_content_with_tool_calls.py \
+          tests/test_streaming_content_with_tool_calls_integration.py \
+          -v --tb=short \
+          -m "not slow"
+
+    - name: Run EngineCore stream-affinity regression tests
+      shell: bash
+      run: |
+        # Fresh process so globals like mlx_lm.generate.generation_stream
+        # are not rebound by earlier tests (see issue #407).
+        python -m pytest \
+          tests/test_batching_deterministic.py \
+          tests/test_batched_engine_owner_thread.py \
+          tests/test_engine_core_idle_polling.py \
+          tests/test_engine_core_stream_safety.py \
+          tests/test_engine_core_thread_streams.py \
+          -v --tb=short \
+          -m "not slow" \
+          -k "not Integration"

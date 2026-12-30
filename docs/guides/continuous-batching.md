@@ -163,6 +163,16 @@ vllm-mlx serve model --continuous-batching --cache-memory-percent 0.10
 | `--cache-memory-percent` | Fraction of available RAM (default: 0.20) |
 | `--no-memory-aware-cache` | Use legacy entry-count based cache |
 
+Each memory-aware prefix cache sets its own limit once, when the engine
+initializes. By default it uses 20% of available RAM, with a minimum of
+100 MiB. Set `--cache-memory-percent` to change the fraction. If the engine
+cannot read available RAM, it applies the fraction to 8 GiB instead.
+An explicit `--cache-memory-mb` overrides the percentage.
+
+The limit stays fixed as available RAM changes. Each resident engine has a
+separate budget, so the registry startup report shows the percentage policy
+before the engines compute their individual limits.
+
 ## Prefix Cache
 
 Prefix caching reuses KV cache for repeated prompts.
