@@ -272,6 +272,66 @@ class TestBatchedEngineVideo:
         assert messages[0]["content"][1]["type"] == video_type
         assert len(paths) == 1 and not paths[0].exists()
 
+    @pytest.mark.anyio
+    async def test_video_decodes_are_bounded_and_keep_frame_order(self, monkeypatch):
+        import asyncio
+        import base64
+        import threading
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        import numpy as np
+        from PIL import Image
+
+        from vllm_mlx.engine.batched import BatchedEngine
+        from vllm_mlx.models import mllm
+
+        engine = BatchedEngine(
+            "test-mllm",
+            force_mllm=True,
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+        )
+        values = [0, 64, 128, 192]
+        active = peak = 0
+        lock = threading.Lock()
+        release = threading.Event()
+
+        def sample_video(path):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                if active == len(values):
+                    release.set()
+            try:
+                # Hold the first sample briefly so a missing limit exposes overlap.
+                release.wait(timeout=0.25)
+                release.set()
+                value = Path(path).read_bytes()[0]
+                return [np.full((8, 8, 3), v, np.uint8) for v in (value, 255 - value)]
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(mllm, "extract_video_frames_smart", sample_video)
+
+        async def decode(value):
+            data = base64.b64encode(bytes([value])).decode()
+            part = {"type": "video", "video": f"data:video/mp4;base64,{data}"}
+            _, images, _, _ = await engine._extract_chat_media(
+                [{"role": "user", "content": [part]}]
+            )
+            pixels = []
+            for image in images:
+                data = base64.b64decode(image.split(",", 1)[1])
+                with Image.open(BytesIO(data)) as frame:
+                    pixels.append(frame.getpixel((0, 0))[0])
+            return pixels
+
+        frames = await asyncio.gather(*(decode(v) for v in values))
+        assert peak == 1
+        assert frames == [[v, 255 - v] for v in values]
+
     def test_failed_video_sampling_cleans_up_temp_file(self, monkeypatch):
         from vllm_mlx.models import mllm
 
