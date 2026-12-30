@@ -3,8 +3,10 @@
 
 import json
 import platform
+import re
 import sys
 from collections import OrderedDict
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1528,6 +1530,196 @@ class TestResponsesEndpoint:
         assert d not in completed["output_text"]
         assert len(function_items) == 1
         assert function_items[0]["name"] == "get_weather"
+
+    @staticmethod
+    def _function_call_arguments(
+        client, monkeypatch, reasoning_parser, tool_parser, text, stream
+    ):
+        """Arguments of the calls returned for ``text``, and the output text."""
+        import vllm_mlx.server as srv
+        from vllm_mlx.reasoning import get_parser
+
+        monkeypatch.setattr(srv, "_reasoning_parser", get_parser(reasoning_parser)())
+        monkeypatch.setattr(srv, "_enable_auto_tool_choice", True)
+        monkeypatch.setattr(srv, "_tool_call_parser", tool_parser)
+        monkeypatch.setattr(srv, "_tool_parser_instance", None)
+        engine = _mock_engine(_output(text))
+        # Markers arrive whole, as special tokens do.
+        pieces = re.findall(r"<[^>]*>|\[/?THINK\]|[^<\[]{1,8}|\[", text)
+        assert "".join(pieces) == text
+        engine._stream_outputs = [
+            _stream_output(
+                piece, finish_reason="stop" if index == len(pieces) else None
+            )
+            for index, piece in enumerate(pieces, start=1)
+        ]
+        srv._engine = engine
+        response = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Hello",
+                "stream": stream,
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer"}},
+                        },
+                    }
+                ],
+            },
+        )
+        if stream:
+            body = next(
+                payload["response"]
+                for event_type, payload in _parse_sse_events(response.text)
+                if event_type == "response.completed"
+            )
+        else:
+            body = response.json()
+        calls = [
+            json.loads(item["arguments"])
+            for item in body["output"]
+            if item["type"] == "function_call"
+        ]
+        return calls, body["output_text"]
+
+    _REASONING_CALL_FORMATS = [
+        ("qwen3", "qwen", "<think>", "</think>", '[Calling tool: f({"a": %d})]'),
+        ("qwen3", "auto", "<think>", "</think>", '[f({"a": %d})]'),
+        ("mistral", "mistral", "[THINK]", "[/THINK]", '[TOOL_CALLS]f{"a": %d}'),
+        (
+            "gemma4",
+            "gemma4",
+            "<|channel>thought\n",
+            "<channel|>",
+            "<|tool_call>call:f{a:%d}<tool_call|>",
+        ),
+    ]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    @pytest.mark.parametrize(
+        "reasoning_parser, tool_parser, start, end, call", _REASONING_CALL_FORMATS
+    )
+    def test_call_drafted_in_reasoning_is_not_returned(
+        self,
+        client,
+        monkeypatch,
+        reasoning_parser,
+        tool_parser,
+        start,
+        end,
+        call,
+        stream,
+    ):
+        draft = f"{start}Maybe {call % 1} but no.{end}"
+        run = partial(
+            self._function_call_arguments,
+            client,
+            monkeypatch,
+            reasoning_parser,
+            tool_parser,
+            stream=stream,
+        )
+
+        assert run(text=f"{draft}Answer") == ([], "Answer")
+        assert run(text=f"{draft}{call % 2}")[0] == [{"a": 2}]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    @pytest.mark.parametrize(
+        "reasoning_parser, tool_parser, start, end, call",
+        [
+            *_REASONING_CALL_FORMATS,
+            (
+                "qwen3",
+                "qwen3_xml",
+                "<think>",
+                "</think>",
+                "<tool_call>\n<function=f>\n<parameter=a>%d</parameter>\n"
+                "</function>\n</tool_call>",
+            ),
+        ],
+    )
+    def test_call_before_a_late_reasoning_close_is_returned(
+        self,
+        client,
+        monkeypatch,
+        reasoning_parser,
+        tool_parser,
+        start,
+        end,
+        call,
+        stream,
+    ):
+        """The model can call a tool without closing its reasoning first."""
+        run = partial(
+            self._function_call_arguments,
+            client,
+            monkeypatch,
+            reasoning_parser,
+            tool_parser,
+            stream=stream,
+        )
+
+        if reasoning_parser != "mistral":
+            # Mistral arguments run to the end of the text, marker included.
+            assert run(text=f"{start}Go {call % 1}{end}")[0] == [{"a": 1}]
+        assert run(text=f"{start}Go {call % 1}")[0] == [{"a": 1}]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    def test_gemma4_call_before_an_unopened_thought_close_is_returned(
+        self, client, monkeypatch, stream
+    ):
+        calls, _ = self._function_call_arguments(
+            client,
+            monkeypatch,
+            "gemma4",
+            "gemma4",
+            "Go <|tool_call>call:f{a:1}<tool_call|><channel|>Done",
+            stream,
+        )
+
+        assert calls == [{"a": 1}]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    @pytest.mark.parametrize("reasoning_parser", ["harmony", "gpt_oss"])
+    @pytest.mark.parametrize("final", ["", "Answer"], ids=["call", "call-and-final"])
+    def test_harmony_commentary_call_after_analysis_is_returned(
+        self, client, monkeypatch, reasoning_parser, final, stream
+    ):
+        text = (
+            '<|channel|>analysis<|message|>Maybe [f({"a": 1})].<|end|>'
+            "<|start|>assistant<|channel|>commentary to=functions.f "
+            '<|constrain|>json<|message|>{"a": 2}<|call|>'
+        )
+        if final:
+            text += f"<|start|>assistant<|channel|>final<|message|>{final}<|return|>"
+
+        calls, _ = self._function_call_arguments(
+            client, monkeypatch, reasoning_parser, "harmony", text, stream
+        )
+
+        assert calls == [{"a": 2}]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    def test_call_drafted_in_harmony_analysis_is_not_returned(
+        self, client, monkeypatch, stream
+    ):
+        calls, text = self._function_call_arguments(
+            client,
+            monkeypatch,
+            "gpt_oss",
+            "auto",
+            '<|channel|>analysis<|message|>Maybe [f({"a": 1})].<|end|>'
+            "<|start|>assistant<|channel|>final<|message|>Answer<|return|>",
+            stream,
+        )
+
+        assert calls == []
+        assert text == "Answer"
 
     def test_streaming_response_without_tools_keeps_llama_shaped_json(
         self, client, monkeypatch

@@ -410,13 +410,37 @@ class MetricsCollector:
 
         cache_type = "none"
         cache_stats = None
-        for candidate in ("memory_aware_cache", "paged_cache", "prefix_cache"):
+        for candidate in (
+            "memory_aware_cache",
+            "paged_cache",
+            "prefix_cache",
+            "prefix_trie_cache",
+        ):
             if candidate in stats:
                 cache_type = candidate
                 cache_stats = stats[candidate]
                 break
 
-        for candidate in ("none", "prefix_cache", "memory_aware_cache", "paged_cache"):
+        if cache_type == "prefix_trie_cache" and isinstance(cache_stats, dict):
+            hits = _coerce_float(cache_stats.get("hits"))
+            lookups = hits + _coerce_float(cache_stats.get("misses"))
+            cache_stats = {
+                **cache_stats,
+                "entry_count": cache_stats.get("entries", 0),
+                "hit_rate": hits / lookups if lookups else 0.0,
+                # SimpleEngine reports decimal megabytes for this cache.
+                "current_memory_mb": _coerce_float(cache_stats.get("memory_mb"))
+                * 1e6
+                / (1024 * 1024),
+            }
+
+        for candidate in (
+            "none",
+            "prefix_cache",
+            "memory_aware_cache",
+            "paged_cache",
+            "prefix_trie_cache",
+        ):
             self._prom["cache_type"].labels(cache_type=candidate).set(
                 1 if cache_type == candidate else 0
             )

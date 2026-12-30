@@ -211,3 +211,104 @@ class TestMalformedXML:
         )
         result = parser.extract_tool_calls(text)
         assert result.tools_called
+
+
+_NULLABLE = [
+    {"type": ["string", "null"]},
+    {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    {"type": "string", "nullable": True},
+]
+
+
+def _reject_constant(name):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+class TestTypedParameterText:
+    """Parameter text becomes valid JSON of its declared type when it can."""
+
+    @staticmethod
+    def _arguments(parser, schema, value, size):
+        """Parse a call whose ``x`` is ``value``, in chunks of ``size`` if set."""
+        request = {
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"x": schema, "y": {"type": "integer"}},
+                        },
+                    },
+                }
+            ]
+        }
+        text = (
+            f"<tool_call>\n<function=f>\n<parameter=x>\n{value}\n</parameter>\n"
+            "<parameter=y>\n7\n</parameter>\n</function>\n</tool_call>"
+        )
+        if size is None:
+            (call,) = parser.extract_tool_calls(text, request).tool_calls
+            return json.loads(call["arguments"], parse_constant=_reject_constant)
+
+        arguments = ""
+        for start in range(0, len(text), size):
+            result = parser.extract_tool_calls_streaming(
+                text[:start],
+                text[: start + size],
+                text[start : start + size],
+                request=request,
+            )
+            for call in (result or {}).get("tool_calls", []):
+                arguments += call.get("function", {}).get("arguments") or ""
+        return json.loads(arguments, parse_constant=_reject_constant)
+
+    @pytest.mark.parametrize("size", [None, 1, 3, 1000])
+    @pytest.mark.parametrize(
+        "schema, value, expected",
+        [
+            ({"type": "string"}, "null", "null"),
+            ({"type": "string"}, "nullable", "nullable"),
+            *[(schema, "null", None) for schema in _NULLABLE],
+            *[(schema, "nullable", "nullable") for schema in _NULLABLE],
+            *[(schema, "nu", "nu") for schema in _NULLABLE],
+            ({"type": "integer"}, "null", None),
+            ({"type": "object"}, "null", None),
+            ({}, "null", None),
+        ],
+    )
+    def test_null_text(self, parser, schema, value, expected, size):
+        assert self._arguments(parser, schema, value, size) == {"x": expected, "y": 7}
+
+    @pytest.mark.parametrize("size", [None, 1, 4, 1000])
+    @pytest.mark.parametrize(
+        "kind, value, expected",
+        [
+            ("integer", "12", 12),
+            ("integer", "", ""),
+            ("integer", "12 apples", "12 apples"),
+            ("integer", 'say "hi"', 'say "hi"'),
+            ("integer", "line1\nline2", "line1\nline2"),
+            ("integer", "1.5", 1.5),
+            ("number", "", ""),
+            ("number", "about 3", "about 3"),
+            ("number", "NaN", "NaN"),
+            ("number", "Infinity", "Infinity"),
+            ("number", "1e5", 100000),
+            ("boolean", "", ""),
+            ("boolean", "true", True),
+            ("boolean", "false", False),
+            ("object", "", ""),
+            ("object", "none needed", "none needed"),
+            ("object", '{"a": [true, null]}', {"a": [True, None]}),
+            ("object", "{'a': True}", {"a": True}),
+            ("object", '{"a": ', '{"a": '),
+            ("object", '{"a": NaN}', '{"a": NaN}'),
+        ],
+    )
+    def test_non_string_text(self, parser, kind, value, expected, size):
+        arguments = self._arguments(parser, {"type": kind}, value, size)
+
+        assert arguments == {"x": expected, "y": 7}
+        assert type(arguments["x"]) is type(expected)

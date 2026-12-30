@@ -78,6 +78,24 @@ def test_unknown_token_id_returns_400(engine, token_id, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+@pytest.mark.parametrize("bias", ["NaN", "Infinity", "-Infinity", '"-inf"', "1e999"])
+def test_non_finite_bias_returns_400(engine, bias, stream):
+    """json.dumps writes these literals, and the server's JSON parser takes them."""
+    response = TestClient(srv.app, raise_server_exceptions=False).post(
+        "/v1/chat/completions",
+        content=(
+            '{"model": "test-model", "messages": [{"role": "user", "content": "hi"}],'
+            f' "stream": {str(stream).lower()}, "logit_bias": {{"1": {bias}}}}}'
+        ),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "logit_bias value must be a finite number: 1"
+    assert engine.calls == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
 def test_known_token_ids_bias_the_logits(engine, stream):
     response = _post({"0": -100.0, "7": 2.5}, stream)
 

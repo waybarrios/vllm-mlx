@@ -43,6 +43,8 @@ from .abstract_tool_parser import (
 
 logger = logging.getLogger(__name__)
 
+_STRING_TYPES = ("string", "str", "text", "varchar", "char", "enum")
+
 
 # ---------------------------------------------------------------------------
 # Shim types matching vLLM protocol types used by StreamingXMLToolCallParser.
@@ -963,6 +965,7 @@ class StreamingXMLToolCallParser:
                 return
 
             param_type = self._get_param_type(self.current_param_name)
+            null_is_text = self._null_is_text(self.current_param_name)
 
             # Check if this is the first time receiving data for this parameter
             # If this is the first packet of data and starts with \n, remove \n
@@ -972,6 +975,7 @@ class StreamingXMLToolCallParser:
             # Output start quote for string type (if not already output)
             if (
                 param_type in ["string", "str", "text", "varchar", "char", "enum"]
+                and null_is_text
                 and not self.start_quote_emitted
             ):
                 quote_delta = DeltaMessage(
@@ -1000,6 +1004,13 @@ class StreamingXMLToolCallParser:
                 original_data = original_data[:-1]
             self.current_param_value += original_data
 
+            # Any other type can only be converted once its text is complete, and
+            # so can text that may still turn out to be a JSON null.
+            if param_type not in _STRING_TYPES or (
+                not null_is_text and "null".startswith(self.current_param_value.lower())
+            ):
+                return
+
             # convert parameter value by param_type
             converted_value = self._convert_param_value(
                 self.current_param_value, param_type
@@ -1008,6 +1019,12 @@ class StreamingXMLToolCallParser:
 
             delta_data = output_data[len(self.current_param_value_converted) :]
             self.current_param_value_converted = output_data
+            if (
+                param_type in ["string", "str", "text", "varchar", "char", "enum"]
+                and not self.start_quote_emitted
+            ):
+                delta_data = '"' + delta_data
+                self.start_quote_emitted = True
 
             delta = DeltaMessage(
                 tool_calls=[
@@ -1093,11 +1110,36 @@ class StreamingXMLToolCallParser:
 
             param_type = self._get_param_type(param_name)
 
-            # convert complete parameter value by param_type
-            converted_value = self._convert_param_value(param_value, param_type)
+            converted_value: Any = param_value
 
+            # Emit the text that was held back while it could still change
+            held_text = None
+            if param_type not in _STRING_TYPES:
+                converted_value = self._parse_json_value(param_value, param_type)
+                held_text = json.dumps(converted_value, ensure_ascii=False)
+            elif param_value and not self._null_is_text(param_name):
+                if param_value.lower() == "null":
+                    converted_value = None
+                    held_text = "null"
+                elif "null".startswith(param_value.lower()):
+                    held_text = json.dumps(param_value, ensure_ascii=False)
+            if held_text is not None:
+                self._emit_delta(
+                    DeltaMessage(
+                        tool_calls=[
+                            DeltaToolCall(
+                                index=self.tool_call_index - 1,
+                                id=self.current_call_id,
+                                type="function",
+                                function=DeltaFunctionCall(
+                                    name=None, arguments=held_text
+                                ),
+                            )
+                        ]
+                    )
+                )
             # Decide whether to add end quote based on parameter type
-            if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
+            else:
                 # For empty string parameters, need special handling
                 if not param_value and not self.start_quote_emitted:
                     # No start quote output,
@@ -1243,16 +1285,10 @@ class StreamingXMLToolCallParser:
 
         return None
 
-    def _get_param_type(self, param_name: str) -> str:
-        """Get parameter type based on tool configuration, defaults to string
-        Args:
-            param_name: Parameter name
-
-        Returns:
-            Parameter type
-        """
+    def _get_param_schema(self, param_name: str) -> dict[str, Any]:
+        """Get the declared schema of a parameter, empty when there is none."""
         if not self.tools or not self.current_function_name:
-            return "string"
+            return {}
 
         for tool in self.tools:
             if not hasattr(tool, "type") or not (
@@ -1264,24 +1300,56 @@ class StreamingXMLToolCallParser:
                 and tool.function.name == self.current_function_name
             ):
                 if not hasattr(tool.function, "parameters"):
-                    return "string"
+                    return {}
                 params = tool.function.parameters
                 if isinstance(params, dict) and "properties" in params:
                     properties = params["properties"]
                     if param_name in properties and isinstance(
                         properties[param_name], dict
                     ):
-                        return self.repair_param_type(
-                            str(properties[param_name].get("type", "string"))
-                        )
+                        param_schema: dict[str, Any] = properties[param_name]
+                        return param_schema
                 elif isinstance(params, dict) and param_name in params:
                     param_config = params[param_name]
                     if isinstance(param_config, dict):
-                        return self.repair_param_type(
-                            str(param_config.get("type", "string"))
-                        )
+                        return param_config
                 break
-        return "string"
+        return {}
+
+    def _get_param_type(self, param_name: str) -> str:
+        """Get parameter type based on tool configuration, defaults to string
+        Args:
+            param_name: Parameter name
+
+        Returns:
+            Parameter type
+        """
+        return self.repair_param_type(
+            str(self._get_param_schema(param_name).get("type", "string"))
+        )
+
+    def _null_is_text(self, param_name: str) -> bool:
+        """Whether the text ``null`` is a string value for this parameter.
+
+        It is for a declared string that does not also accept null.
+        """
+        schema = self._get_param_schema(param_name)
+        options = [schema]
+        for group in ("anyOf", "oneOf"):
+            if isinstance(schema.get(group), list):
+                options += [o for o in schema[group] if isinstance(o, dict)]
+        types: set[str] = set()
+        for option in options:
+            declared = option.get("type")
+            types.update(
+                str(kind)
+                for kind in (declared if isinstance(declared, list) else [declared])
+            )
+        return (
+            not types.isdisjoint(["string", "str", "text", "varchar", "char", "enum"])
+            and "null" not in types
+            and not any(option.get("nullable") is True for option in options)
+        )
 
     def repair_param_type(self, param_type: str) -> str:
         """Repair unknown parameter types by treating them as string
@@ -1320,9 +1388,6 @@ class StreamingXMLToolCallParser:
         Returns:
             Converted value
         """
-        if param_value.lower() == "null":
-            return None
-
         param_type = param_type.strip().lower()
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
             return param_value
@@ -1366,6 +1431,31 @@ class StreamingXMLToolCallParser:
             return param_value == "true"
         else:
             return param_value
+
+    def _parse_json_value(self, param_value: str, param_type: str) -> Any:
+        """Return the JSON value of a complete non-string parameter.
+
+        Text that is not a value of any JSON type stays text.
+        """
+        if not param_value:
+            return param_value
+        if param_value.lower() == "null":
+            return None
+        try:
+            value = self._convert_param_value(param_value, param_type)
+        except OverflowError:  # an infinite number
+            return param_value
+        if not isinstance(value, str):
+            return value
+        # ast reads the Python literals that some models write for objects.
+        for parse in (json.loads, ast.literal_eval):
+            try:
+                value = parse(param_value)
+                json.dumps(value, allow_nan=False)
+                return value
+            except Exception:
+                continue
+        return param_value
 
     def _convert_for_json_streaming(self, converted_value: Any, param_type: str) -> str:
         """Convert converted_value based on

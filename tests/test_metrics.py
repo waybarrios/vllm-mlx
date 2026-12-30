@@ -257,6 +257,39 @@ class TestMetricsEndpoint:
         # BatchedEngine, is covered by test_mllm_steps_executed_stat.py).
         assert "vllm_mlx_engine_steps_executed 7.0" in response.text
 
+    def test_metrics_report_the_prefix_trie_cache(self, metrics_client, monkeypatch):
+        """SimpleEngine names its prompt trie and some of its fields differently."""
+        client, server, collector = metrics_client
+        stats = {
+            "engine_type": "simple",
+            "prefix_trie_cache": {
+                "enabled": True,
+                "lookups": 5,
+                "hits": 3,
+                "misses": 1,
+                "inserts": 4,
+                "skips": 1,
+                "tokens_saved": 96,
+                "entries": 2,
+                "memory_mb": 1.5,
+            },
+        }
+        engine = FakeEngine()
+        monkeypatch.setattr(engine, "get_stats", lambda: stats)
+        collector.configure(enabled=True)
+        monkeypatch.setattr(server, "_engine", engine)
+
+        lines = client.get("/metrics").text.splitlines()
+
+        assert 'vllm_mlx_cache_type{cache_type="prefix_trie_cache"} 1.0' in lines
+        assert 'vllm_mlx_cache_type{cache_type="none"} 0.0' in lines
+        assert "vllm_mlx_cache_entry_count 2.0" in lines
+        assert "vllm_mlx_cache_hits 3.0" in lines
+        assert "vllm_mlx_cache_misses 1.0" in lines
+        assert "vllm_mlx_cache_hit_rate 0.75" in lines
+        assert "vllm_mlx_cache_tokens_saved 96.0" in lines
+        assert "vllm_mlx_cache_memory_bytes 1.5e+06" in lines
+
     def test_metrics_collapse_unmatched_paths(self, metrics_client, monkeypatch):
         client, server, collector = metrics_client
 
@@ -345,6 +378,111 @@ class TestMetricsEndpoint:
         assert (
             'vllm_mlx_completion_tokens_total{endpoint="chat_completions",stream="true"} 2.0'
             in scrape.text
+        )
+
+
+_CHAT = {
+    "model": "metrics-model",
+    "messages": [{"role": "user", "content": "Hello"}],
+    "max_tokens": 8,
+}
+_TOOL_CHOICE = {"type": "function", "function": {"name": "missing"}}
+_TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+_ENDPOINTS = {
+    "/v1/completions": (
+        "completions",
+        {"model": "metrics-model", "prompt": "Hello", "max_tokens": 8},
+    ),
+    "/v1/chat/completions": ("chat_completions", _CHAT),
+    "/v1/messages": ("anthropic_messages", _CHAT),
+}
+
+
+class TestMetricsCountRequestsThatFailBeforeGeneration:
+    """A request whose preparation fails still counts as an inference request."""
+
+    @staticmethod
+    def _post(metrics_client, path, body):
+        from fastapi.testclient import TestClient
+
+        _, server, collector = metrics_client
+        collector.configure(enabled=True)
+        client = TestClient(server.app, raise_server_exceptions=False)
+        response = client.post(path, json=body)
+        counts = [
+            line
+            for line in client.get("/metrics").text.splitlines()
+            if line.startswith("vllm_mlx_inference_requests_total{")
+        ]
+        return response.status_code, counts
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    @pytest.mark.parametrize(
+        "extra, status, result",
+        [
+            ({"logit_bias": {"x": 1}}, 400, "client_error"),
+            ({"tools": _TOOLS, "tool_choice": _TOOL_CHOICE}, 400, "client_error"),
+        ],
+        ids=["bad-logit-bias", "unknown-forced-tool"],
+    )
+    def test_chat_preparation_error(
+        self, metrics_client, monkeypatch, extra, status, result, stream
+    ):
+        monkeypatch.setattr(metrics_client[1], "_engine", FakeEngine())
+
+        assert self._post(
+            metrics_client, "/v1/chat/completions", {**_CHAT, **extra, "stream": stream}
+        ) == (
+            status,
+            [
+                'vllm_mlx_inference_requests_total{endpoint="chat_completions",'
+                f'result="{result}",stream="{str(stream).lower()}"}} 1.0'
+            ],
+        )
+
+    def test_anthropic_blocked_media_url(self, metrics_client, monkeypatch):
+        monkeypatch.setattr(metrics_client[1], "_engine", FakeEngine())
+        image = {
+            "type": "image",
+            "source": {"type": "url", "url": "http://127.0.0.1/x.png"},
+        }
+
+        status, counts = self._post(
+            metrics_client,
+            "/v1/messages",
+            {**_CHAT, "messages": [{"role": "user", "content": [image]}]},
+        )
+
+        assert status == 400
+        assert counts == [
+            'vllm_mlx_inference_requests_total{endpoint="anthropic_messages",'
+            'result="client_error",stream="false"} 1.0'
+        ]
+
+    @pytest.mark.parametrize("path", list(_ENDPOINTS))
+    @pytest.mark.parametrize(
+        "outcome, status, result",
+        [(503, 503, "error"), (504, 504, "timeout"), (None, 499, "client_closed")],
+        ids=["load-failed", "load-timeout", "client-left"],
+    )
+    def test_engine_acquisition_failure(
+        self, metrics_client, monkeypatch, path, outcome, status, result
+    ):
+        server = metrics_client[1]
+
+        async def acquire(*args, **kwargs):
+            if outcome is not None:
+                raise server.HTTPException(status_code=outcome, detail="no engine")
+
+        monkeypatch.setattr(server, "_acquire_default_engine_for_request", acquire)
+        endpoint, body = _ENDPOINTS[path]
+
+        assert self._post(metrics_client, path, body) == (
+            status,
+            [
+                f'vllm_mlx_inference_requests_total{{endpoint="{endpoint}",'
+                f'result="{result}",stream="false"}} 1.0'
+            ],
         )
 
 
@@ -556,3 +694,54 @@ class TestMetricsMiddlewareStreamingTiming:
             "settle metrics at request exit, not only whenever the "
             "abandoned generator happens to be garbage-collected"
         )
+
+
+class TestMetricsLabels:
+    """Requests are counted under their real outcome and stream mode."""
+
+    _post = staticmethod(TestMetricsCountRequestsThatFailBeforeGeneration._post)
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    @pytest.mark.parametrize("path", list(_ENDPOINTS))
+    def test_rejection_during_generation_is_a_client_error(
+        self, metrics_client, monkeypatch, path, stream
+    ):
+        from fastapi import HTTPException
+
+        class RejectingEngine(FakeEngine):
+            async def generate(self, **kwargs):
+                raise HTTPException(status_code=400, detail="rejected")
+
+            chat = generate
+
+            async def stream_generate(self, **kwargs):
+                raise HTTPException(status_code=400, detail="rejected")
+                yield
+
+            stream_chat = stream_generate
+
+        monkeypatch.setattr(metrics_client[1], "_engine", RejectingEngine())
+        endpoint, body = _ENDPOINTS[path]
+
+        _, counts = self._post(metrics_client, path, {**body, "stream": stream})
+
+        assert counts == [
+            f'vllm_mlx_inference_requests_total{{endpoint="{endpoint}",'
+            f'result="client_error",stream="{str(stream).lower()}"}} 1.0'
+        ]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+    def test_anthropic_request_reports_its_stream_mode(
+        self, metrics_client, monkeypatch, stream
+    ):
+        monkeypatch.setattr(metrics_client[1], "_engine", FakeEngine())
+
+        status, counts = self._post(
+            metrics_client, "/v1/messages", {**_CHAT, "stream": stream}
+        )
+
+        assert status == 200
+        assert counts == [
+            'vllm_mlx_inference_requests_total{endpoint="anthropic_messages",'
+            f'result="success",stream="{str(stream).lower()}"}} 1.0'
+        ]
