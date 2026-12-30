@@ -1156,22 +1156,27 @@ def parse_sse_line(line: str) -> Optional[dict]:
 
         Missing keys (``choices``, ``delta``, ``content``) are handled
         gracefully and default to empty string / ``None``.
+
+    Raises:
+        RuntimeError: The server reported an error after starting the stream.
     """
     line = line.strip()
-    if not line:
+    if not line.startswith("data:"):
         return None
-    if line.startswith(":"):
-        return None
-    if line == "data: [DONE]":
-        return None
-    if not line.startswith("data: "):
+    payload = line.removeprefix("data:").lstrip()
+    if payload == "[DONE]":
         return None
 
-    payload = line[len("data: ") :]
     try:
         chunk = json.loads(payload)
     except json.JSONDecodeError:
         return None
+
+    # The HTTP status is already 200 when generation fails mid-stream.
+    error = chunk.get("error")
+    if error is not None:
+        message = error.get("message") if isinstance(error, dict) else error
+        raise RuntimeError(f"Stream error: {message or 'unknown error'}")
 
     choices = chunk.get("choices") or []
     choice = choices[0] if choices else {}
