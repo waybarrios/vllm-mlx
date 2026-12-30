@@ -18,7 +18,11 @@ from typing import Any, Dict, List, Optional, Tuple, TypeAlias, Union
 
 from jsonschema import validate, ValidationError
 
-from ..tool_parsers.auto_tool_parser import parse_nemotron_parameters
+from ..tool_parsers.auto_tool_parser import (
+    parse_nemotron_parameters,
+    raw_json_tool_candidates,
+)
+from ..utils.json_scanner import scan_balanced_json
 from .models import FunctionCall, ResponseFormat, ToolCall
 
 _JSONValue: TypeAlias = Union[
@@ -62,7 +66,9 @@ def _looks_like_tool_call(obj: Any) -> bool:
     return isinstance(args, (dict, str))
 
 
-def _parse_raw_json_tool_calls(text: str) -> Optional[List[dict]]:
+def _parse_raw_json_tool_calls(
+    text: str, request: dict[str, Any] | None = None
+) -> Optional[List[dict]]:
     """
     Parse raw JSON tool calls from model output.
 
@@ -76,56 +82,15 @@ def _parse_raw_json_tool_calls(text: str) -> Optional[List[dict]]:
 
     Args:
         text: Raw model output text
+        request: Request containing the declared tools, if available.
 
     Returns:
         List of tool call dicts with 'name' and 'arguments', or None if no valid tool calls found
     """
-    if not text:
+    objects = raw_json_tool_candidates(text, request)
+    if not objects or not all(_looks_like_tool_call(obj) for obj in objects):
         return None
-
-    text = text.strip()
-
-    # Try JSON array first
-    if text.startswith("["):
-        try:
-            parsed = json.loads(text)
-            if (
-                isinstance(parsed, list)
-                and parsed
-                and all(_looks_like_tool_call(item) for item in parsed)
-            ):
-                return [
-                    {"name": item["name"], "arguments": item["arguments"]}
-                    for item in parsed
-                ]
-        except json.JSONDecodeError:
-            pass
-
-    # Find JSON objects with balanced braces
-    tool_calls = []
-    depth = 0
-    start = None
-
-    for i, char in enumerate(text):
-        if char == "{":
-            if depth == 0:
-                start = i
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0 and start is not None:
-                json_str = text[start : i + 1]
-                try:
-                    obj = json.loads(json_str)
-                    if _looks_like_tool_call(obj):
-                        tool_calls.append(
-                            {"name": obj["name"], "arguments": obj["arguments"]}
-                        )
-                except json.JSONDecodeError:
-                    pass
-                start = None
-
-    return tool_calls if tool_calls else None
+    return [{"name": obj["name"], "arguments": obj["arguments"]} for obj in objects]
 
 
 def parse_tool_calls(
@@ -323,7 +288,7 @@ def parse_tool_calls(
     # ``function.name="John"`` tool call (observed on MiniMax-M2).
     tools_requested = bool(request and request.get("tools"))
     if not tool_calls and tools_requested:
-        raw_json_calls = _parse_raw_json_tool_calls(cleaned_text)
+        raw_json_calls = _parse_raw_json_tool_calls(cleaned_text, request)
         if raw_json_calls:
             for call_data in raw_json_calls:
                 tool_calls.append(
@@ -449,44 +414,6 @@ def validate_json_schema(
         return True, None
     except ValidationError as e:
         return False, str(e.message)
-
-
-def _scan_balanced_json(text: str, start: int) -> Optional[str]:
-    """
-    Walk forward from ``start`` (which must point at ``{`` or ``[``) and
-    return the substring that represents the first balanced JSON value,
-    respecting strings and escapes. Returns ``None`` if the opening bracket
-    is never closed (truncated output).
-    """
-    if start < 0 or start >= len(text):
-        return None
-    opener = text[start]
-    if opener not in "{[":
-        return None
-    closer = "}" if opener == "{" else "]"
-    depth = 0
-    in_string = False
-    escape = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-            continue
-        if ch == opener:
-            depth += 1
-        elif ch == closer:
-            depth -= 1
-            if depth == 0:
-                return text[start : i + 1]
-    return None
 
 
 def _repair_truncated_json(fragment: str) -> _JSONValue:
@@ -639,7 +566,7 @@ def extract_json_from_text(text: str) -> _JSONValue:
     for opener in ("{", "["):
         idx = text.find(opener)
         while idx != -1:
-            candidate = _scan_balanced_json(text, idx)
+            candidate = scan_balanced_json(text, idx)
             if candidate is not None:
                 try:
                     decoded_balanced: _JSONValue = json.loads(candidate)
