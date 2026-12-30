@@ -178,6 +178,60 @@ def test_interleaved_sessions_do_not_share_media_markers(monkeypatch):
         assert messages[1]["content"] == "A guitar."
 
 
+def test_retry_encodes_only_the_current_gradio_uploads(monkeypatch, tmp_path):
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path))
+    image = tmp_path / "photo.png"
+    video = tmp_path / "clip.mp4"
+    image.write_bytes(b"image")
+    video.write_bytes(b"video")
+    captured = []
+
+    def fake_post(url, json, timeout):
+        captured.append(json["messages"])
+        return DummyResponse("ok")
+
+    monkeypatch.setattr(gradio_app.requests, "post", fake_post)
+    chat = gradio_app.create_chat_function("http://localhost:8000", 128, 0.3)
+    # Gradio 6 retry returns file records instead of the initial path strings.
+    retry = {
+        "text": "Compare",
+        "files": [{"path": str(image)}, {"path": str(video)}],
+    }
+    history = [_user_turn("Earlier", "old.mov"), {"role": "assistant", "content": "OK"}]
+    assert chat(retry, history) == "ok"
+    assert captured[0][0]["content"] == "Earlier " + gradio_app.OMITTED_MEDIA_NOTE
+    assert captured[0][-1]["content"] == [
+        {"type": "text", "text": "Compare"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,dmlkZW8="}},
+    ]
+
+
+def test_unavailable_retry_uploads_require_reattachment(monkeypatch, tmp_path):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(uploads))
+    outside = tmp_path / "private.png"
+    outside.write_bytes(b"private")
+    link = uploads / "link.png"
+    link.symlink_to(outside)
+    non_media = uploads / "notes.txt"
+    non_media.write_text("private")
+    captured = []
+    chat = _video_chat_fn(monkeypatch, captured)
+    for file in (
+        {},
+        {"path": str(outside)},
+        {"path": str(link)},
+        {"path": str(non_media)},
+        {"path": str(uploads / "gone.png")},
+    ):
+        result = chat({"text": "Retry", "files": [file]}, [])
+        assert "reattach" in result.lower()
+        assert str(tmp_path) not in result
+    assert captured == []
+
+
 def test_legacy_history_pairs_preserve_text_and_omit_paths(monkeypatch):
     captured = []
     chat_fn = _video_chat_fn(monkeypatch, captured)

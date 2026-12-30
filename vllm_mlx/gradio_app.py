@@ -24,6 +24,7 @@ Note:
 
 import argparse
 import base64
+import mimetypes
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,27 @@ def encode_file_to_base64(file_path: str) -> tuple[str, str]:
         data = base64.b64encode(f.read()).decode("utf-8")
 
     return f"data:{mime_type};base64,{data}", media_type
+
+
+def _upload_path(upload: str | dict) -> str:
+    """Gradio passes paths on submit and file records on retry."""
+    if isinstance(upload, str):
+        return upload
+
+    # Retry records come from chat history, bypassing textbox preprocessing.
+    path = upload.get("path") if isinstance(upload, dict) else None
+    if not isinstance(path, str) or not path:
+        raise ValueError("Missing upload path")
+    resolved = Path(path).resolve(strict=True)
+    root = Path(gr.utils.get_upload_folder()).resolve()
+    mime_type = mimetypes.guess_type(resolved.name)[0] or ""
+    if (
+        not resolved.is_relative_to(root)
+        or not resolved.is_file()
+        or not mime_type.startswith(("image/", "video/"))
+    ):
+        raise ValueError("Invalid media upload")
+    return str(resolved)
 
 
 def build_message_content(text: str, files: list[str] | None = None) -> list | str:
@@ -169,7 +191,7 @@ def create_chat_function(
         """
         # Extract text and files from message
         text = message.get("text", "") if isinstance(message, dict) else message
-        files = message.get("files", []) if isinstance(message, dict) else []
+        files = message.get("files") if isinstance(message, dict) else None
 
         # Build messages list for API
         messages = []
@@ -198,7 +220,11 @@ def create_chat_function(
                     words.append(OMITTED_MEDIA_NOTE)
                 messages.append({"role": role, "content": " ".join(words)})
 
-        current_content = build_message_content(text, files if files else None)
+        try:
+            paths = [_upload_path(upload) for upload in files or []]
+            current_content = build_message_content(text, paths)
+        except (OSError, ValueError, RuntimeError):
+            return "Could not read an attachment. Please reattach it and try again."
         messages.append({"role": "user", "content": current_content})
 
         # Send request to server
