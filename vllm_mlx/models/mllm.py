@@ -1691,6 +1691,53 @@ def save_frames_to_temp(frames: list[np.ndarray]) -> list[str]:
     return paths
 
 
+def expand_video_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expand chat videos to image parts before rendering a batched prompt."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    expanded = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            expanded.append(message)
+            continue
+
+        parts = []
+        for item in content:
+            part = _normalize_content_part(item)
+            if not isinstance(part, dict) or part.get("type") not in (
+                "video",
+                "video_url",
+            ):
+                parts.append(part)
+                continue
+
+            video = _extract_media_url(part, part["type"])
+            # Both downloaded and base64 videos are request-local temp files.
+            video_path = process_video_input(video)
+            try:
+                frames = extract_video_frames_smart(video_path)
+            finally:
+                cleanup_temp_file(video_path)
+
+            if not frames:
+                raise ValueError("No frames could be extracted from the video")
+            for frame in frames:
+                buffer = BytesIO()
+                Image.fromarray(frame).save(buffer, "JPEG", quality=85)
+                data = base64.b64encode(buffer.getbuffer()).decode("ascii")
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{data}"},
+                    }
+                )
+        expanded.append({**message, "content": parts})
+    return expanded
+
+
 class MLXMultimodalLM:
     """
     Wrapper around mlx-vlm for multimodal inference.

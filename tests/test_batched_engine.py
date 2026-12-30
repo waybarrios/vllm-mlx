@@ -205,6 +205,149 @@ class TestBatchedEngineAnthropicImages:
         assert captured == {"num_images": 1, "images": [expected_image]}
 
 
+class TestBatchedEngineVideo:
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("video_type", ["video_url", "video"])
+    async def test_video_frames_match_prompt_placeholders(
+        self, monkeypatch, stream, video_type
+    ):
+        import numpy as np
+
+        from vllm_mlx.engine.base import GenerationOutput
+        from vllm_mlx.engine.batched import BatchedEngine
+        from vllm_mlx.models import mllm
+
+        with patch("vllm_mlx.engine.batched.is_mllm_model", return_value=True):
+            engine = BatchedEngine("test-mllm")
+        engine._loaded = True
+        engine._processor = MagicMock()
+        engine._processor.apply_chat_template.side_effect = (
+            lambda messages, **_: " ".join(
+                part["type"] for part in messages[0]["content"]
+            )
+        )
+        video_url = "data:video/mp4;base64,YWJj"
+        video = {"url": video_url} if video_type == "video_url" else video_url
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Compare these"},
+                    {"type": video_type, video_type: video},
+                    {"type": "image_url", "image_url": {"url": "still"}},
+                ],
+            }
+        ]
+        paths = []
+
+        def sample_video(path):
+            paths.append(Path(path))
+            assert paths[0].read_bytes() == b"abc"
+            return [np.full((8, 8, 3), v, dtype=np.uint8) for v in (0, 255)]
+
+        monkeypatch.setattr(mllm, "extract_video_frames_smart", sample_video)
+        captured = {}
+
+        async def generate(**kwargs):
+            captured.update(kwargs)
+            return GenerationOutput(text="ok", finished=True)
+
+        async def stream_generate(**kwargs):
+            yield await generate(**kwargs)
+
+        monkeypatch.setattr(engine, "generate", generate)
+        monkeypatch.setattr(engine, "stream_generate", stream_generate)
+        if stream:
+            async for _ in engine.stream_chat(messages):
+                pass
+        else:
+            await engine.chat(messages)
+
+        assert captured["prompt"] == "text image image image"
+        assert captured["videos"] is None
+        first, second, still = captured["images"]
+        assert first != second
+        assert still == "still"
+        assert messages[0]["content"][1]["type"] == video_type
+        assert len(paths) == 1 and not paths[0].exists()
+
+    @pytest.mark.anyio
+    async def test_video_decodes_are_bounded_and_keep_frame_order(self, monkeypatch):
+        import asyncio
+        import base64
+        import threading
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        import numpy as np
+        from PIL import Image
+
+        from vllm_mlx.engine.batched import BatchedEngine
+        from vllm_mlx.models import mllm
+
+        engine = BatchedEngine(
+            "test-mllm",
+            force_mllm=True,
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+        )
+        values = [0, 64, 128, 192]
+        active = peak = 0
+        lock = threading.Lock()
+        release = threading.Event()
+
+        def sample_video(path):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                if active == len(values):
+                    release.set()
+            try:
+                # Hold the first sample briefly so a missing limit exposes overlap.
+                release.wait(timeout=0.25)
+                release.set()
+                value = Path(path).read_bytes()[0]
+                return [np.full((8, 8, 3), v, np.uint8) for v in (value, 255 - value)]
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(mllm, "extract_video_frames_smart", sample_video)
+
+        async def decode(value):
+            data = base64.b64encode(bytes([value])).decode()
+            part = {"type": "video", "video": f"data:video/mp4;base64,{data}"}
+            _, images, _, _ = await engine._extract_chat_media(
+                [{"role": "user", "content": [part]}]
+            )
+            pixels = []
+            for image in images:
+                data = base64.b64decode(image.split(",", 1)[1])
+                with Image.open(BytesIO(data)) as frame:
+                    pixels.append(frame.getpixel((0, 0))[0])
+            return pixels
+
+        frames = await asyncio.gather(*(decode(v) for v in values))
+        assert peak == 1
+        assert frames == [[v, 255 - v] for v in values]
+
+    def test_failed_video_sampling_cleans_up_temp_file(self, monkeypatch):
+        from vllm_mlx.models import mllm
+
+        paths = []
+
+        def fail(path):
+            paths.append(Path(path))
+            raise ValueError("invalid video")
+
+        monkeypatch.setattr(mllm, "extract_video_frames_smart", fail)
+        part = {"type": "video", "video": "data:video/mp4;base64,YWJj"}
+        with pytest.raises(ValueError, match="invalid video"):
+            mllm.expand_video_parts([{"role": "user", "content": [part]}])
+        assert len(paths) == 1 and not paths[0].exists()
+
+
 class TestBatchedEngineMetalCacheLimit:
     def test_prefers_explicit_mlx_buffer_cache_limit(self, monkeypatch):
         from vllm_mlx.engine.batched import _resolve_metal_buffer_cache_limit
