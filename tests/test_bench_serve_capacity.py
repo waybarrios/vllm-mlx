@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for the versioned capacity-envelope evidence contract."""
 
+import json
+
 import pytest
 import httpx
 
@@ -154,6 +156,14 @@ def test_sse_timing_inputs_are_explicitly_chunks_with_optional_token_ids():
     assert parsed["content"] == "several tokens"
     assert parsed["token_ids"] == [7, 8]
     assert parsed["queue_time_ms"] == 3.5
+
+
+def test_compact_sse_with_null_error_preserves_usage():
+    parsed = parse_sse_line(
+        'data:{"error":null,"usage":{"prompt_tokens":7,"completion_tokens":3}}'
+    )
+    assert parsed["usage"] == {"prompt_tokens": 7, "completion_tokens": 3}
+    assert parse_sse_line("data:[DONE]") is None
 
 
 def test_workload_hash_is_order_stable_and_output_parity_prefers_token_ids():
@@ -458,3 +468,41 @@ async def test_capacity_request_reads_streaming_http_error_body_before_classifyi
         )
     assert sample["error_kind"] == "oom"
     assert "Metal out of memory" in sample["error"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "prefix,message,kind",
+    [
+        ("data: ", "Metal out of memory", "oom"),
+        ("data:", "Generation timed out", "timeout"),
+    ],
+)
+async def test_capacity_request_reports_errors_after_http_200(prefix, message, kind):
+    async def handler(request):
+        error = {"error": {"message": message, "code": 500}}
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text=(
+                'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+                f"{prefix}{json.dumps(error)}\n\n"
+                "data: [DONE]\n\n"
+            ),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sample = await _run_capacity_request(
+            client,
+            "http://test",
+            messages=[{"role": "user", "content": "x"}],
+            model="test",
+            max_tokens=4,
+            extra_body=None,
+            request_timeout_s=1,
+        )
+
+    assert message in sample["error"]
+    assert sample["error_kind"] == kind
+    assert sample["validated"] is False
+    assert sample["completion_tokens"] is None
