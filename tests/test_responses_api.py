@@ -1450,15 +1450,26 @@ class TestResponsesEndpoint:
             for event_type, payload in events
             if event_type == "response.output_text.delta"
         ]
-        function_call_deltas = [
+        function_events = [
             payload
             for event_type, payload in events
-            if event_type == "response.function_call_arguments.delta"
+            if event_type.startswith("response.function_call_arguments.")
+            or payload.get("item", {}).get("type") == "function_call"
         ]
 
         assert not any("[Calling tool:" in delta for delta in output_text_deltas)
-        assert len(function_call_deltas) == 1
-        assert function_call_deltas[0]["delta"] == '{"a": 1, "b": 2}'
+        assert [event["type"] for event in function_events] == [
+            "response.output_item.added",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+        ]
+        added, delta, done, finished = function_events
+        assert added["item"]["arguments"] == ""
+        assert delta["delta"] == '{"a": 1, "b": 2}'
+        assert done["arguments"] == delta["delta"] == finished["item"]["arguments"]
+        assert delta["item_id"] == done["item_id"] == added["item"]["id"]
+        assert {event["output_index"] for event in function_events} == {0}
 
     def test_deepseek_v4_reasoning_routes_dsml_through_tool_parser(
         self, client, monkeypatch

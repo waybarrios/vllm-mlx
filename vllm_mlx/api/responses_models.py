@@ -321,3 +321,12 @@ class ResponseFunctionCallArgumentsDeltaEvent(ResponsesEventBase):
     item_id: str
     output_index: int
     delta: str
+
+
+class ResponseFunctionCallArgumentsDoneEvent(ResponsesEventBase):
+    type: Literal["response.function_call_arguments.done"] = (
+        "response.function_call_arguments.done"
+    )
+    item_id: str
+    output_index: int
+    arguments: str
