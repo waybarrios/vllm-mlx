@@ -1300,6 +1300,31 @@ class TestWorkloadSummary:
 class TestWorkloadRunner:
     """Unit tests for contract workload execution records."""
 
+    @pytest.mark.anyio
+    async def test_transport_timeout_fails_policy_even_without_error_text(self):
+        async def handler(request):
+            if request.url.path == "/v1/status":
+                return httpx.Response(200, json={})
+            raise httpx.ConnectTimeout("", request=request)
+
+        case = WorkloadCase(case_id="connect", messages=[], policy_timeout_ms=1000)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            record = await run_workload_case(
+                client,
+                "http://test",
+                case=case,
+                workload=Workload("test", "", {}, [case]),
+                model="test",
+                runtime={},
+                hardware={},
+                run_id="run",
+                timestamp="",
+                scrape=False,
+            )
+
+        assert record["policy"]["within_timeout"] is False
+        assert any("ConnectTimeout" in issue for issue in record["quality"]["issues"])
+
     def test_run_workload_case_records_metrics_policy_and_quality(self, monkeypatch):
         metrics_responses = iter(
             [

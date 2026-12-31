@@ -1450,8 +1450,13 @@ async def stream_chat_completion(
                 await asyncio.wait_for(_consume_stream(), timeout=timeout_s)
         else:
             await _consume_stream()
-    except (TimeoutError, asyncio.TimeoutError):
+    except (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException) as exc:
         await _cancel_server_request(client, base_url, request_id)
+        # The transport can time out before the case deadline, or without one.
+        # HTTPX often supplies an empty message, which looks like success downstream.
+        if isinstance(exc, httpx.TimeoutException) or timeout_s is None:
+            detail = str(exc) or type(exc).__name__
+            raise TimeoutError(f"stream_chat_completion timed out: {detail}") from exc
         raise TimeoutError(
             f"stream_chat_completion timed out after {timeout_s:.3f}s"
         ) from None
