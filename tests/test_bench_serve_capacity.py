@@ -421,6 +421,38 @@ async def test_capacity_request_rejects_missing_usage(monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("message", ["", "peer stopped responding"])
+async def test_capacity_read_timeout_counts_and_cancels_partial_stream(message):
+    class StalledStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"x"}}]}\n\n'
+            raise httpx.ReadTimeout(message)
+
+    paths = []
+
+    async def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200)
+        return httpx.Response(200, stream=StalledStream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sample = await _run_capacity_request(
+            client,
+            "http://test",
+            messages=[{"role": "user", "content": "x"}],
+            model="test",
+            max_tokens=4,
+            extra_body=None,
+            request_timeout_s=None,
+        )
+    assert sample["error_kind"] == "timeout"
+    assert (message or "ReadTimeout") in sample["error"]
+    assert sample["validated"] is False
+    assert paths == ["/v1/chat/completions", "/v1/requests/chatcmpl-1/cancel"]
+
+
+@pytest.mark.anyio
 async def test_capacity_request_classifies_oom_from_http_response_body(monkeypatch):
     request = httpx.Request("POST", "http://test/v1/chat/completions")
     response = httpx.Response(500, request=request, text="Metal out of memory")
