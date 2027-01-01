@@ -137,6 +137,7 @@ def anthropic_to_openai(request: AnthropicRequest) -> ChatCompletionRequest:
         max_tokens=request.max_tokens,
         temperature=request.temperature if request.temperature is not None else 0.7,
         top_p=request.top_p if request.top_p is not None else 0.9,
+        top_k=request.top_k,
         stream=request.stream,
         stop=request.stop_sequences,
         tools=tools,
