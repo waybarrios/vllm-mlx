@@ -5293,6 +5293,63 @@ class TestChatCompletionStreamingModeSwitching:
             if "Streaming error, ensuring terminal frame" in rec.message
         ]
 
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "controls, expected_top_k, expected_stop",
+        [
+            ({}, 17, None),
+            ({"top_k": 0, "stop_sequences": []}, 0, None),
+            ({"top_k": 4}, 4, None),
+            ({"stop_sequences": ["END", "\nNext:"]}, 17, ["END", "\nNext:"]),
+        ],
+    )
+    def test_anthropic_forwards_generation_controls(
+        self, client, monkeypatch, stream, controls, expected_top_k, expected_stop
+    ):
+        import vllm_mlx.server as server
+        from vllm_mlx.engine.base import GenerationOutput
+
+        calls = []
+
+        class FakeEngine:
+            model_name = "test-model"
+            is_mllm = False
+            preserve_native_tool_format = False
+
+            async def chat(self, messages, **kwargs):
+                calls.append(kwargs)
+                return GenerationOutput(
+                    text="ok", new_text="ok", completion_tokens=1, finish_reason="stop"
+                )
+
+            async def stream_chat(self, messages, **kwargs):
+                yield await self.chat(messages, **kwargs)
+
+        monkeypatch.setattr(server, "_engine", FakeEngine())
+        monkeypatch.setattr(server, "_model_name", "test-model")
+        monkeypatch.setattr(server, "_default_top_k", 17)
+        monkeypatch.setattr(server, "_api_key", None)
+        monkeypatch.setattr(server, "_reasoning_parser", None)
+        response = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 8,
+                "stream": stream,
+                **controls,
+            },
+        )
+        assert response.status_code == 200, response.text
+        if stream:
+            assert "event: message_stop" in response.text
+            assert "event: error" not in response.text
+        else:
+            assert response.json()["content"][0]["text"] == "ok"
+        (kwargs,) = calls
+        assert kwargs["top_k"] == expected_top_k
+        assert kwargs.get("stop") == expected_stop
+
     def test_anthropic_message_prepares_messages_once_in_non_stream_path(
         self, client, monkeypatch
     ):

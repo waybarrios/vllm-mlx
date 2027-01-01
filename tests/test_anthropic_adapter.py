@@ -382,6 +382,11 @@ class TestAnthropicToOpenai:
         result = anthropic_to_openai(req)
         assert result.top_p == 0.5
 
+    @pytest.mark.parametrize("top_k", [None, 0, 12])
+    def test_top_k_preserved(self, top_k):
+        result = anthropic_to_openai(self._make_request(top_k=top_k))
+        assert result.top_k == top_k
+
     def test_stop_sequences(self):
         req = self._make_request(stop_sequences=["END", "STOP"])
         result = anthropic_to_openai(req)

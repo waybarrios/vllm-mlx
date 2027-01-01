@@ -1144,6 +1144,9 @@ def _prepare_anthropic_invocation(
             openai_request.repetition_penalty
         ),
     }
+    if openai_request.stop:
+        chat_kwargs["stop"] = openai_request.stop
+
     resolved_chat_template_kwargs = _resolve_chat_template_kwargs(
         openai_request.chat_template_kwargs
     )
