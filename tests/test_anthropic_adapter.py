@@ -181,6 +181,44 @@ class TestConvertMessage:
         assert result[0].content == "here are results"
         assert result[1].role == "tool"
 
+    def test_user_text_after_tool_results_stays_after_them(self):
+        msg = AnthropicMessage(
+            role="user",
+            content=[
+                AnthropicContentBlock(
+                    type="tool_result", tool_use_id="call_1", content="sunny"
+                ),
+                AnthropicContentBlock(
+                    type="tool_result", tool_use_id="call_2", content="rainy"
+                ),
+                AnthropicContentBlock(type="text", text="Now compare them."),
+            ],
+        )
+        result = _convert_message(msg)
+        assert [(m.role, m.content) for m in result] == [
+            ("tool", "sunny"),
+            ("tool", "rainy"),
+            ("user", "Now compare them."),
+        ]
+
+    def test_user_text_around_tool_result_keeps_block_order(self):
+        msg = AnthropicMessage(
+            role="user",
+            content=[
+                AnthropicContentBlock(type="text", text="before"),
+                AnthropicContentBlock(
+                    type="tool_result", tool_use_id="call_1", content="done"
+                ),
+                AnthropicContentBlock(type="text", text="after"),
+            ],
+        )
+        result = _convert_message(msg)
+        assert [(m.role, m.content) for m in result] == [
+            ("user", "before"),
+            ("tool", "done"),
+            ("user", "after"),
+        ]
+
     def test_tool_result_with_list_content(self):
         msg = AnthropicMessage(
             role="user",

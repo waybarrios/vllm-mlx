@@ -123,6 +123,21 @@ def test_image_alongside_tool_result_keeps_both():
     assert parts_of(user_msg)[0]["type"] == "image_url"
 
 
+def test_image_after_tool_result_stays_after_it():
+    out = _convert_message(
+        _msg(
+            "user",
+            [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "42"},
+                _img(),
+                {"type": "text", "text": "Does this match?"},
+            ],
+        )
+    )
+    assert [m.role for m in out] == ["tool", "user"]
+    assert [p["type"] for p in parts_of(out[1])] == ["image_url", "text"]
+
+
 def test_assistant_image_with_tool_use_preserves_both():
     msg = AnthropicMessage(
         role="assistant",
