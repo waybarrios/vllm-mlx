@@ -216,7 +216,8 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
     Convert an Anthropic message to one or more OpenAI messages.
 
     Anthropic tool_result blocks (sent as user messages) need to be
-    split into separate OpenAI tool messages.
+    split into separate OpenAI tool messages. They keep their place among
+    the other blocks, so text that follows a result stays after it.
 
     Args:
         msg: Anthropic message
@@ -232,7 +233,6 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
     messages = []
     text_parts = []
     tool_calls_for_assistant = []
-    tool_results = []
     # Replayed thinking becomes reasoning_content so the chat template can render it.
     thinking_parts = []
     # Ordered multimodal parts, built in parallel with text_parts. Only used when
@@ -296,7 +296,7 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
                 }
             )
 
-        elif block.type == "tool_result":
+        elif block.type == "tool_result" and msg.role == "user":
             # Follow-up (out of scope for the image-block fix): images nested
             # inside tool_result.content still go through this text-only
             # extraction and are not converted to image_url parts.
@@ -314,7 +314,12 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
             elif result_content is None:
                 result_content = ""
 
-            tool_results.append(
+            # Close the user message that precedes this result.
+            if content_parts:
+                messages.append(_user_message(text_parts, content_parts, has_media))
+                text_parts, content_parts, has_media = [], [], False
+
+            messages.append(
                 Message(
                     role="tool",
                     content=str(result_content),
@@ -355,23 +360,10 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
                 Message(role="assistant", content="", reasoning_content=reasoning)
             )
     elif msg.role == "user":
-        # User messages: collect text parts, then add tool results separately
-        if has_media:
-            # Preserve the author's text/image interleaving: for document work the
-            # order of "here is the page" vs "now answer this" changes the task.
-            messages.append(Message(role="user", content=content_parts))
-        elif text_parts:
-            combined_text = "\n".join(text_parts)
-            messages.append(Message(role="user", content=combined_text))
-
-        # Tool results become separate tool messages
-        messages.extend(tool_results)
-
-        # If no text, no media and no tool results, add empty user message.
-        # has_media matters: an image-only message has no text_parts, and without
-        # this guard it emitted the image AND a stray empty user message.
-        if not text_parts and not tool_results and not has_media:
-            messages.append(Message(role="user", content=""))
+        # Text and media after the last tool result, or the whole message when
+        # there is none. A message with no usable blocks becomes an empty one.
+        if content_parts or not messages:
+            messages.append(_user_message(text_parts, content_parts, has_media))
     else:
         # Other roles
         if has_media:
@@ -381,6 +373,16 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
             messages.append(Message(role=msg.role, content=combined_text))
 
     return messages
+
+
+def _user_message(
+    text_parts: list[str], content_parts: list[dict], has_media: bool
+) -> Message:
+    """Build a user message, as plain text unless it carries media."""
+    # Preserve the author's text/image interleaving: for document work the
+    # order of "here is the page" vs "now answer this" changes the task.
+    content = content_parts if has_media else "\n".join(text_parts)
+    return Message(role="user", content=content)
 
 
 def _convert_tool(tool: AnthropicToolDef) -> ToolDefinition:
