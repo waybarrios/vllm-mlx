@@ -5,7 +5,10 @@ import json
 
 import pytest
 
-from vllm_mlx.tool_parsers.gemma4_tool_parser import Gemma4ToolParser
+from vllm_mlx.tool_parsers.gemma4_tool_parser import (
+    Gemma4ToolParser,
+    split_tool_call_text,
+)
 
 
 class TestGemma4ToolParserExtract:
@@ -68,6 +71,40 @@ class TestGemma4ToolParserExtract:
         args1 = json.loads(result.tool_calls[1]["arguments"])
         assert args0 == {"pattern": "README*.md"}
         assert args1 == {"pattern": "CONTRIBUTING.md"}
+
+    def test_one_block_per_parallel_call(self):
+        output = (
+            '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>'
+            '<|tool_call>call:get-time{zone:<|"|>UTC<|"|>}<tool_call|>'
+        )
+        result = self.parser.extract_tool_calls(output)
+        assert [
+            (tc["name"], json.loads(tc["arguments"])) for tc in result.tool_calls
+        ] == [
+            ("get_weather", {"city": "Paris"}),
+            ("get-time", {"zone": "UTC"}),
+        ]
+
+    @pytest.mark.parametrize(
+        "deltas",
+        [
+            ["<|tool_call>", "call:a{x:1}", "<tool_call|>"]
+            + ["<|tool_call>", "call:b{y:2}", "<tool_call|>"],
+            ["<|tool_call>call:a{x:1}", "<tool_call|><|tool_call>call:b{y:2}"]
+            + ["<tool_call|>"],
+            ['<|tool_call>call:a{x:<|"|>call:f(1)', '<|"|>}', "<tool_call|>"]
+            + ["<|tool_call>call:b{y:2}", "<tool_call|>"],
+        ],
+        ids=["one-token-deltas", "multi-token-deltas", "fallback-form-in-argument"],
+    )
+    def test_streaming_sends_each_parallel_call_once(self, deltas):
+        text, sent = "", []
+        for delta in deltas:
+            previous, text = text, text + delta
+            result = self.parser.extract_tool_calls_streaming(previous, text, delta)
+            for tc in (result or {}).get("tool_calls", []):
+                sent.append((tc["index"], tc["function"]["name"]))
+        assert sent == [(0, "a"), (1, "b")]
 
     def test_content_before_tool_call(self):
         output = 'Let me read that file for you.\n<|tool_call>call:read_file{path:<|"|>/tmp/foo<|"|>}<tool_call|>'
@@ -524,3 +561,41 @@ def test_streaming_result_does_not_depend_on_the_chunks(output, expected):
     for size in range(1, len(output) + 1):
         pieces = [output[i : i + size] for i in range(0, len(output), size)]
         assert _stream_tool_text(pieces) == expected
+
+
+QUOTED_BLOCKS = (
+    '<|tool_call>call:write{text:<|"|>example <tool_call|>'
+    '<|tool_call>call:f{}<tool_call|><|"|>}<tool_call|>'
+)
+PAREN_A = "<|tool_call>call:a(x=1)<tool_call|>"
+BRACE_B = "<|tool_call>call:b{y:2}<tool_call|>"
+FENCE_C = "<|tool_call>```tool_code\nc(z=3)\n```<tool_call|>"
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        (QUOTED_BLOCKS, ["write"]),
+        (PAREN_A + QUOTED_BLOCKS + BRACE_B, ["a", "write", "b"]),
+        (PAREN_A + BRACE_B, ["a", "b"]),
+        (BRACE_B + PAREN_A, ["b", "a"]),
+        (PAREN_A + FENCE_C, ["a", "c"]),
+        # Cut inside the quoted text, so the outer call never completes.
+        (QUOTED_BLOCKS[: QUOTED_BLOCKS.index("<tool_call|><|")], []),
+    ],
+)
+def test_each_block_is_parsed_once(output, expected):
+    result = Gemma4ToolParser().extract_tool_calls(output)
+    assert [call["name"] for call in result.tool_calls] == expected
+    for cut in range(len(output) + 1):
+        assert _stream_tool_text([output[:cut], output[cut:]]) == ("", expected)
+    assert _stream_tool_text(output) == ("", expected)
+
+
+def test_quoted_blocks_stay_in_the_argument():
+    call = Gemma4ToolParser().extract_tool_calls(QUOTED_BLOCKS).tool_calls[0]
+    assert json.loads(call["arguments"]) == {
+        "text": "example <tool_call|><|tool_call>call:f{}<tool_call|>"
+    }
+    thought = f"Plan. {QUOTED_BLOCKS} Done."
+    assert split_tool_call_text(thought) == ("Plan.  Done.", QUOTED_BLOCKS, True)
