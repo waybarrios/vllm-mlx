@@ -20,6 +20,7 @@ from .abstract_tool_parser import (
     ToolParser,
     ToolParserManager,
 )
+from .auto_tool_parser import parse_nemotron_parameters
 
 
 def _parse_param_value(val: str) -> Any:
@@ -68,9 +69,6 @@ class QwenToolParser(ToolParser):
 
     # Pattern for function-style: <function=name>...</function>
     FUNCTION_PATTERN = re.compile(r"<function=([^>]+)>(.*?)</function>", re.DOTALL)
-
-    # Pattern for parameter extraction: <parameter=key>value</parameter>
-    PARAM_PATTERN = re.compile(r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL)
 
     # Pattern for empty <tool_call> wrappers left after function extraction
     EMPTY_TOOL_CALL = re.compile(r"<tool_call>\s*</tool_call>", re.DOTALL)
@@ -157,23 +155,14 @@ class QwenToolParser(ToolParser):
                 except json.JSONDecodeError:
                     pass
             # Parse <parameter=key>value</parameter> tags
-            params = self.PARAM_PATTERN.findall(params_block)
-            arguments = {}
-            for p_name, p_value in params:
-                # Multiline function calls frame values with one newline on
-                # each side. Preserve all other whitespace as argument data.
-                # A lone newline cannot serve as both framing delimiters.
-                if (
-                    len(p_value) >= 2
-                    and p_value.startswith("\n")
-                    and p_value.endswith("\n")
-                ):
-                    p_value = p_value[1:-1]
-                arguments[p_name.strip()] = _parse_param_value(p_value)
+            name = name.strip()
+            arguments = parse_nemotron_parameters(
+                name, params_block, request, _parse_param_value
+            )
             tool_calls.append(
                 {
                     "id": generate_tool_id(),
-                    "name": name.strip(),
+                    "name": name,
                     "arguments": json.dumps(arguments, ensure_ascii=False),
                 }
             )
@@ -313,7 +302,7 @@ class QwenToolParser(ToolParser):
 
             if func_close_count > prev_func_close:
                 # New function block(s) completed
-                result = self.extract_tool_calls(current_text)
+                result = self.extract_tool_calls(current_text, request)
                 if result.tools_called:
                     new_calls = result.tool_calls[prev_func_close:]
                     if new_calls:
@@ -340,7 +329,7 @@ class QwenToolParser(ToolParser):
         # never appear within a single delta chunk.
         if "</tool_call>" in current_text or ")]" in current_text:
             # Tool call complete, parse the whole thing
-            result = self.extract_tool_calls(current_text)
+            result = self.extract_tool_calls(current_text, request)
             if result.tools_called:
                 # Trailing whitespace and the final engine delta still contain
                 # every completed call. Emit only newly completed invocations.

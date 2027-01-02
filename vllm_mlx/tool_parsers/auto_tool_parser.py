@@ -9,7 +9,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from .abstract_tool_parser import (
@@ -73,10 +73,28 @@ def _schema_allows(
     )
 
 
+def _decode_json_value(value: str) -> Any:
+    value = value.strip()
+    try:
+        return json.loads(
+            value, parse_float=_finite_float, parse_constant=_finite_float
+        )
+    except ValueError:
+        # Not JSON, or a non-finite number that JSON cannot represent.
+        return value
+
+
 def parse_nemotron_parameters(
-    name: str, params_block: str, request: dict[str, Any] | None
+    name: str,
+    params_block: str,
+    request: dict[str, Any] | None,
+    decode: Callable[[str], Any] = _decode_json_value,
 ) -> dict[str, Any]:
-    """Decode XML parameters for the auto parser and the generic API fallback."""
+    """Decode the XML parameters of a ``<function=name>`` call.
+
+    Parameters that the tool declares as strings keep their text. ``decode``
+    converts all the others.
+    """
     properties = {}
     root: dict[str, Any] = {}
     for tool in (request or {}).get("tools") or ():
@@ -101,19 +119,11 @@ def parse_nemotron_parameters(
         if len(value) >= 2 and value.startswith("\n") and value.endswith("\n"):
             value = value[1:-1]
         schema = properties.get(key)
-        stripped = value.strip()
         if _schema_allows(schema, "string", root):
-            is_null = stripped == "null" and _schema_allows(schema, "null", root)
+            is_null = value.strip() == "null" and _schema_allows(schema, "null", root)
             arguments[key] = None if is_null else value
-            continue
-
-        try:
-            arguments[key] = json.loads(
-                stripped, parse_float=_finite_float, parse_constant=_finite_float
-            )
-        except ValueError:
-            # Not JSON, or a non-finite number that JSON cannot represent.
-            arguments[key] = stripped
+        else:
+            arguments[key] = decode(value)
     return arguments
 
 

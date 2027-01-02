@@ -17,6 +17,7 @@ from .abstract_tool_parser import (
     ToolParser,
     ToolParserManager,
 )
+from .auto_tool_parser import parse_nemotron_parameters
 
 
 def generate_tool_id() -> str:
@@ -32,6 +33,7 @@ def _parse_param_value(val: str) -> Any:
     sets to lists and rejects types that are not JSON-serializable (complex,
     bytes) to avoid crashes during json.dumps later.
     """
+    val = val.strip()
     try:
         return json.loads(val)
     except (json.JSONDecodeError, ValueError):
@@ -78,7 +80,6 @@ class HermesToolParser(ToolParser):
     NEMOTRON_PATTERN = re.compile(
         r"<tool_call>\s*<function=([^>]+)>(.*?)</function>\s*</tool_call>", re.DOTALL
     )
-    PARAM_PATTERN = re.compile(r"<parameter=([^>]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
     REASONING_PATTERN = re.compile(
         r"<tool_call_reasoning>(.*?)</tool_call_reasoning>", re.DOTALL
     )
@@ -134,14 +135,14 @@ class HermesToolParser(ToolParser):
         if not tool_calls:
             nemotron_matches = self.NEMOTRON_PATTERN.findall(cleaned_text)
             for name, params_block in nemotron_matches:
-                params = self.PARAM_PATTERN.findall(params_block)
-                arguments = {}
-                for p_name, p_value in params:
-                    arguments[p_name.strip()] = _parse_param_value(p_value.strip())
+                name = name.strip()
+                arguments = parse_nemotron_parameters(
+                    name, params_block, request, _parse_param_value
+                )
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
-                        "name": name.strip(),
+                        "name": name,
                         "arguments": json.dumps(arguments, ensure_ascii=False),
                     }
                 )
@@ -154,14 +155,14 @@ class HermesToolParser(ToolParser):
         if not tool_calls:
             bare_matches = self.BARE_FUNCTION_PATTERN.findall(cleaned_text)
             for name, params_block in bare_matches:
-                params = self.PARAM_PATTERN.findall(params_block)
-                arguments = {}
-                for p_name, p_value in params:
-                    arguments[p_name.strip()] = _parse_param_value(p_value.strip())
+                name = name.strip()
+                arguments = parse_nemotron_parameters(
+                    name, params_block, request, _parse_param_value
+                )
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
-                        "name": name.strip(),
+                        "name": name,
                         "arguments": json.dumps(arguments, ensure_ascii=False),
                     }
                 )
