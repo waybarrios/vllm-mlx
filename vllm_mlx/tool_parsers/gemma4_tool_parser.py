@@ -104,9 +104,35 @@ _PARTIAL_CALL_RE = re.compile(
     )
     + r"|\btool_code\s*=\s*\w*\s*|\btool_code\s+|\bcall:\w+\s*)\Z"
 )
-_CANONICAL_BLOCK_RE = re.compile(
-    re.escape(TOOL_CALL_START) + ".*?" + re.escape(TOOL_CALL_END), re.DOTALL
+# A quoted string, which may still be open at the end, or a block delimiter.
+_STRING_OR_DELIMITER_RE = re.compile(
+    rf'<\|"\|>.*?(?:<\|"\|>|\Z)'
+    rf"|{re.escape(TOOL_CALL_START)}|{re.escape(TOOL_CALL_END)}",
+    re.DOTALL,
 )
+
+
+def _find_blocks(text: str) -> list[tuple[int, int]]:
+    """Return the span of every tool-call block, delimiters included.
+
+    A delimiter inside a quoted string is text. A block without an end delimiter
+    stops at the next start delimiter or at the end of the text.
+    """
+    blocks: list[tuple[int, int]] = []
+    start = text.find(TOOL_CALL_START)
+    if start == -1:
+        return blocks
+    for m in _STRING_OR_DELIMITER_RE.finditer(text, start + len(TOOL_CALL_START)):
+        if m.group() == TOOL_CALL_END and start != -1:
+            blocks.append((start, m.end()))
+            start = -1
+        elif m.group() == TOOL_CALL_START:
+            if start != -1:
+                blocks.append((start, m.start()))
+            start = m.start()
+    if start != -1:
+        blocks.append((start, len(text)))
+    return blocks
 
 
 def split_tool_call_text(text: str) -> tuple[str, str, bool]:
@@ -115,9 +141,12 @@ def split_tool_call_text(text: str) -> tuple[str, str, bool]:
     Returns the thought, the call text, and whether the calls use the native
     delimiters instead of one of the fallback forms.
     """
-    blocks = _CANONICAL_BLOCK_RE.findall(text)
+    blocks = _find_blocks(text)
+    if blocks and not text[slice(*blocks[-1])].endswith(TOOL_CALL_END):
+        blocks.pop()
     if blocks:
-        return _CANONICAL_BLOCK_RE.sub("", text), "".join(blocks), True
+        calls = "".join(text[start:end] for start, end in blocks)
+        return _strip_spans(text, blocks), calls, True
     marker = _FALLBACK_MARKER_RE.search(text)
     if marker and Gemma4ToolParser().extract_tool_calls(text).tools_called:
         return text[: marker.start()], text[marker.start() :], False
@@ -397,34 +426,37 @@ class Gemma4ToolParser(ToolParser):
     def _extract_canonical(
         self, cleaned: str
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """Parse the canonical <|tool_call>call:fn{...}<tool_call|> form.
+        """Parse the blocks when at least one has the canonical brace form.
 
-        Returns (tool_calls, content_before). tool_calls is empty when the
-        canonical markers/braces aren't present.
+        Returns (tool_calls, content_before). tool_calls is empty when no block
+        holds a canonical call.
         """
-        start_idx = cleaned.find(TOOL_CALL_START)
-        if start_idx == -1:
-            return [], None
-
-        content_before = cleaned[:start_idx].strip() or None
+        blocks = _find_blocks(cleaned)
         tool_calls: list[dict[str, Any]] = []
+        has_canonical = False
         # Parallel calls arrive as one <|tool_call>...<tool_call|> block each.
-        while start_idx != -1:
-            block_start = start_idx + len(TOOL_CALL_START)
-            end_idx = cleaned.find(TOOL_CALL_END, block_start)
-            if end_idx == -1:
-                tool_calls += self._parse_block(cleaned[block_start:])
-                break
-            tool_calls += self._parse_block(cleaned[block_start:end_idx])
-            start_idx = cleaned.find(TOOL_CALL_START, end_idx)
-        return tool_calls, content_before
+        for start, end in blocks:
+            block = cleaned[start:end].removeprefix(TOOL_CALL_START)
+            block = block.removesuffix(TOOL_CALL_END).strip()
+            if _FALLBACK_MARKER_RE.match(block):
+                fallback = self._extract_fallback(block)
+                tool_calls += fallback.tool_calls if fallback else []
+            else:
+                calls = self._parse_block(block)
+                has_canonical = has_canonical or bool(calls)
+                tool_calls += calls
+        if not has_canonical:
+            return [], None
+        return tool_calls, cleaned[: blocks[0][0]].strip() or None
 
     def _parse_block(self, block: str) -> list[dict[str, Any]]:
         """Parse the call:fn{...} entries of one tool-call block."""
         tool_calls: list[dict[str, Any]] = []
+        # Blank out quoted strings: a call written inside one is text.
+        unquoted = _STRING_OR_DELIMITER_RE.sub(lambda m: " " * len(m.group()), block)
         pos = 0
         while pos < len(block):
-            m = _CALL_PREFIX.search(block, pos)
+            m = _CALL_PREFIX.search(unquoted, pos)
             if not m:
                 break
 
@@ -464,6 +496,7 @@ class Gemma4ToolParser(ToolParser):
         parenthesized `call:fn(...)` form. Returns None if neither is present.
         """
         tool_calls: list[dict[str, Any]] = []
+        starts: list[int] = []  # Where each call was found.
         spans: list[tuple[int, int]] = []
 
         # ```tool_code``` fenced blocks — may contain one or more bare calls.
@@ -476,6 +509,7 @@ class Gemma4ToolParser(ToolParser):
                         "arguments": json.dumps(args),
                     }
                 )
+                starts.append(m.start())
             spans.append((m.start(), m.end()))
 
         # Parenthesized `call:fn(...)` form (outside any code fence).
@@ -498,6 +532,7 @@ class Gemma4ToolParser(ToolParser):
                     "arguments": json.dumps(args),
                 }
             )
+            starts.append(m.start())
             spans.append((m.start(), paren_close + 1))
 
         # Unfenced `tool_code = fn(...)` assignment form (e2b, issue #83).
@@ -521,10 +556,15 @@ class Gemma4ToolParser(ToolParser):
                     "arguments": json.dumps(args),
                 }
             )
+            starts.append(m.start())
             spans.append((m.start(), paren_close + 1))
 
         if not tool_calls:
             return None
+
+        # Keep the order of the text. Streaming counts the calls already sent.
+        order = sorted(range(len(starts)), key=starts.__getitem__)
+        tool_calls = [tool_calls[i] for i in order]
 
         content = _strip_spans(cleaned, spans)
         # Drop any stray Gemma tool-call markers left in the surrounding text.
