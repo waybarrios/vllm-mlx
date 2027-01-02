@@ -974,6 +974,64 @@ class TestNemotronToolParser:
         assert not result.tools_called
 
 
+class TestXmlParametersFollowToolSchema:
+    """Parsers that read <parameter=key> tags use the types the tool declares."""
+
+    REQUEST = {
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string"},
+                            "zip": {"type": "string"},
+                            "mode": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+    }
+    CALL = (
+        "<tool_call>\n<function=write_file>\n"
+        '<parameter=content>\n{"name": "app"}\n\n</parameter>\n'
+        "<parameter=zip>\n10001\n</parameter>\n"
+        "<parameter=mode>\n420\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    EXPECTED = {"content": '{"name": "app"}\n', "zip": "10001", "mode": 420}
+
+    @pytest.mark.parametrize("name", ["nemotron", "hermes", "qwen", "step3p5"])
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_declared_strings_keep_their_text(self, name, streaming):
+        parser = ToolParserManager.get_tool_parser(name)()
+        if streaming:
+            split = self.CALL.index("</function>")
+            head, tail = self.CALL[:split], self.CALL[split:]
+            parser.extract_tool_calls_streaming("", head, head, request=self.REQUEST)
+            result = parser.extract_tool_calls_streaming(
+                head, self.CALL, tail, request=self.REQUEST
+            )
+            arguments = result["tool_calls"][0]["function"]["arguments"]
+        else:
+            result = parser.extract_tool_calls(self.CALL, self.REQUEST)
+            arguments = result.tool_calls[0]["arguments"]
+
+        assert json.loads(arguments) == self.EXPECTED
+
+    def test_nemotron_call_without_parameters(self):
+        result = NemotronToolParser().extract_tool_calls(
+            "<tool_call>\n<function=list_files>\n</function>\n</tool_call>"
+        )
+
+        assert [(c["name"], c["arguments"]) for c in result.tool_calls] == [
+            ("list_files", "{}")
+        ]
+
+
 class TestXLAMToolParser:
     """Test the xLAM tool parser."""
 

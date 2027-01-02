@@ -19,6 +19,7 @@ from .abstract_tool_parser import (
     ToolParser,
     ToolParserManager,
 )
+from .auto_tool_parser import parse_nemotron_parameters
 
 
 def generate_tool_id() -> str:
@@ -43,12 +44,6 @@ class NemotronToolParser(ToolParser):
     # Pattern for Nemotron-style with parameters
     TOOL_CALL_PATTERN = re.compile(
         r"<tool_call>\s*<function=([^>]+)>(.*?)</function>\s*</tool_call>",
-        re.DOTALL,
-    )
-
-    # Pattern to extract parameters
-    PARAM_PATTERN = re.compile(
-        r"<parameter=([^>]+)>\s*(.*?)\s*</parameter>",
         re.DOTALL,
     )
 
@@ -86,33 +81,19 @@ class NemotronToolParser(ToolParser):
                 except json.JSONDecodeError:
                     pass
 
-            # Parse parameter tags
-            params = self.PARAM_PATTERN.findall(content)
-            if params:
-                arguments = {}
-                for param_name, param_value in params:
-                    # Try to parse value as JSON (for nested objects)
-                    try:
-                        arguments[param_name.strip()] = json.loads(param_value.strip())
-                    except json.JSONDecodeError:
-                        arguments[param_name.strip()] = param_value.strip()
-
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": json.dumps(arguments, ensure_ascii=False),
-                    }
-                )
-            elif content:
-                # Raw content without parameter tags
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": content,
-                    }
-                )
+            arguments = parse_nemotron_parameters(func_name, content, request)
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": func_name,
+                    # Content without parameter tags is passed on as it is.
+                    "arguments": (
+                        json.dumps(arguments, ensure_ascii=False)
+                        if arguments or not content
+                        else content
+                    ),
+                }
+            )
 
         # Clean the text
         if matches:
@@ -146,7 +127,7 @@ class NemotronToolParser(ToolParser):
             return {"content": delta_text}
 
         if "</tool_call>" in delta_text:
-            result = self.extract_tool_calls(current_text)
+            result = self.extract_tool_calls(current_text, request)
             if result.tools_called:
                 return self._new_streaming_tool_calls(result.tool_calls)
 
